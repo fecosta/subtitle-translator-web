@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+
+{% block title %}{{ series.name }} - Subtitle Translator{% endblock %}
+
+{% block content %}
+<h1>{{ series.name }}</h1>
+
+{% for season in series.seasons %}
+<div class="card">
+  <h2>{% if season.name %}Season {{ season.name }}{% else %}Episodes{% endif %}</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Episode</th>
+        <th>Status</th>
+        <th>Source</th>
+        <th>Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for episode in season.episodes %}
+      <tr>
+        <td>{{ episode.episode_name }}</td>
+        <td><span class="badge badge-{{ episode.classification.status.lower() }}">{{ episode.classification.status }}</span></td>
+        <td>{{ episode.classification.reason }}</td>
+        <td>
+          {% if episode.classification.status == 'TRANSLATE' %}
+          <form action="/jobs/create" method="post" hx-post="/jobs/create" hx-target="body">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="media_path" value="{{ episode.path }}">
+            <input type="hidden" name="library_type" value="tv">
+            <button type="submit" class="primary">Translate</button>
+          </form>
+          {% else %}
+          <span class="text-muted">—</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endfor %}
+
+<p><a href="/tv">Back to TV shows</a></p>
+{% endblock %}

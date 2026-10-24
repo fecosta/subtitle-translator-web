@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+
+{% block title %}Movies - Subtitle Translator{% endblock %}
+
+{% block content %}
+<h1>Movies</h1>
+
+<div class="toolbar">
+  <form method="get" action="/movies" class="inline">
+    <input type="search" name="q" value="{{ q or '' }}" placeholder="Search movies...">
+    <button type="submit">Search</button>
+  </form>
+
+  <div class="filters">
+    <a href="/movies" class="{% if not status_filter %}active{% endif %}">All</a>
+    <a href="/movies?status=translate" class="{% if status_filter == 'translate' %}active{% endif %}">Need Translation</a>
+    <a href="/movies?status=complete" class="{% if status_filter == 'complete' %}active{% endif %}">Complete</a>
+    <a href="/movies?status=no_source" class="{% if status_filter == 'no_source' %}active{% endif %}">No Source</a>
+    <a href="/movies?status=unsupported" class="{% if status_filter == 'unsupported' %}active{% endif %}">Unsupported</a>
+  </div>
+</div>
+
+<div class="card">
+  {% if movies %}
+  <table>
+    <thead>
+      <tr>
+        <th>Title</th>
+        <th>Status</th>
+        <th>Source</th>
+        <th>Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for movie in movies %}
+      <tr>
+        <td><a href="/movies/detail?path={{ movie.path | urlencode }}">{{ movie.title }}</a></td>
+        <td><span class="badge badge-{{ movie.classification.status.lower() }}">{{ movie.classification.status }}</span></td>
+        <td>{{ movie.classification.reason }}</td>
+        <td>
+          {% if movie.classification.status == 'TRANSLATE' %}
+          <form action="/jobs/create" method="post" hx-post="/jobs/create" hx-target="body">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="media_path" value="{{ movie.path }}">
+            <input type="hidden" name="library_type" value="movie">
+            <button type="submit" class="primary">Translate</button>
+          </form>
+          {% else %}
+          <span class="text-muted">—</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty-state">No movies found.</div>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,35 @@
+<tr id="job-{{ job.id }}">
+  <td>{{ job.id }}</td>
+  <td>{{ job.title }}</td>
+  <td><span class="badge badge-{{ job.status.lower() }}">{{ job.status }}</span></td>
+  <td>
+    {% if job.progress_total > 0 %}
+    <div class="progress-bar">
+      <div style="width: {{ (job.progress_current / job.progress_total * 100) | int }}%"></div>
+    </div>
+    <small>{{ job.progress_current }} / {{ job.progress_total }}</small>
+    {% else %}
+    <span class="text-muted">—</span>
+    {% endif %}
+  </td>
+  <td>
+    {% if job.source_type == 'external' %}
+    {{ job.source_path | default('', true) | basename }}
+    {% else %}
+    embedded stream {{ job.source_stream_index }}
+    {% endif %}
+  </td>
+  <td><code>{{ job.output_path | basename }}</code></td>
+  <td><small>{{ job.created_at[:19] | replace('T', ' ') }}</small></td>
+  <td>
+    {% if job.status in ('FAILED', 'INTERRUPTED') %}
+    <form action="/jobs/{{ job.id }}/retry" method="post" hx-post="/jobs/{{ job.id }}/retry" hx-target="#job-{{ job.id }}" hx-swap="outerHTML">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit">Retry</button>
+    </form>
+    {% endif %}
+    {% if job.error_message %}
+    <div class="error-message"><small>{{ job.error_message }}</small></div>
+    {% endif %}
+  </td>
+</tr>

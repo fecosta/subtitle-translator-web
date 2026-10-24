@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+
+{% block title %}TV Shows - Subtitle Translator{% endblock %}
+
+{% block content %}
+<h1>TV Shows</h1>
+
+<div class="toolbar">
+  <form method="get" action="/tv" class="inline">
+    <input type="search" name="q" value="{{ q or '' }}" placeholder="Search shows...">
+    <button type="submit">Search</button>
+  </form>
+</div>
+
+<div class="card">
+  {% if shows %}
+  <table>
+    <thead>
+      <tr>
+        <th>Show</th>
+        <th>Seasons</th>
+        <th>Episodes</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for series in shows %}
+      <tr>
+        <td><a href="/tv/show?show={{ series.name | urlencode }}">{{ series.name }}</a></td>
+        <td>{{ series.seasons | length }}</td>
+        <td>{% set total = namespace(value=0) %}{% for season in series.seasons %}{% set total.value = total.value + season.episodes | length %}{% endfor %}{{ total.value }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty-state">No TV shows found.</div>
+  {% endif %}
+</div>
+{% endblock %}

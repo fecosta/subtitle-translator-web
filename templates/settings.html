@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+
+{% block title %}Settings - Subtitle Translator{% endblock %}
+
+{% block content %}
+<h1>Settings</h1>
+
+<div class="card">
+  <h2>Configuration</h2>
+  <table>
+    <tbody>
+      <tr>
+        <td>Movie library path</td>
+        <td><code>{{ settings.movie_path }}</code></td>
+      </tr>
+      <tr>
+        <td>TV library path</td>
+        <td><code>{{ settings.tv_path }}</code></td>
+      </tr>
+      <tr>
+        <td>Database</td>
+        <td><code>{{ settings.database_url }}</code></td>
+      </tr>
+      <tr>
+        <td>Application state</td>
+        <td><code>{{ settings.app_state_path }}</code></td>
+      </tr>
+      <tr>
+        <td>OpenAI API key</td>
+        <td>
+          {% if settings.api_key_configured %}
+          <span class="badge badge-complete">Configured</span>
+          {% else %}
+          <span class="badge badge-failed">Not configured</span>
+          {% endif %}
+        </td>
+      </tr>
+      <tr>
+        <td>OpenAI model</td>
+        <td><code>{{ settings.openai_model }}</code></td>
+      </tr>
+      <tr>
+        <td>Chunk size</td>
+        <td><code>{{ settings.chunk_size }}</code></td>
+      </tr>
+      <tr>
+        <td>Listen address</td>
+        <td><code>{{ settings.host }}:{{ settings.port }}</code></td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p class="text-muted">
+    Settings are loaded from environment variables. Restart the application to apply changes.
+  </p>
+</div>
+
+<div class="card">
+  <h2>Security Notes</h2>
+  <ul>
+    <li>The application binds to <code>{{ settings.host }}</code> by default and is not exposed to the public internet.</li>
+    <li>Access it securely via SSH port forwarding: <code>ssh -L 8090:127.0.0.1:8090 your-vps</code></li>
+    <li>Existing subtitles are never overwritten automatically.</li>
+    <li>Media paths are validated against the configured movie and TV roots.</li>
+  </ul>
+</div>
+{% endblock %}

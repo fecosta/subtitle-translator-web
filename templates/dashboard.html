@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+
+{% block title %}Dashboard - Subtitle Translator{% endblock %}
+
+{% block content %}
+<h1>Dashboard</h1>
+
+<div class="toolbar">
+  <form action="/scan" method="post" hx-post="/scan" hx-target="#scan-result">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="primary">Refresh Library</button>
+  </form>
+  <span id="scan-result"></span>
+</div>
+
+<div class="card">
+  <h2>Library Overview</h2>
+  <div class="card-grid">
+    <div class="stat">
+      <span class="stat-value">{{ stats.movies_total }}</span>
+      <span class="stat-label">Movies</span>
+    </div>
+    <div class="stat">
+      <span class="stat-value">{{ stats.episodes_total }}</span>
+      <span class="stat-label">TV Episodes</span>
+    </div>
+    <div class="stat">
+      <span class="stat-value">{{ stats.movies_complete + stats.episodes_complete }}</span>
+      <span class="stat-label">Complete pt-BR</span>
+    </div>
+    <div class="stat">
+      <span class="stat-value">{{ stats.movies_translate + stats.episodes_translate }}</span>
+      <span class="stat-label">Need Translation</span>
+    </div>
+    <div class="stat">
+      <span class="stat-value">{{ stats.movies_no_source + stats.episodes_no_source }}</span>
+      <span class="stat-label">No English Source</span>
+    </div>
+    <div class="stat">
+      <span class="stat-value">{{ stats.movies_unsupported + stats.episodes_unsupported + stats.movies_error + stats.episodes_error }}</span>
+      <span class="stat-label">Unsupported / Errors</span>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Jobs</h2>
+  <div class="card-grid">
+    <div class="stat">
+      <span class="stat-value">{{ counts.QUEUED }}</span>
+      <span class="stat-label">Queued</span>
+    </div>
+    <div class="stat">
+      <span class="stat-value">{{ counts.RUNNING }}</span>
+      <span class="stat-label">Running</span>
+    </div>
+    <div class="stat">
+      <span class="stat-value">{{ counts.COMPLETED }}</span>
+      <span class="stat-label">Completed</span>
+    </div>
+    <div class="stat">
+      <span class="stat-value">{{ counts.FAILED }}</span>
+      <span class="stat-label">Failed</span>
+    </div>
+    <div class="stat">
+      <span class="stat-value">{{ counts.INTERRUPTED }}</span>
+      <span class="stat-label">Interrupted</span>
+    </div>
+  </div>
+  <p><a href="/jobs">View all jobs</a></p>
+</div>
+{% endblock %}
