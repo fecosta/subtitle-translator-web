@@ -165,15 +165,15 @@ async def test_concurrent_create_job_rejects_duplicate_active(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_single_process_enforcement(tmp_path: Path):
-    """A second process must be refused while heartbeats from the first are fresh."""
+    """A second process must be refused while ownership from the first is fresh."""
     db_path = tmp_path / "jobs.db"
     db1 = Database(str(db_path))
     await db1.migrate()
-    await db1.register_heartbeat()
+    await db1.acquire_ownership()
 
     db2 = Database(str(db_path))
     with pytest.raises(JobQueueError, match="Another process"):
-        await db2.ensure_single_process()
+        await db2.acquire_ownership()
 
 
 @pytest.mark.asyncio
@@ -200,7 +200,7 @@ async def test_interrupted_job_with_existing_output_is_recovered(tmp_path: Path)
     db_path = tmp_path / "jobs.db"
     db = Database(str(db_path))
     await db.migrate()
-    await db.register_heartbeat()
+    await db.acquire_ownership()
 
     job = await db.create_job(
         media_type="movie",
@@ -277,7 +277,7 @@ async def test_embedded_extraction_uses_stable_path(tmp_path: Path):
     db_path = tmp_path / "jobs.db"
     db = Database(str(db_path))
     await db.migrate()
-    await db.register_heartbeat()
+    await db.acquire_ownership()
 
     job = await db.create_job(
         media_type="movie",
@@ -345,7 +345,7 @@ async def test_incomplete_existing_output_is_rejected(tmp_path: Path):
     db_path = tmp_path / "jobs.db"
     db = Database(str(db_path))
     await db.migrate()
-    await db.register_heartbeat()
+    await db.acquire_ownership()
 
     job = await db.create_job(
         media_type="movie",
@@ -419,7 +419,7 @@ async def test_embedded_interrupted_job_resumes_from_checkpoint(tmp_path: Path):
     db_path = tmp_path / "jobs.db"
     db = Database(str(db_path))
     await db.migrate()
-    await db.register_heartbeat()
+    await db.acquire_ownership()
 
     job = await db.create_job(
         media_type="movie",
@@ -570,3 +570,255 @@ def test_missing_media_roots_preserve_cache(tmp_path: Path):
     )
     loaded.load()
     assert len(loaded.movies) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_startup_ownership_is_atomic(tmp_path: Path):
+    """Exactly one of two simultaneous startup attempts may acquire ownership."""
+    db_path = tmp_path / "jobs.db"
+    db1 = Database(str(db_path))
+    await db1.migrate()
+    db2 = Database(str(db_path))
+
+    async def try_acquire(db: Database):
+        try:
+            await db.acquire_ownership()
+            return "acquired"
+        except JobQueueError:
+            return "rejected"
+
+    results = await asyncio.gather(try_acquire(db1), try_acquire(db2))
+    assert sorted(results) == ["acquired", "rejected"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_waits_for_active_translation_and_keeps_ownership(tmp_path: Path):
+    """Stop() waits for the translation thread; ownership is held until it finishes."""
+    import time
+
+    movies = tmp_path / "movies"
+    state = tmp_path / "state"
+    movies.mkdir(parents=True)
+    state.mkdir(parents=True)
+
+    video = movies / "Movie.mkv"
+    video.write_bytes(b"fake video")
+    source = movies / "Movie.eng.srt"
+    source.write_text(
+        "1\n00:00:01,000 --> 00:00:04,000\nHello.\n\n"
+        "2\n00:00:05,000 --> 00:00:08,000\nWorld.\n"
+    )
+
+    db_path = tmp_path / "jobs.db"
+    db = Database(str(db_path))
+    await db.migrate()
+    await db.acquire_ownership()
+
+    job = await db.create_job(
+        media_type="movie",
+        media_path=str(video),
+        source_type="external",
+        source_path=str(source),
+        source_stream_index=None,
+        output_path=str(movies / "Movie.pt-BR.srt"),
+        title="Movie",
+        library_type="movie",
+    )
+
+    from subtitle_translator.config import Settings
+
+    settings = Settings(
+        host="127.0.0.1",
+        port=8090,
+        movie_path=movies,
+        tv_path=tmp_path / "tv",
+        database_url="sqlite:///" + str(db_path),
+        openai_api_key="dummy",
+        openai_model="gpt-4o-mini",
+        chunk_size=40,
+        secret_key=b"test",
+        app_state_path=state,
+    )
+
+    slow_started = {"at": None}
+
+    def slow_translate(model: str, instructions: str, input_text: str) -> str:
+        slow_started["at"] = time.monotonic()
+        time.sleep(0.5)
+        return _mock_translate(model, instructions, input_text)
+
+    worker = TranslationWorker(db, settings, slow_translate)
+    await worker.start()
+
+    # Wait until the blocking translation has started.
+    for _ in range(50):
+        await asyncio.sleep(0.02)
+        if slow_started["at"] is not None:
+            break
+    assert slow_started["at"] is not None
+
+    # While the translation thread is active, this process still owns the queue.
+    db_check = Database(str(db_path))
+    with pytest.raises(JobQueueError, match="Another process"):
+        await db_check.acquire_ownership()
+
+    # Stop returns only after the translation thread finishes.
+    stop_start = time.monotonic()
+    await worker.stop()
+    assert time.monotonic() - stop_start >= 0.4
+
+    updated = await db.get_job(job.id)
+    assert updated.status == "COMPLETED"
+
+    # After graceful stop, release ownership so a new process can take over.
+    await db.unregister_heartbeat()
+
+    db_new = Database(str(db_path))
+    await db_new.acquire_ownership()
+    await db_new.unregister_heartbeat()
+
+
+@pytest.mark.asyncio
+async def test_existing_output_with_checkpoint_complete_is_accepted(tmp_path: Path):
+    """A complete output with a stale checkpoint is accepted; checkpoint is removed."""
+    movies = tmp_path / "movies"
+    state = tmp_path / "state"
+    movies.mkdir(parents=True)
+    state.mkdir(parents=True)
+
+    video = movies / "Movie.mkv"
+    video.write_bytes(b"fake video")
+    source = movies / "Movie.eng.srt"
+    source.write_text(
+        "1\n00:00:01,000 --> 00:00:04,000\nHello.\n\n"
+        "2\n00:00:05,000 --> 00:00:08,000\nWorld.\n"
+    )
+    output = movies / "Movie.pt-BR.srt"
+    output.write_text(
+        "1\n00:00:01,000 --> 00:00:04,000\nOlá.\n\n"
+        "2\n00:00:05,000 --> 00:00:08,000\nMundo.\n"
+    )
+    checkpoint = movies / "Movie.pt-BR.srt.checkpoint.json"
+    checkpoint.write_text("{}")
+
+    db_path = tmp_path / "jobs.db"
+    db = Database(str(db_path))
+    await db.migrate()
+    await db.acquire_ownership()
+
+    job = await db.create_job(
+        media_type="movie",
+        media_path=str(video),
+        source_type="external",
+        source_path=str(source),
+        source_stream_index=None,
+        output_path=str(output),
+        title="Movie",
+        library_type="movie",
+    )
+
+    from subtitle_translator.config import Settings
+
+    settings = Settings(
+        host="127.0.0.1",
+        port=8090,
+        movie_path=movies,
+        tv_path=tmp_path / "tv",
+        database_url="sqlite:///" + str(db_path),
+        openai_api_key="dummy",
+        openai_model="gpt-4o-mini",
+        chunk_size=40,
+        secret_key=b"test",
+        app_state_path=state,
+    )
+
+    translate_calls = {"count": 0}
+
+    def counting_translate(*args, **kwargs):
+        translate_calls["count"] += 1
+        return _mock_translate(*args, **kwargs)
+
+    worker = TranslationWorker(db, settings, counting_translate)
+    await worker.start()
+
+    for _ in range(30):
+        await asyncio.sleep(0.1)
+        counts = await db.job_counts()
+        if counts["COMPLETED"] + counts["FAILED"] > 0:
+            break
+
+    await worker.stop()
+
+    updated = await db.get_job(job.id)
+    assert updated.status == "COMPLETED"
+    assert translate_calls["count"] == 0
+    assert not checkpoint.exists()
+
+
+@pytest.mark.asyncio
+async def test_existing_output_with_checkpoint_incomplete_is_rejected(tmp_path: Path):
+    """An incomplete output plus a checkpoint must not be overwritten automatically."""
+    movies = tmp_path / "movies"
+    state = tmp_path / "state"
+    movies.mkdir(parents=True)
+    state.mkdir(parents=True)
+
+    video = movies / "Movie.mkv"
+    video.write_bytes(b"fake video")
+    source = movies / "Movie.eng.srt"
+    source.write_text(
+        "1\n00:00:01,000 --> 00:00:04,000\nHello.\n\n"
+        "2\n00:00:05,000 --> 00:00:08,000\nWorld.\n"
+    )
+    output = movies / "Movie.pt-BR.srt"
+    output.write_text("incomplete output\n")
+    checkpoint = movies / "Movie.pt-BR.srt.checkpoint.json"
+    checkpoint.write_text("{}")
+
+    db_path = tmp_path / "jobs.db"
+    db = Database(str(db_path))
+    await db.migrate()
+    await db.acquire_ownership()
+
+    job = await db.create_job(
+        media_type="movie",
+        media_path=str(video),
+        source_type="external",
+        source_path=str(source),
+        source_stream_index=None,
+        output_path=str(output),
+        title="Movie",
+        library_type="movie",
+    )
+
+    from subtitle_translator.config import Settings
+
+    settings = Settings(
+        host="127.0.0.1",
+        port=8090,
+        movie_path=movies,
+        tv_path=tmp_path / "tv",
+        database_url="sqlite:///" + str(db_path),
+        openai_api_key="dummy",
+        openai_model="gpt-4o-mini",
+        chunk_size=40,
+        secret_key=b"test",
+        app_state_path=state,
+    )
+
+    worker = TranslationWorker(db, settings, _mock_translate)
+    await worker.start()
+
+    for _ in range(30):
+        await asyncio.sleep(0.1)
+        counts = await db.job_counts()
+        if counts["FAILED"] > 0:
+            break
+
+    await worker.stop()
+
+    updated = await db.get_job(job.id)
+    assert updated.status == "FAILED"
+    assert "does not match the source" in updated.error_message
+    assert output.exists()
+    assert checkpoint.exists()
