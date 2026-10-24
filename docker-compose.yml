@@ -1,0 +1,25 @@
+version: "3.8"
+
+services:
+  subtitle-translator:
+    build: .
+    container_name: subtitle-translator
+    ports:
+      # Bind the container port to localhost only on the host.
+      - "127.0.0.1:8090:8090"
+    env_file:
+      - .env
+    environment:
+      # Inside the container listen on all interfaces; the host only exposes
+      # 127.0.0.1:8090 above.
+      HOST: "0.0.0.0"
+      PORT: "8090"
+      MOVIE_PATH: "/media/movies"
+      TV_PATH: "/media/tv"
+      DATABASE_URL: "sqlite:////app/data/subtitle_translator.db"
+      APP_STATE_PATH: "/app/data"
+    volumes:
+      - ${MOVIE_PATH:-./media/movies}:/media/movies:ro
+      - ${TV_PATH:-./media/tv}:/media/tv:ro
+      - ${APP_STATE_PATH:-./data}:/app/data
+    restart: unless-stopped

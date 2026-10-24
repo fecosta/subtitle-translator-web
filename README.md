@@ -1,0 +1,99 @@
+# Subtitle Translator
+
+Self-hosted web application that finds English subtitle sources in your movie/TV library and translates them to Brazilian Portuguese using OpenAI.
+
+Built with **FastAPI**, **Jinja2**, **HTMX**, **SQLite**, and **FFmpeg**.
+
+## Features
+
+- **Library browsers** for movies and TV shows with search/filter.
+- **Subtitle detection** that classifies each video as complete, translate candidate, no source, unsupported, or error.
+- **Forced-only subtitle handling**: videos with only a forced English track are flagged so they are not treated as full translations.
+- **SQLite-backed job queue** with one FIFO worker, progress reporting, crash recovery, and retry.
+- **CSRF protection** on all state-changing forms.
+- **Path validation** so the web UI can only touch configured media roots.
+- **CLI wrappers** (`scan.py`, `translate_srt.py`, `translate_episode.py`, `batch_translate.py`) remain usable.
+
+## Requirements
+
+- Python 3.10+
+- [uv](https://docs.astral.sh/uv/) (used for dependency management)
+- FFmpeg / FFprobe (required for embedded subtitle extraction)
+- OpenAI API key
+
+## Quick start (native)
+
+```bash
+# 1. Install dependencies
+uv sync
+
+# 2. Configure environment
+cp .env.example .env
+# Edit .env and set OPENAI_API_KEY and media paths.
+
+# 3. Run the server (binds to 127.0.0.1:8090 by default)
+uv run uvicorn subtitle_translator.web.app:app --host 127.0.0.1 --port 8090
+```
+
+Open http://127.0.0.1:8090.
+
+## Configuration
+
+Copy `.env.example` to `.env` and adjust values:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OPENAI_API_KEY` | — | Required. Your OpenAI API key. |
+| `HOST` | `127.0.0.1` | Bind address used by the running app for display/links. |
+| `PORT` | `8090` | Port used by the running app for display/links. |
+| `MOVIE_PATH` | `~/media/movies` | Root directory for movie files. |
+| `TV_PATH` | `~/media/tv` | Root directory for TV files. |
+| `DATABASE_URL` | `sqlite:///.../data/subtitle_translator.db` | SQLite database path. Use an absolute path. |
+| `APP_STATE_PATH` | `~/subtitle-translator-state` | Persistent state directory (library cache). |
+| `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model used for translation. |
+| `CHUNK_SIZE` | `40` | Subtitle entries translated per LLM call. |
+| `SECRET_KEY` | dev secret | Change in production; used to sign CSRF cookies. |
+
+## Development & testing
+
+```bash
+# Run the test suite (no NAS, no real OpenAI calls, no production media)
+uv run pytest -q
+
+# Run a read-only scan from the CLI
+uv run python scan.py ~/media/movies --candidates-only
+```
+
+Tests use synthetic fixtures under `/tmp/opencode/subtitle-translator-test/` and mock `probe_subtitles` where FFmpeg is unavailable.
+
+## Docker
+
+```bash
+# Build and start with localhost-only port binding
+cp .env.example .env
+# Edit .env for container paths, e.g. MOVIE_PATH=/media/movies
+docker compose up -d
+```
+
+The compose file maps port `127.0.0.1:8090:8090`, so the web UI is only reachable from the Docker host itself. Media folders are mounted read-only; the state/database folder is mounted read-write.
+
+To stop:
+
+```bash
+docker compose down
+```
+
+## Deployment: Mac Mini with Docker
+
+See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for a step-by-step guide including SSH port forwarding from another machine.
+
+## Security notes
+
+- The default bind address is `127.0.0.1` so the app is not exposed to the network.
+- CSRF tokens are signed with `SECRET_KEY` and validated on every `POST`.
+- Media paths are resolved and checked against the configured `MOVIE_PATH`/`TV_PATH` roots; symlinks that escape the roots are rejected.
+- Keep `.env` out of version control (it is already ignored).
+
+## Architecture
+
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for an overview of the components, data flow, and queue design.
