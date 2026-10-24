@@ -28,6 +28,7 @@ _settings: Settings | None = None
 _database: Database | None = None
 _library: LibraryService | None = None
 _worker: TranslationWorker | None = None
+_heartbeat_task: asyncio.Task | None = None
 
 
 def get_settings() -> Settings:
@@ -54,9 +55,21 @@ def get_worker() -> TranslationWorker:
     return _worker
 
 
+_HEARTBEAT_INTERVAL_SECONDS = 10
+
+
+async def _heartbeat_loop(database: Database) -> None:
+    while True:
+        await asyncio.sleep(_HEARTBEAT_INTERVAL_SECONDS)
+        try:
+            await database.update_heartbeat()
+        except Exception:
+            break
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _settings, _database, _library, _worker
+    global _settings, _database, _library, _worker, _heartbeat_task
 
     _settings = load_settings()
     _settings.app_state_path.mkdir(parents=True, exist_ok=True)
@@ -64,6 +77,12 @@ async def lifespan(app: FastAPI):
 
     _database = Database(_settings.database_url)
     await _database.migrate()
+
+    # Enforce the single-process worker topology. A second process pointing at
+    # the same database will fail to start while heartbeats from the first are
+    # still fresh.
+    await _database.ensure_single_process()
+    await _database.register_heartbeat()
     await _database.reset_running_jobs()
 
     _library = LibraryService(
@@ -77,10 +96,22 @@ async def lifespan(app: FastAPI):
     _worker = TranslationWorker(_database, _settings, translate_fn)
     await _worker.start()
 
+    _heartbeat_task = asyncio.create_task(_heartbeat_loop(_database))
+
     yield
+
+    if _heartbeat_task is not None:
+        _heartbeat_task.cancel()
+        try:
+            await _heartbeat_task
+        except asyncio.CancelledError:
+            pass
 
     if _worker is not None:
         await _worker.stop()
+
+    if _database is not None:
+        await _database.unregister_heartbeat()
 
 
 def create_app() -> FastAPI:
@@ -288,7 +319,7 @@ async def create_job(
             media_path=str(resolved),
             source_type=source.kind,
             source_path=str(source.path) if source.path else None,
-            source_stream_index=source.stream_index,
+            source_stream_index=source.subtitle_stream_index,
             output_path=str(output_path),
             title=title,
             library_type=detected_library_type,

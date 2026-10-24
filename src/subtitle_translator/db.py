@@ -38,10 +38,26 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_media ON jobs(media_path);
 
+-- Only one active job per output path. This prevents duplicate queued/running
+-- jobs for the same subtitle across concurrent web requests or processes.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_active_output
+ON jobs(output_path) WHERE status IN ('QUEUED', 'RUNNING');
+
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- Process heartbeats enforce the single-process worker topology and let
+-- startup recovery distinguish crashed workers from active ones.
+CREATE TABLE IF NOT EXISTS worker_heartbeats (
+    process_id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    last_heartbeat TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_worker_heartbeats_last
+ON worker_heartbeats(last_heartbeat);
 """
 
 
@@ -99,6 +115,12 @@ def _process_id() -> str:
     return f"{os.getpid()}@{datetime.now(timezone.utc).isoformat()}"
 
 
+def _heartbeat_cutoff(threshold_seconds: int) -> str:
+    from datetime import timedelta
+
+    return (datetime.now(timezone.utc) - timedelta(seconds=threshold_seconds)).isoformat()
+
+
 def _row_to_job(row: sqlite3.Row) -> Job:
     return Job(
         id=row["id"],
@@ -125,6 +147,11 @@ class Database:
     def __init__(self, database_url: str):
         self.database_url = database_url
         self._lock = asyncio.Lock()
+        self._process_id = _process_id()
+
+    @property
+    def process_id(self) -> str:
+        return self._process_id
 
     @property
     def _db_path(self) -> Path:
@@ -138,7 +165,13 @@ class Database:
             await db.executescript(SCHEMA)
             await db.commit()
 
-    async def reset_running_jobs(self) -> int:
+    async def reset_running_jobs(self, heartbeat_threshold_seconds: int = 30) -> int:
+        """Mark RUNNING jobs as INTERRUPTED when their owning process is gone.
+
+        Jobs owned by processes that still send heartbeats are left untouched.
+        Callers must ensure no other active process exists before invoking this.
+        """
+        cutoff = _heartbeat_cutoff(threshold_seconds=heartbeat_threshold_seconds)
         async with self._lock, aiosqlite.connect(self.database_url) as db:
             db.row_factory = aiosqlite.Row
             cursor = await db.execute(
@@ -146,8 +179,13 @@ class Database:
                 UPDATE jobs
                 SET status = 'INTERRUPTED', process_id = NULL
                 WHERE status = 'RUNNING'
+                  AND process_id NOT IN (
+                      SELECT process_id FROM worker_heartbeats
+                      WHERE last_heartbeat > ?
+                  )
                 RETURNING id
-                """
+                """,
+                (cutoff,),
             )
             rows = await cursor.fetchall()
             await db.commit()
@@ -167,79 +205,114 @@ class Database:
     ) -> Job:
         async with self._lock, aiosqlite.connect(self.database_url) as db:
             db.row_factory = aiosqlite.Row
-            cursor = await db.execute(
-                """
-                SELECT id, status FROM jobs
-                WHERE output_path = ? AND status IN ('QUEUED', 'RUNNING')
-                LIMIT 1
-                """,
-                (output_path,),
-            )
-            existing = await cursor.fetchone()
-            if existing:
-                raise JobQueueError(
-                    f"An active job already exists for this output (id={existing['id']})."
+            try:
+                cursor = await db.execute(
+                    """
+                    INSERT INTO jobs (
+                        media_type, media_path, source_type, source_path,
+                        source_stream_index, output_path, status, created_at,
+                        title, library_type
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?)
+                    RETURNING *
+                    """,
+                    (
+                        media_type,
+                        media_path,
+                        source_type,
+                        source_path,
+                        source_stream_index,
+                        output_path,
+                        _now(),
+                        title,
+                        library_type,
+                    ),
                 )
-
-            cursor = await db.execute(
-                """
-                INSERT INTO jobs (
-                    media_type, media_path, source_type, source_path,
-                    source_stream_index, output_path, status, created_at,
-                    title, library_type
-                ) VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?)
-                RETURNING *
-                """,
-                (
-                    media_type,
-                    media_path,
-                    source_type,
-                    source_path,
-                    source_stream_index,
-                    output_path,
-                    _now(),
-                    title,
-                    library_type,
-                ),
-            )
-            row = await cursor.fetchone()
-            await db.commit()
-            return _row_to_job(row)
+                row = await cursor.fetchone()
+                await db.commit()
+                return _row_to_job(row)
+            except sqlite3.IntegrityError as exc:
+                await db.rollback()
+                raise JobQueueError(
+                    f"An active job already exists for output: {output_path}"
+                ) from exc
 
     async def claim_next_job(self) -> Job | None:
-        async with self._lock, aiosqlite.connect(self.database_url) as db:
+        """Atomically claim the oldest queued job.
+
+        SQLite serializes concurrent UPDATE statements, so only one caller will
+        receive the returned row even across multiple processes.
+        """
+        now = _now()
+        async with aiosqlite.connect(self.database_url) as db:
             db.row_factory = aiosqlite.Row
             cursor = await db.execute(
                 """
-                SELECT * FROM jobs
-                WHERE status = 'QUEUED'
-                ORDER BY created_at ASC
-                LIMIT 1
-                """
-            )
-            row = await cursor.fetchone()
-            if not row:
-                return None
-
-            job_id = row["id"]
-            process_id = _process_id()
-            now = _now()
-            await db.execute(
-                """
                 UPDATE jobs
                 SET status = 'RUNNING', process_id = ?, started_at = ?
-                WHERE id = ?
+                WHERE id = (
+                    SELECT id FROM jobs
+                    WHERE status = 'QUEUED'
+                    ORDER BY created_at ASC
+                    LIMIT 1
+                )
+                RETURNING *
                 """,
-                (process_id, now, job_id),
+                (self._process_id, now),
+            )
+            row = await cursor.fetchone()
+            await db.commit()
+            return _row_to_job(row) if row else None
+
+    async def active_processes(self, threshold_seconds: int = 30) -> list[str]:
+        """Return process IDs with recent heartbeats."""
+        cutoff = _heartbeat_cutoff(threshold_seconds=threshold_seconds)
+        async with aiosqlite.connect(self.database_url) as db:
+            cursor = await db.execute(
+                "SELECT process_id FROM worker_heartbeats WHERE last_heartbeat > ?",
+                (cutoff,),
+            )
+            rows = await cursor.fetchall()
+            return [row[0] for row in rows]
+
+    async def ensure_single_process(self, threshold_seconds: int = 30) -> None:
+        """Refuse to start if another active process already owns this database."""
+        active = await self.active_processes(threshold_seconds=threshold_seconds)
+        other = [p for p in active if p != self._process_id]
+        if other:
+            raise JobQueueError(
+                "Another process is already running (single-process topology). "
+                f"Active heartbeats: {other}"
+            )
+
+    async def register_heartbeat(self) -> None:
+        now = _now()
+        async with aiosqlite.connect(self.database_url) as db:
+            await db.execute(
+                """
+                INSERT INTO worker_heartbeats (process_id, started_at, last_heartbeat)
+                VALUES (?, ?, ?)
+                ON CONFLICT(process_id) DO UPDATE SET last_heartbeat = excluded.last_heartbeat
+                """,
+                (self._process_id, now, now),
             )
             await db.commit()
 
-            cursor = await db.execute(
-                "SELECT * FROM jobs WHERE id = ?", (job_id,)
+    async def update_heartbeat(self) -> None:
+        now = _now()
+        async with aiosqlite.connect(self.database_url) as db:
+            await db.execute(
+                "UPDATE worker_heartbeats SET last_heartbeat = ? WHERE process_id = ?",
+                (now, self._process_id),
             )
-            row = await cursor.fetchone()
-            assert row is not None
-            return _row_to_job(row)
+            await db.commit()
+
+    async def unregister_heartbeat(self) -> None:
+        async with aiosqlite.connect(self.database_url) as db:
+            await db.execute(
+                "DELETE FROM worker_heartbeats WHERE process_id = ?",
+                (self._process_id,),
+            )
+            await db.commit()
 
     async def get_job(self, job_id: int) -> Job | None:
         async with aiosqlite.connect(self.database_url) as db:

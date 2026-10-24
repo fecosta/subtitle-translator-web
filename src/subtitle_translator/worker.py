@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import tempfile
+import hashlib
 from pathlib import Path
 from typing import Callable
 
@@ -11,18 +11,46 @@ from subtitle_translator.config import Settings
 from subtitle_translator.db import Database, Job, JobQueueError
 from subtitle_translator.subtitles import (
     SubtitleError,
-    VideoClassification,
-    classify_video,
     extract_embedded_subtitle,
 )
-from subtitle_translator.translate import TranslationError, translate_srt_file
+from subtitle_translator.translate import (
+    TranslationError,
+    checkpoint_path_for,
+    parse_srt,
+    translate_srt_file,
+)
 
 
 TranslateFn = Callable[[str, str, str], str]
 
 
+def _stable_extracted_path(state_path: Path, video: Path, stream_index: int) -> Path:
+    """Return a deterministic path for an extracted embedded subtitle.
+
+    Using a stable path instead of a temporary directory means retries reuse the
+    same source file and the translation checkpoint remains valid across
+    restarts.
+    """
+    video_hash = hashlib.sha256(str(video.resolve()).encode("utf-8")).hexdigest()[:16]
+    return state_path / "extracted" / video_hash / f"{video.stem}.s{stream_index}.eng.srt"
+
+
+def _output_appears_complete(input_path: Path, output_path: Path) -> bool:
+    """Check whether an existing output is a valid full translation."""
+    try:
+        input_entries = parse_srt(input_path.read_text(encoding="utf-8-sig"))
+        output_entries = parse_srt(output_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return False
+    return len(output_entries) > 0 and len(output_entries) == len(input_entries)
+
+
 class TranslationWorker:
-    """Single-process FIFO worker for the SQLite-backed job queue."""
+    """Single-process FIFO worker for the SQLite-backed job queue.
+
+    Blocking translation work runs in a thread pool so that the FastAPI event
+    loop stays responsive. One job is executed at a time.
+    """
 
     def __init__(
         self,
@@ -43,14 +71,23 @@ class TranslationWorker:
         self._task = asyncio.create_task(self._run_loop())
 
     async def stop(self) -> None:
+        """Signal the worker to stop and wait for the current job.
+
+        After a short grace period the run-loop task is cancelled. Any thread
+        still running will finish on its own; the next process startup will
+        recover the job via heartbeat checks.
+        """
         if self._task is None:
             return
         self._stop_event.set()
-        self._task.cancel()
         try:
-            await self._task
-        except asyncio.CancelledError:
-            pass
+            await asyncio.wait_for(self._task, timeout=30)
+        except asyncio.TimeoutError:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
         self._task = None
 
     async def _run_loop(self) -> None:
@@ -65,31 +102,41 @@ class TranslationWorker:
                 await asyncio.sleep(2)
                 continue
 
+            extracted_path: Path | None = None
             try:
-                await self._execute_job(job)
+                extracted_path = await self._execute_job(job)
                 await self.database.mark_completed(job.id)
+                if extracted_path is not None and extracted_path.exists():
+                    extracted_path.unlink()
             except Exception as exc:
                 try:
                     await self.database.mark_failed(job.id, str(exc))
                 except Exception:
                     pass
+                # Leave the extracted file in place so an interrupted embedded
+                # job can be retried without re-extracting.
                 await asyncio.sleep(2)
 
-    async def _execute_job(self, job: Job) -> None:
+    async def _execute_job(self, job: Job) -> Path | None:
+        loop = asyncio.get_running_loop()
+        return await asyncio.to_thread(self._execute_job_sync, job, loop)
+
+    def _execute_job_sync(
+        self, job: Job, loop: asyncio.AbstractEventLoop
+    ) -> Path | None:
+        """Run the translation body in a worker thread.
+
+        Returns the stable extracted path when an embedded subtitle was used, so
+        the caller can clean it up after the job is successfully persisted.
+        """
         media_path = Path(job.media_path)
         output_path = Path(job.output_path)
 
         if not media_path.exists():
             raise TranslationError(f"Media file no longer exists: {media_path}")
 
-        if output_path.exists():
-            raise TranslationError(
-                f"Output subtitle already exists: {output_path}. "
-                "Delete it manually if you want to retranslate."
-            )
-
         input_path: Path
-        cleanup_path: Path | None = None
+        extracted_path: Path | None = None
 
         if job.source_type == "external":
             if not job.source_path:
@@ -101,40 +148,75 @@ class TranslationWorker:
             if job.source_stream_index is None:
                 raise TranslationError("Embedded stream index is missing.")
 
-            tmp_dir = Path(tempfile.mkdtemp(prefix="subtitle-translator-"))
-            cleanup_path = tmp_dir
-            input_path = tmp_dir / f"{media_path.stem}.eng.srt"
-            extract_embedded_subtitle(media_path, job.source_stream_index, input_path)
+            extracted_path = _stable_extracted_path(
+                self.settings.app_state_path,
+                media_path,
+                job.source_stream_index,
+            )
+            if not extracted_path.exists():
+                extracted_path.parent.mkdir(parents=True, exist_ok=True)
+                extract_embedded_subtitle(
+                    media_path,
+                    job.source_stream_index,
+                    extracted_path,
+                )
+            input_path = extracted_path
         else:
             raise TranslationError(f"Unknown source type: {job.source_type}")
 
+        force = False
+        checkpoint_path = checkpoint_path_for(output_path)
+
+        if output_path.exists():
+            if checkpoint_path.exists():
+                # Previous run was interrupted before final cleanup. Resume from
+                # the checkpoint and overwrite the partial output atomically.
+                force = True
+            elif _output_appears_complete(input_path, output_path):
+                # The output is already valid; the caller will mark completed.
+                return extracted_path
+            else:
+                raise TranslationError(
+                    f"Output subtitle already exists: {output_path}. "
+                    "Delete it manually if you want to retranslate."
+                )
+
         def progress_callback(current: int, total: int) -> None:
-            asyncio.create_task(
-                self.database.update_progress(job.id, current, total)
+            asyncio.run_coroutine_threadsafe(
+                self.database.update_progress(job.id, current, total),
+                loop,
             )
 
-        try:
-            translate_srt_file(
-                input_path,
-                output_path,
-                model=self.settings.openai_model,
-                chunk_size=self.settings.chunk_size,
-                translate_fn=self.translate_fn,
-                progress_callback=progress_callback,
-                force=False,
-            )
-        finally:
-            if cleanup_path:
-                import shutil
+        translate_srt_file(
+            input_path,
+            output_path,
+            model=self.settings.openai_model,
+            chunk_size=self.settings.chunk_size,
+            translate_fn=self.translate_fn,
+            progress_callback=progress_callback,
+            force=force,
+        )
 
-                shutil.rmtree(cleanup_path, ignore_errors=True)
+        return extracted_path
 
 
 def build_translate_fn(settings: Settings) -> TranslateFn:
-    """Build the production OpenAI translate function."""
+    """Build the production OpenAI translate function.
+
+    The client is created lazily so the application can start and browse the
+    library without credentials. Translation jobs fail with a clear error if the
+    key is missing.
+    """
+    if not settings.openai_api_key:
+        def missing_key_translate(*args, **kwargs) -> str:
+            raise TranslationError(
+                "OpenAI API key is not configured. Set OPENAI_API_KEY and restart."
+            )
+        return missing_key_translate
+
     from openai import OpenAI
 
-    client = OpenAI(api_key=settings.openai_api_key or "")
+    client = OpenAI(api_key=settings.openai_api_key)
     return translate.make_openai_translate_fn(client)
 
 
