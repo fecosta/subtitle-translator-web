@@ -34,7 +34,8 @@ class SubtitleSource:
     kind: str  # "external" or "embedded"
     language: str  # normalized, e.g. "eng" or "por"
     path: Path | None = None  # for external
-    stream_index: int | None = None  # for embedded
+    stream_index: int | None = None  # absolute stream index from ffprobe
+    subtitle_stream_index: int | None = None  # 0-based index among subtitle streams
     codec: str = ""
     title: str = ""
     forced: bool = False
@@ -58,6 +59,37 @@ class SubtitleSource:
             return f"{tag} - {self.path.name}"
         return f"{tag} - stream {self.stream_index} ({self.codec})"
 
+    def to_dict(self) -> dict:
+        return {
+            "kind": self.kind,
+            "language": self.language,
+            "path": str(self.path) if self.path else None,
+            "stream_index": self.stream_index,
+            "subtitle_stream_index": self.subtitle_stream_index,
+            "codec": self.codec,
+            "title": self.title,
+            "forced": self.forced,
+            "sdh": self.sdh,
+            "usable": self.usable,
+            "reason": self.reason,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "SubtitleSource":
+        return cls(
+            kind=data.get("kind", ""),
+            language=data.get("language", ""),
+            path=Path(data["path"]) if data.get("path") else None,
+            stream_index=data.get("stream_index"),
+            subtitle_stream_index=data.get("subtitle_stream_index"),
+            codec=data.get("codec", ""),
+            title=data.get("title", ""),
+            forced=data.get("forced", False),
+            sdh=data.get("sdh", False),
+            usable=data.get("usable", True),
+            reason=data.get("reason", ""),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class VideoClassification:
@@ -66,6 +98,27 @@ class VideoClassification:
     reason: str
     sources: list[SubtitleSource] = field(default_factory=list)
     selected_source: SubtitleSource | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "video": str(self.video),
+            "status": self.status,
+            "reason": self.reason,
+            "sources": [s.to_dict() for s in self.sources],
+            "selected_source": self.selected_source.to_dict() if self.selected_source else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "VideoClassification":
+        return cls(
+            video=Path(data["video"]),
+            status=data["status"],
+            reason=data["reason"],
+            sources=[SubtitleSource.from_dict(s) for s in data.get("sources", [])],
+            selected_source=SubtitleSource.from_dict(data["selected_source"])
+            if data.get("selected_source")
+            else None,
+        )
 
 
 _LANGUAGE_RE = re.compile(
@@ -216,7 +269,7 @@ def probe_subtitles(video: Path) -> list[dict]:
 def _parse_embedded_subtitles(streams: list[dict]) -> list[SubtitleSource]:
     sources: list[SubtitleSource] = []
 
-    for stream in streams:
+    for subtitle_index, stream in enumerate(streams):
         tags = stream.get("tags", {}) or {}
         language = normalize_language(tags.get("language"))
         title = tags.get("title", "") or ""
@@ -235,6 +288,7 @@ def _parse_embedded_subtitles(streams: list[dict]) -> list[SubtitleSource]:
                 kind="embedded",
                 language=language,
                 stream_index=stream.get("index"),
+                subtitle_stream_index=subtitle_index,
                 codec=codec,
                 title=title,
                 forced=forced,
@@ -354,10 +408,15 @@ def classify_video(video: Path) -> VideoClassification:
 
 def extract_embedded_subtitle(
     video: Path,
-    stream_index: int,
+    subtitle_stream_index: int,
     output: Path,
 ) -> None:
-    """Extract an embedded subtitle stream to an SRT file using ffmpeg."""
+    """Extract an embedded subtitle stream to an SRT file using ffmpeg.
+
+    ``subtitle_stream_index`` is the zero-based index among subtitle streams
+    (as returned by ``ffprobe -select_streams s``), not the absolute stream
+    index. FFmpeg ``-map 0:s:N`` uses this subtitle-relative index.
+    """
     try:
         result = subprocess.run(
             [
@@ -368,7 +427,7 @@ def extract_embedded_subtitle(
                 "-i",
                 str(video),
                 "-map",
-                f"0:s:{stream_index}",
+                f"0:s:{subtitle_stream_index}",
                 "-c:s",
                 "srt",
                 str(output),
@@ -384,7 +443,7 @@ def extract_embedded_subtitle(
 
     if result.returncode != 0:
         raise SubtitleError(
-            f"ffmpeg extraction failed for stream {stream_index}: {result.stderr.strip()}"
+            f"ffmpeg extraction failed for subtitle stream {subtitle_stream_index}: {result.stderr.strip()}"
         )
 
     if not output.exists() or output.stat().st_size == 0:

@@ -90,11 +90,7 @@ class LibraryService:
             self._movies = [
                 Movie(
                     path=Path(m["path"]),
-                    classification=VideoClassification(
-                        video=Path(m["classification"]["video"]),
-                        status=m["classification"]["status"],
-                        reason=m["classification"]["reason"],
-                    ),
+                    classification=VideoClassification.from_dict(m["classification"]),
                 )
                 for m in data.get("movies", [])
             ]
@@ -104,11 +100,7 @@ class LibraryService:
                     show=e["show"],
                     season=e["season"],
                     episode_name=e["episode_name"],
-                    classification=VideoClassification(
-                        video=Path(e["classification"]["video"]),
-                        status=e["classification"]["status"],
-                        reason=e["classification"]["reason"],
-                    ),
+                    classification=VideoClassification.from_dict(e["classification"]),
                 )
                 for e in data.get("episodes", [])
             ]
@@ -122,11 +114,7 @@ class LibraryService:
             "movies": [
                 {
                     "path": str(m.path),
-                    "classification": {
-                        "video": str(m.classification.video),
-                        "status": m.classification.status,
-                        "reason": m.classification.reason,
-                    },
+                    "classification": m.classification.to_dict(),
                 }
                 for m in self._movies
             ],
@@ -136,11 +124,7 @@ class LibraryService:
                     "show": e.show,
                     "season": e.season,
                     "episode_name": e.episode_name,
-                    "classification": {
-                        "video": str(e.classification.video),
-                        "status": e.classification.status,
-                        "reason": e.classification.reason,
-                    },
+                    "classification": e.classification.to_dict(),
                 }
                 for e in self._episodes
             ],
@@ -151,9 +135,20 @@ class LibraryService:
         self._load_cache()
 
     async def scan(self) -> dict[str, int]:
-        """Scan configured media roots and cache results."""
+        """Scan configured media roots and cache results.
+
+        If neither media root is available the scan is aborted and the existing
+        cache is preserved, so a transient NAS outage is not treated as an empty
+        library.
+        """
         self.state_path.mkdir(parents=True, exist_ok=True)
         self._last_scan_error = None
+
+        if not self.movie_path.exists() and not self.tv_path.exists():
+            self._last_scan_error = (
+                f"Media roots do not exist: {self.movie_path}, {self.tv_path}"
+            )
+            raise FileNotFoundError(self._last_scan_error)
 
         movies: list[Movie] = []
         episodes: list[Episode] = []
