@@ -53,9 +53,9 @@
    - `UNSUPPORTED` if the only English source uses an unsupported codec.
    - `ERROR` if probing fails and no external English source exists.
 3. **Queueing**: The user clicks *Translate* in the UI. The route validates the path, re-classifies the video, and inserts a row into the SQLite `jobs` table with status `QUEUED`.
-4. **Worker**: A single asyncio task runs inside the FastAPI process. It atomically claims the oldest `QUEUED` job. The blocking body of each job (FFmpeg extraction and OpenAI requests) runs in a thread pool via `asyncio.to_thread()` so the web event loop stays responsive. Embedded subtitles are extracted to a deterministic path under `APP_STATE_PATH/extracted/` so retries use a stable source identity.
+4. **Worker**: A single asyncio task runs inside the FastAPI process. It atomically claims the oldest `QUEUED` job. The blocking body of each job (FFmpeg extraction and OpenAI requests) runs in a thread pool via `asyncio.to_thread()` so the web event loop stays responsive. Embedded subtitles are extracted to a deterministic path under `APP_STATE_PATH/extracted/` so retries use a stable source identity. Shutdown waits for the active translation thread to finish before releasing ownership, so subtitles and checkpoints are never written after the heartbeat disappears.
 5. **Progress**: During translation the worker schedules SQLite progress updates back to the event loop; the jobs page polls via HTMX.
-6. **Recovery**: On startup the app checks process heartbeats. If no other active process is found, it registers its own heartbeat, then marks stale `RUNNING` jobs as `INTERRUPTED` so they can be retried.
+6. **Recovery**: On startup the app atomically acquires ownership through the `worker_heartbeats` table. If another active process already owns the queue, startup fails. Once ownership is acquired, stale `RUNNING` jobs are marked `INTERRUPTED` so they can be retried.
 
 ## Job queue schema
 
@@ -85,6 +85,15 @@ On startup the app calls `ensure_single_process()` and `reset_running_jobs()`. T
 The worker is intentionally a single asyncio task inside the same process as the web server. This keeps operations simple and avoids Redis/Celery. For heavy throughput, scale vertically or swap the worker for a separate process later.
 
 Only one application process may use a database at a time. A `worker_heartbeats` table enforces this: a second process will fail to start while heartbeats from the first are fresh. Do not run multiple Uvicorn workers or scale the Docker service.
+
+## Subtitle overwrite protection
+
+The worker never overwrites an existing output based only on a checkpoint. When an output file already exists it is validated against the source:
+
+- If the output is a complete translation (same entry count as the source), the job is marked completed and any stale checkpoint is removed.
+- If the output is incomplete or does not match the source, the job fails with a conflict error and the operator must resolve it manually.
+
+This prevents a manually added or replaced subtitle from being silently overwritten after an interruption.
 
 ## Embedded subtitle stream indexing
 

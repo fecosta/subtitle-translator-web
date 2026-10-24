@@ -109,7 +109,13 @@ docker compose build --no-cache
 docker compose up -d
 ```
 
-## 7. Backups
+## 7. Worker ownership and graceful shutdown
+
+Only one application process may own the queue. `docker compose down` performs a graceful shutdown: the active translation thread is allowed to finish and the heartbeat is released only after the worker stops. Do not scale the service or send `SIGKILL` during an active translation unless you are prepared to retry the interrupted job after restart.
+
+If a container is killed while translating, the next startup will detect the stale heartbeat, recover the job as `INTERRUPTED`, and let you retry it.
+
+## 8. Backups
 
 Back up the state directory configured by `APP_STATE_PATH`. It contains:
 
