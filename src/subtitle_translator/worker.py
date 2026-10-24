@@ -71,23 +71,16 @@ class TranslationWorker:
         self._task = asyncio.create_task(self._run_loop())
 
     async def stop(self) -> None:
-        """Signal the worker to stop and wait for the current job.
+        """Signal the worker to stop and wait for the active translation.
 
-        After a short grace period the run-loop task is cancelled. Any thread
-        still running will finish on its own; the next process startup will
-        recover the job via heartbeat checks.
+        The run loop exits only after the current translation thread returns.
+        This keeps the process heartbeat alive while files may still be written,
+        preventing another process from taking over the same job.
         """
         if self._task is None:
             return
         self._stop_event.set()
-        try:
-            await asyncio.wait_for(self._task, timeout=30)
-        except asyncio.TimeoutError:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+        await self._task
         self._task = None
 
     async def _run_loop(self) -> None:
@@ -164,22 +157,25 @@ class TranslationWorker:
         else:
             raise TranslationError(f"Unknown source type: {job.source_type}")
 
-        force = False
         checkpoint_path = checkpoint_path_for(output_path)
 
         if output_path.exists():
-            if checkpoint_path.exists():
-                # Previous run was interrupted before final cleanup. Resume from
-                # the checkpoint and overwrite the partial output atomically.
-                force = True
-            elif _output_appears_complete(input_path, output_path):
-                # The output is already valid; the caller will mark completed.
+            if _output_appears_complete(input_path, output_path):
+                # The output is already a full translation (e.g., a previous run
+                # finished writing but crashed before marking the job complete).
+                # Remove a stale checkpoint if present and let the caller mark
+                # the job completed.
+                try:
+                    checkpoint_path.unlink()
+                except FileNotFoundError:
+                    pass
                 return extracted_path
-            else:
-                raise TranslationError(
-                    f"Output subtitle already exists: {output_path}. "
-                    "Delete it manually if you want to retranslate."
-                )
+            # The output exists but is incomplete or conflicts with the source.
+            # Do not overwrite; require manual operator intervention.
+            raise TranslationError(
+                f"Output subtitle already exists and does not match the source: "
+                f"{output_path}. Delete it manually if you want to retranslate."
+            )
 
         def progress_callback(current: int, total: int) -> None:
             asyncio.run_coroutine_threadsafe(
@@ -194,7 +190,6 @@ class TranslationWorker:
             chunk_size=self.settings.chunk_size,
             translate_fn=self.translate_fn,
             progress_callback=progress_callback,
-            force=force,
         )
 
         return extracted_path

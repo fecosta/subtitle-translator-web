@@ -274,28 +274,45 @@ class Database:
             rows = await cursor.fetchall()
             return [row[0] for row in rows]
 
-    async def ensure_single_process(self, threshold_seconds: int = 30) -> None:
-        """Refuse to start if another active process already owns this database."""
-        active = await self.active_processes(threshold_seconds=threshold_seconds)
-        other = [p for p in active if p != self._process_id]
-        if other:
-            raise JobQueueError(
-                "Another process is already running (single-process topology). "
-                f"Active heartbeats: {other}"
-            )
+    async def acquire_ownership(self, heartbeat_threshold_seconds: int = 30) -> None:
+        """Atomically claim single-process ownership of this database.
 
-    async def register_heartbeat(self) -> None:
+        The operation is one SQL statement, so concurrent startup attempts are
+        serialized by SQLite. If another process has a fresh heartbeat, this
+        call raises ``JobQueueError``.
+        """
+        cutoff = _heartbeat_cutoff(threshold_seconds=heartbeat_threshold_seconds)
         now = _now()
         async with aiosqlite.connect(self.database_url) as db:
-            await db.execute(
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
                 """
                 INSERT INTO worker_heartbeats (process_id, started_at, last_heartbeat)
-                VALUES (?, ?, ?)
-                ON CONFLICT(process_id) DO UPDATE SET last_heartbeat = excluded.last_heartbeat
+                SELECT ?, ?, ?
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM worker_heartbeats
+                    WHERE last_heartbeat > ? AND process_id != ?
+                )
+                ON CONFLICT(process_id) DO UPDATE SET
+                    started_at = excluded.started_at,
+                    last_heartbeat = excluded.last_heartbeat
+                RETURNING process_id
                 """,
-                (self._process_id, now, now),
+                (self._process_id, now, now, cutoff, self._process_id),
             )
+            row = await cursor.fetchone()
             await db.commit()
+            if row is None:
+                cursor = await db.execute(
+                    "SELECT process_id FROM worker_heartbeats "
+                    "WHERE last_heartbeat > ? AND process_id != ?",
+                    (cutoff, self._process_id),
+                )
+                rows = await cursor.fetchall()
+                raise JobQueueError(
+                    "Another process is already running (single-process topology). "
+                    f"Active heartbeats: {[r[0] for r in rows]}"
+                )
 
     async def update_heartbeat(self) -> None:
         now = _now()

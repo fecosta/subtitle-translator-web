@@ -78,11 +78,10 @@ async def lifespan(app: FastAPI):
     _database = Database(_settings.database_url)
     await _database.migrate()
 
-    # Enforce the single-process worker topology. A second process pointing at
-    # the same database will fail to start while heartbeats from the first are
-    # still fresh.
-    await _database.ensure_single_process()
-    await _database.register_heartbeat()
+    # Enforce the single-process worker topology atomically. A second process
+    # pointing at the same database will fail to start while heartbeats from the
+    # first are still fresh.
+    await _database.acquire_ownership()
     await _database.reset_running_jobs()
 
     _library = LibraryService(
