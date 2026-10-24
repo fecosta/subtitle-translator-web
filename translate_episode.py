@@ -1,435 +1,120 @@
 #!/usr/bin/env python3
+"""CLI wrapper around the shared episode translation flow."""
 
 import argparse
-import json
-import subprocess
+import os
 import sys
 import tempfile
 from pathlib import Path
 
+from openai import OpenAI
 
-VIDEO_EXTENSIONS = {
-    ".mkv",
-    ".mp4",
-    ".avi",
-}
-
-
-def run(cmd):
-    return subprocess.run(
-        cmd,
-        text=True,
-        capture_output=True,
-        check=True,
-    )
+from subtitle_translator.subtitles import (
+    SubtitleError,
+    classify_video,
+    extract_embedded_subtitle,
+)
+from subtitle_translator.translate import (
+    TranslationError,
+    make_openai_translate_fn,
+    translate_srt_file,
+)
 
 
-def find_existing_portuguese(
-    video: Path,
-):
-    base = video.stem
-    folder = video.parent
-
-    patterns = [
-        f"{base}.pt-BR.srt",
-        f"{base}.pt-BR.*.srt",
-        f"{base}.pob.srt",
-        f"{base}.pob.*.srt",
-    ]
-
-    found = []
-
-    for pattern in patterns:
-        found.extend(
-            folder.glob(pattern)
-        )
-
-    return sorted(
-        set(found)
-    )
-
-
-def find_external_english(
-    video: Path,
-):
-    base = video.stem
-    folder = video.parent
-
-    candidates = [
-        folder / f"{base}.eng.srt",
-        folder / f"{base}.eng.hi.srt",
-        folder / f"{base}.eng.sdh.srt",
-    ]
-
-    return next(
-        (
-            path
-            for path in candidates
-            if path.exists()
-        ),
-        None,
-    )
-
-
-def probe_subtitles(
-    video: Path,
-):
-    result = run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "s",
-            "-show_entries",
-            (
-                "stream=index,codec_name:"
-                "stream_tags=language,title"
-            ),
-            "-of",
-            "json",
-            str(video),
-        ]
-    )
-
-    data = json.loads(
-        result.stdout
-    )
-
-    return data.get(
-        "streams",
-        [],
-    )
-
-
-def find_embedded_english(
-    video: Path,
-):
-    streams = probe_subtitles(
-        video
-    )
-
-    for (
-        subtitle_position,
-        stream,
-    ) in enumerate(streams):
-
-        tags = stream.get(
-            "tags",
-            {},
-        )
-
-        language = (
-            tags.get(
-                "language",
-                "",
-            )
-            .lower()
-        )
-
-        if language in {
-            "eng",
-            "en",
-            "english",
-        }:
-            return {
-                "subtitle_position": (
-                    subtitle_position
-                ),
-                "stream_index": (
-                    stream.get(
-                        "index"
-                    )
-                ),
-                "codec": (
-                    stream.get(
-                        "codec_name"
-                    )
-                ),
-                "title": (
-                    tags.get(
-                        "title"
-                    )
-                ),
-            }
-
-    return None
-
-
-def extract_embedded_english(
-    video: Path,
-    subtitle_position: int,
-    output: Path,
-):
-    run(
-        [
-            "ffmpeg",
-            "-y",
-            "-v",
-            "error",
-            "-i",
-            str(video),
-            "-map",
-            f"0:s:{subtitle_position}",
-            "-c:s",
-            "srt",
-            str(output),
-        ]
-    )
-
-
-def project_python():
-    python = (
-        Path(__file__).parent
-        / ".venv"
-        / "bin"
-        / "python"
-    )
-
-    if not python.exists():
-        raise RuntimeError(
-            "Project Python not found: "
-            f"{python}"
-        )
-
-    return python
-
-
-def call_translator(
-    translator: Path,
-    source: Path,
-    output: Path,
-):
-    subprocess.run(
-        [
-            str(
-                project_python()
-            ),
-            str(translator),
-            str(source),
-            "--output",
-            str(output),
-        ],
-        check=True,
-    )
+VIDEO_EXTENSIONS = {".mkv", ".mp4", ".avi"}
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description=(
-            "Translate an episode's "
-            "English subtitles to "
-            "Brazilian Portuguese."
-        )
+        description="Translate an episode's English subtitles to Brazilian Portuguese."
     )
-
-    parser.add_argument(
-        "video",
-        type=Path,
-        help="Episode video file",
-    )
-
+    parser.add_argument("video", type=Path, help="Episode video file")
     parser.add_argument(
         "--force",
         action="store_true",
-        help=(
-            "Translate even if "
-            "Portuguese subtitles "
-            "already exist"
-        ),
+        help="Translate even if Portuguese subtitles already exist",
     )
-
     args = parser.parse_args()
 
-    video = (
-        args.video
-        .expanduser()
-        .resolve()
-    )
-
+    video = args.video.expanduser().resolve()
     if not video.exists():
-        sys.exit(
-            f"Video does not exist: "
-            f"{video}"
-        )
+        sys.exit(f"Video does not exist: {video}")
+    if video.suffix.lower() not in VIDEO_EXTENSIONS:
+        sys.exit(f"Unsupported video type: {video.suffix}")
 
-    if (
-        video.suffix.lower()
-        not in VIDEO_EXTENSIONS
-    ):
-        sys.exit(
-            "Unsupported video type: "
-            f"{video.suffix}"
-        )
-
-    translator = (
-        Path(__file__)
-        .with_name(
-            "translate_srt.py"
-        )
-    )
-
-    if not translator.exists():
-        sys.exit(
-            f"Translator not found: "
-            f"{translator}"
-        )
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        sys.exit("OPENAI_API_KEY is not set.\nRun: source ~/subtitle-translator/env.sh")
 
     print()
-    print(
-        f"Episode: {video.name}"
-    )
+    print(f"Episode: {video.name}")
     print()
 
-    existing_pt = (
-        find_existing_portuguese(
-            video
-        )
-    )
+    classification = classify_video(video)
 
-    if (
-        existing_pt
-        and not args.force
-    ):
-        print(
-            "SKIP: Portuguese subtitle "
-            "already exists:"
-        )
-
-        for subtitle in existing_pt:
-            print(
-                f"  {subtitle.name}"
-            )
-
+    if classification.status == "COMPLETE" and not args.force:
+        print("SKIP: Portuguese subtitle already exists.")
+        print(f"  {classification.reason}")
         return
 
-    output = video.with_name(
-        f"{video.stem}.pt-BR.srt"
-    )
+    if classification.status != "TRANSLATE":
+        print(f"SKIP: {classification.reason}")
+        return
 
-    external_eng = (
-        find_external_english(
-            video
-        )
-    )
+    source = classification.selected_source
+    if source is None:
+        sys.exit("No usable source selected.")
 
-    if external_eng:
-        print(
-            "English source: "
-            "external subtitle"
-        )
+    output = video.with_name(f"{video.stem}.pt-BR.srt")
 
-        print(
-            f"  {external_eng.name}"
-        )
+    client = OpenAI(api_key=api_key)
+    translate_fn = make_openai_translate_fn(client)
 
+    input_path: Path
+    cleanup_path: Path | None = None
+
+    if source.kind == "external":
+        print("English source: external subtitle")
+        print(f"  {source.path.name}")
+        print()
+        input_path = source.path
+    else:
+        print(f"English source: embedded stream {source.stream_index}")
+        print(f"Codec: {source.codec}")
+        if source.title:
+            print(f"Title: {source.title}")
         print()
 
-        call_translator(
-            translator,
-            external_eng,
+        tmp_dir = Path(tempfile.mkdtemp(prefix="subtitle-translator-"))
+        cleanup_path = tmp_dir
+        input_path = tmp_dir / f"{video.stem}.eng.srt"
+        print("Extracting embedded English subtitle...")
+        extract_embedded_subtitle(video, source.stream_index, input_path)
+        print(f"Extracted temporary subtitle: {input_path.stat().st_size / 1024:.1f} KiB")
+        print()
+
+    print("Starting translation...")
+    print()
+
+    try:
+        translate_srt_file(
+            input_path,
             output,
+            model=os.environ.get("SUBTITLE_MODEL", "gpt-4o-mini"),
+            chunk_size=int(os.environ.get("CHUNK_SIZE", "40")),
+            translate_fn=translate_fn,
+            force=args.force,
         )
+    except (TranslationError, SubtitleError) as exc:
+        sys.exit(str(exc))
+    finally:
+        if cleanup_path:
+            import shutil
 
-        print()
-        print(
-            f"Created: {output}"
-        )
-
-        return
-
-    print(
-        "No external English subtitle found."
-    )
-
-    print(
-        "Checking embedded subtitle tracks..."
-    )
-
-    embedded = (
-        find_embedded_english(
-            video
-        )
-    )
-
-    if not embedded:
-        print(
-            "SKIP: No English subtitle found."
-        )
-        return
-
-    print(
-        "English source: embedded stream "
-        f"{embedded['stream_index']}"
-    )
-
-    print(
-        f"Codec: {embedded['codec']}"
-    )
-
-    if embedded["title"]:
-        print(
-            f"Title: {embedded['title']}"
-        )
+            shutil.rmtree(cleanup_path, ignore_errors=True)
 
     print()
-
-    with tempfile.TemporaryDirectory(
-        prefix="subtitle-translator-"
-    ) as tmp_dir:
-
-        extracted = (
-            Path(tmp_dir)
-            / f"{video.stem}.eng.srt"
-        )
-
-        print(
-            "Extracting embedded "
-            "English subtitle..."
-        )
-
-        extract_embedded_english(
-            video,
-            embedded[
-                "subtitle_position"
-            ],
-            extracted,
-        )
-
-        if (
-            not extracted.exists()
-            or extracted.stat().st_size == 0
-        ):
-            sys.exit(
-                "Extraction failed: "
-                "generated subtitle is empty."
-            )
-
-        print(
-            "Extracted temporary subtitle: "
-            f"{extracted.stat().st_size / 1024:.1f} KiB"
-        )
-
-        print()
-        print(
-            "Starting translation..."
-        )
-        print()
-
-        call_translator(
-            translator,
-            extracted,
-            output,
-        )
-
-    print()
-    print(
-        "Temporary English subtitle removed."
-    )
-
-    print(
-        f"Created: {output}"
-    )
+    print(f"Created: {output}")
 
 
 if __name__ == "__main__":
