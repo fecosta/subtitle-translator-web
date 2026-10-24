@@ -15,8 +15,6 @@ from subtitle_translator.subtitles import (
 )
 from subtitle_translator.translate import (
     TranslationError,
-    checkpoint_path_for,
-    parse_srt,
     translate_srt_file,
 )
 
@@ -33,16 +31,6 @@ def _stable_extracted_path(state_path: Path, video: Path, stream_index: int) -> 
     """
     video_hash = hashlib.sha256(str(video.resolve()).encode("utf-8")).hexdigest()[:16]
     return state_path / "extracted" / video_hash / f"{video.stem}.s{stream_index}.eng.srt"
-
-
-def _output_appears_complete(input_path: Path, output_path: Path) -> bool:
-    """Check whether an existing output is a valid full translation."""
-    try:
-        input_entries = parse_srt(input_path.read_text(encoding="utf-8-sig"))
-        output_entries = parse_srt(output_path.read_text(encoding="utf-8-sig"))
-    except Exception:
-        return False
-    return len(output_entries) > 0 and len(output_entries) == len(input_entries)
 
 
 class TranslationWorker:
@@ -157,24 +145,14 @@ class TranslationWorker:
         else:
             raise TranslationError(f"Unknown source type: {job.source_type}")
 
-        checkpoint_path = checkpoint_path_for(output_path)
-
         if output_path.exists():
-            if _output_appears_complete(input_path, output_path):
-                # The output is already a full translation (e.g., a previous run
-                # finished writing but crashed before marking the job complete).
-                # Remove a stale checkpoint if present and let the caller mark
-                # the job completed.
-                try:
-                    checkpoint_path.unlink()
-                except FileNotFoundError:
-                    pass
-                return extracted_path
-            # The output exists but is incomplete or conflicts with the source.
-            # Do not overwrite; require manual operator intervention.
+            # The output file already exists. We cannot reliably determine whether
+            # it belongs to this job, to a manual operator edit, or to an earlier
+            # interrupted run that finished writing but crashed before marking the
+            # job complete. Fail safely and let the operator resolve the conflict.
             raise TranslationError(
-                f"Output subtitle already exists and does not match the source: "
-                f"{output_path}. Delete it manually if you want to retranslate."
+                f"Output subtitle already exists: {output_path}. "
+                "Delete or rename it manually if you want to retranslate."
             )
 
         def progress_callback(current: int, total: int) -> None:
