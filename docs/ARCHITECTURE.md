@@ -88,12 +88,7 @@ Only one application process may use a database at a time. A `worker_heartbeats`
 
 ## Subtitle overwrite protection
 
-The worker never overwrites an existing output based only on a checkpoint. When an output file already exists it is validated against the source:
-
-- If the output is a complete translation (same entry count as the source), the job is marked completed and any stale checkpoint is removed.
-- If the output is incomplete or does not match the source, the job fails with a conflict error and the operator must resolve it manually.
-
-This prevents a manually added or replaced subtitle from being silently overwritten after an interruption.
+The worker never overwrites an existing output based only on a checkpoint. If an output file already exists and its ownership cannot be reliably determined, the job fails with a conflict error and the operator must resolve it manually. Checkpoints are preserved so a legitimate interrupted run can still be retried after the conflicting output is removed.
 
 ## Embedded subtitle stream indexing
 

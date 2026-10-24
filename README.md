@@ -109,7 +109,7 @@ See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for a step-by-step guide includin
 - The default bind address is `127.0.0.1` so the app is not exposed to the network.
 - CSRF tokens are signed with `SECRET_KEY` and validated on every `POST`.
 - Media paths are resolved and checked against the configured `MOVIE_PATH`/`TV_PATH` roots; symlinks that escape the roots are rejected.
-- Existing subtitles are never overwritten automatically. A checkpoint alone does not authorize overwriting; the output must be provably complete or absent before the job proceeds.
+- Existing subtitles are never overwritten automatically. If an output file already exists, the job fails with a conflict error and the operator must resolve it manually.
 - The OpenAI client is not created until translation runs, so the API key is not required to start the app.
 - Keep `.env` out of version control (it is already ignored).
 

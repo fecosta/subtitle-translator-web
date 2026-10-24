@@ -177,8 +177,8 @@ async def test_single_process_enforcement(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_interrupted_job_with_existing_output_is_recovered(tmp_path: Path):
-    """If an interrupted run already produced a valid output, retry marks it complete."""
+async def test_existing_output_same_entry_count_is_rejected(tmp_path: Path):
+    """An existing subtitle with matching entry counts must not be auto-completed."""
     movies = tmp_path / "movies"
     state = tmp_path / "state"
     movies.mkdir(parents=True)
@@ -192,10 +192,11 @@ async def test_interrupted_job_with_existing_output_is_recovered(tmp_path: Path)
         "2\n00:00:05,000 --> 00:00:08,000\nWorld.\n"
     )
     output = movies / "Movie.pt-BR.srt"
-    output.write_text(
+    original_output = (
         "1\n00:00:01,000 --> 00:00:04,000\nOlá.\n\n"
         "2\n00:00:05,000 --> 00:00:08,000\nMundo.\n"
     )
+    output.write_text(original_output)
 
     db_path = tmp_path / "jobs.db"
     db = Database(str(db_path))
@@ -214,11 +215,9 @@ async def test_interrupted_job_with_existing_output_is_recovered(tmp_path: Path)
     )
     await db.claim_next_job()
 
-    # Simulate a crashed previous process: remove this process's heartbeat so
-    # startup recovery treats the RUNNING job as interrupted.
+    # Simulate a crashed previous process and retry the interrupted job.
     await db.unregister_heartbeat()
     await db.reset_running_jobs()
-
     retried = await db.retry_job(job.id)
     assert retried.status == "QUEUED"
 
@@ -249,7 +248,9 @@ async def test_interrupted_job_with_existing_output_is_recovered(tmp_path: Path)
     await worker.stop()
 
     updated = await db.get_job(job.id)
-    assert updated.status == "COMPLETED"
+    assert updated.status == "FAILED"
+    assert "already exists" in updated.error_message
+    assert output.read_text() == original_output
 
 
 @pytest.mark.asyncio
@@ -679,8 +680,8 @@ async def test_shutdown_waits_for_active_translation_and_keeps_ownership(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_existing_output_with_checkpoint_complete_is_accepted(tmp_path: Path):
-    """A complete output with a stale checkpoint is accepted; checkpoint is removed."""
+async def test_existing_output_with_checkpoint_is_rejected(tmp_path: Path):
+    """An existing subtitle plus a checkpoint must be rejected; both files preserved."""
     movies = tmp_path / "movies"
     state = tmp_path / "state"
     movies.mkdir(parents=True)
@@ -694,10 +695,11 @@ async def test_existing_output_with_checkpoint_complete_is_accepted(tmp_path: Pa
         "2\n00:00:05,000 --> 00:00:08,000\nWorld.\n"
     )
     output = movies / "Movie.pt-BR.srt"
-    output.write_text(
+    original_output = (
         "1\n00:00:01,000 --> 00:00:04,000\nOlá.\n\n"
         "2\n00:00:05,000 --> 00:00:08,000\nMundo.\n"
     )
+    output.write_text(original_output)
     checkpoint = movies / "Movie.pt-BR.srt.checkpoint.json"
     checkpoint.write_text("{}")
 
@@ -750,9 +752,11 @@ async def test_existing_output_with_checkpoint_complete_is_accepted(tmp_path: Pa
     await worker.stop()
 
     updated = await db.get_job(job.id)
-    assert updated.status == "COMPLETED"
+    assert updated.status == "FAILED"
+    assert "already exists" in updated.error_message
     assert translate_calls["count"] == 0
-    assert not checkpoint.exists()
+    assert output.read_text() == original_output
+    assert checkpoint.exists()
 
 
 @pytest.mark.asyncio
@@ -819,6 +823,6 @@ async def test_existing_output_with_checkpoint_incomplete_is_rejected(tmp_path: 
 
     updated = await db.get_job(job.id)
     assert updated.status == "FAILED"
-    assert "does not match the source" in updated.error_message
+    assert "already exists" in updated.error_message
     assert output.exists()
     assert checkpoint.exists()
