@@ -165,6 +165,62 @@ def test_extract_embedded_subtitle_ffmpeg_failure(tmp_path: Path):
             extract_embedded_subtitle(video, 0, tmp_path / "out.srt")
 
 
+def test_subtitle_stream_index_is_relative_to_subtitle_streams(tmp_path: Path):
+    """FFprobe absolute indexes must not be confused with subtitle-relative indexes."""
+    video = _make_video(tmp_path, "Movie.mkv")
+
+    # Two subtitle streams with non-contiguous absolute indexes.
+    fake_streams = [
+        {
+            "index": 3,
+            "codec_name": "subrip",
+            "tags": {"language": "por"},
+            "disposition": {"forced": 0, "hearing_impaired": 0},
+        },
+        {
+            "index": 7,
+            "codec_name": "subrip",
+            "tags": {"language": "eng"},
+            "disposition": {"forced": 0, "hearing_impaired": 0},
+        },
+    ]
+
+    with patch(
+        "subtitle_translator.subtitles.probe_subtitles",
+        return_value=fake_streams,
+    ):
+        classification = classify_video(video)
+
+    assert classification.status == "COMPLETE"
+    eng = [s for s in classification.sources if s.language == "eng"]
+    assert len(eng) == 1
+    assert eng[0].stream_index == 7
+    assert eng[0].subtitle_stream_index == 1
+
+
+def test_extract_embedded_uses_subtitle_relative_index(tmp_path: Path):
+    """ffmpeg -map 0:s:N must use the subtitle-relative index."""
+    video = _make_video(tmp_path, "Movie.mkv")
+    output = tmp_path / "out.srt"
+    captured = {}
+
+    def fake_run(args, **kwargs):
+        captured["args"] = args
+        output.write_text("1\n00:00:01,000 --> 00:00:02,000\nHello\n")
+
+        class Result:
+            returncode = 0
+            stderr = ""
+        return Result()
+
+    with patch("subtitle_translator.subtitles.subprocess.run", fake_run):
+        extract_embedded_subtitle(video, 1, output)
+
+    assert "-map" in captured["args"]
+    map_index = captured["args"].index("-map") + 1
+    assert captured["args"][map_index] == "0:s:1"
+
+
 def test_path_traversal_rejected(tmp_path: Path):
     video = _make_video(tmp_path, "Movie.mkv")
     (tmp_path / "Movie.eng.srt").write_text("hello\n")

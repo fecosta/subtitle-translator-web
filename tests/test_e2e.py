@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from unittest.mock import patch
 
+import subtitle_translator.web.app as _app_module
+
 import pytest
 import pytest_asyncio
 from asgi_lifespan import LifespanManager
@@ -44,16 +46,19 @@ async def e2e_app(tmp_path: Path):
         "2\n00:00:05,000 --> 00:00:08,000\nThis is a test subtitle.\n"
     )
 
-    # Patch the translate function before importing the app so lifespan picks it up.
-    import subtitle_translator.web.app as app_module
-
-    app_module.build_translate_fn = lambda settings: _mock_translate
-
     from subtitle_translator.web.app import app
+    from subtitle_translator.worker import build_translate_fn as real_build_translate_fn
 
-    async with LifespanManager(app):
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            yield client, movies, db_path
+    # Patch the translate function only for this fixture so other tests get the
+    # real builder back afterwards.
+    with patch.object(
+        _app_module, "build_translate_fn", lambda settings: _mock_translate
+    ):
+        async with LifespanManager(app):
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                yield client, movies, db_path
 
 
 @pytest.mark.asyncio

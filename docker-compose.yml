@@ -1,5 +1,3 @@
-version: "3.8"
-
 services:
   subtitle-translator:
     build: .
@@ -19,7 +17,9 @@ services:
       DATABASE_URL: "sqlite:////app/data/subtitle_translator.db"
       APP_STATE_PATH: "/app/data"
     volumes:
-      - ${MOVIE_PATH:-./media/movies}:/media/movies:ro
-      - ${TV_PATH:-./media/tv}:/media/tv:ro
+      # Media mounts are NOT read-only: generated subtitles are written alongside
+      # the video files. Keep application state in a separate volume below.
+      - ${MOVIE_PATH:-./media/movies}:/media/movies
+      - ${TV_PATH:-./media/tv}:/media/tv
       - ${APP_STATE_PATH:-./data}:/app/data
     restart: unless-stopped

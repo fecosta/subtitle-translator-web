@@ -53,8 +53,9 @@
    - `UNSUPPORTED` if the only English source uses an unsupported codec.
    - `ERROR` if probing fails and no external English source exists.
 3. **Queueing**: The user clicks *Translate* in the UI. The route validates the path, re-classifies the video, and inserts a row into the SQLite `jobs` table with status `QUEUED`.
-4. **Worker**: A single asyncio task runs inside the FastAPI process. It claims the oldest `QUEUED` job, extracts embedded subtitles to a temporary directory if needed, calls `translate_srt_file()`, and marks the job `COMPLETED` or `FAILED`.
-5. **Progress**: During translation the worker writes `progress_current`/`progress_total` back to SQLite; the jobs page polls via HTMX.
+4. **Worker**: A single asyncio task runs inside the FastAPI process. It atomically claims the oldest `QUEUED` job. The blocking body of each job (FFmpeg extraction and OpenAI requests) runs in a thread pool via `asyncio.to_thread()` so the web event loop stays responsive. Embedded subtitles are extracted to a deterministic path under `APP_STATE_PATH/extracted/` so retries use a stable source identity.
+5. **Progress**: During translation the worker schedules SQLite progress updates back to the event loop; the jobs page polls via HTMX.
+6. **Recovery**: On startup the app checks process heartbeats. If no other active process is found, it registers its own heartbeat, then marks stale `RUNNING` jobs as `INTERRUPTED` so they can be retried.
 
 ## Job queue schema
 
@@ -67,7 +68,7 @@ Key fields in the `jobs` table:
 - `progress_current`, `progress_total`
 - `process_id` (for crash recovery)
 
-On startup the app calls `reset_running_jobs()`, which marks any `RUNNING` rows as `INTERRUPTED` so they can be retried.
+On startup the app calls `ensure_single_process()` and `reset_running_jobs()`. The latter only marks `RUNNING` rows as `INTERRUPTED` when their owning process has no recent heartbeat, so an active worker is never incorrectly interrupted.
 
 ## CSRF protection
 
@@ -82,3 +83,18 @@ On startup the app calls `reset_running_jobs()`, which marks any `RUNNING` rows 
 ## Single-process topology
 
 The worker is intentionally a single asyncio task inside the same process as the web server. This keeps operations simple and avoids Redis/Celery. For heavy throughput, scale vertically or swap the worker for a separate process later.
+
+Only one application process may use a database at a time. A `worker_heartbeats` table enforces this: a second process will fail to start while heartbeats from the first are fresh. Do not run multiple Uvicorn workers or scale the Docker service.
+
+## Embedded subtitle stream indexing
+
+`ffprobe -select_streams s` returns subtitle streams in order, but each stream's `index` field is its absolute position in the container. The app stores both values:
+
+- `stream_index` — absolute stream index (display only).
+- `subtitle_stream_index` — zero-based index among subtitle streams (used for extraction).
+
+Extraction uses `ffmpeg -map 0:s:{subtitle_stream_index}`, which selects the correct subtitle even when video/audio streams create gaps in the absolute indexes.
+
+## Library cache
+
+`LibraryService` persists `VideoClassification` objects (including their `SubtitleSource` list and selected source) as JSON. If the configured media roots disappear, the scan aborts and the previous cache is preserved, so a transient NAS outage is not treated as an empty library.

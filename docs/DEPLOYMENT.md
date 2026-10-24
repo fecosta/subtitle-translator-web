@@ -6,7 +6,7 @@ This guide deploys Subtitle Translator on a Mac Mini using Docker Compose. The w
 
 - Mac Mini with macOS 11+ (Apple Silicon or Intel)
 - Docker Desktop or Docker Engine + Docker Compose installed
-- OpenAI API key
+- OpenAI API key (only required for translation; browsing and scanning work without it)
 - SSH access to the Mac Mini from the machine you will browse from
 
 ## 1. Copy the project to the Mac Mini
@@ -65,6 +65,19 @@ docker compose logs -f
 
 The compose file binds the container port to `127.0.0.1:8090` on the Mac, so it is not reachable from the local network directly.
 
+### Verify write permissions before translating
+
+Media folders are mounted read-write so subtitles can be saved next to the video files. Before running your first translation job, confirm the container can write to them:
+
+```bash
+docker compose exec subtitle-translator touch /media/movies/.write-test
+docker compose exec subtitle-translator rm /media/movies/.write-test
+docker compose exec subtitle-translator touch /media/tv/.write-test
+docker compose exec subtitle-translator rm /media/tv/.write-test
+```
+
+If any command fails with "Permission denied", the container UID does not match the host owner. Fix the host directory ownership or add a `user:` line to `docker-compose.yml` that matches the media owner. Do not run the container as privileged.
+
 ## 4. Access via SSH port forwarding
 
 From the machine you are browsing on, open a terminal and run:
@@ -105,6 +118,7 @@ Back up the state directory configured by `APP_STATE_PATH`. It contains:
 
 ## Troubleshooting
 
-- **Container exits immediately**: check `docker compose logs` for a missing `OPENAI_API_KEY` or permission errors on the state directory.
+- **Container exits immediately**: check `docker compose logs` for permission errors on the state directory or a second process heartbeat conflict. Only one application process may use the database at a time.
 - **Media not visible**: ensure the paths in `.env` match the volume mounts in `docker-compose.yml` and that Docker has file-system access to those locations (macOS: File sharing in Docker Desktop).
 - **Translation jobs fail with FFmpeg errors**: verify FFmpeg is installed in the image (`docker compose exec subtitle-translator ffmpeg -version`). The Dockerfile installs it automatically.
+- **Dashboard works but translations fail**: make sure `OPENAI_API_KEY` is set. The app starts without it, but translation jobs cannot run.

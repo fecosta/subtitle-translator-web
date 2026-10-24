@@ -19,7 +19,7 @@ Built with **FastAPI**, **Jinja2**, **HTMX**, **SQLite**, and **FFmpeg**.
 - Python 3.10+
 - [uv](https://docs.astral.sh/uv/) (used for dependency management)
 - FFmpeg / FFprobe (required for embedded subtitle extraction)
-- OpenAI API key
+- OpenAI API key (only required for translation; browsing works without it)
 
 ## Quick start (native)
 
@@ -43,7 +43,7 @@ Copy `.env.example` to `.env` and adjust values:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OPENAI_API_KEY` | — | Required. Your OpenAI API key. |
+| `OPENAI_API_KEY` | — | Optional for browsing; required to execute translation jobs. |
 | `HOST` | `127.0.0.1` | Bind address used by the running app for display/links. |
 | `PORT` | `8090` | Port used by the running app for display/links. |
 | `MOVIE_PATH` | `~/media/movies` | Root directory for movie files. |
@@ -75,13 +75,28 @@ cp .env.example .env
 docker compose up -d
 ```
 
-The compose file maps port `127.0.0.1:8090:8090`, so the web UI is only reachable from the Docker host itself. Media folders are mounted read-only; the state/database folder is mounted read-write.
+The compose file maps port `127.0.0.1:8090:8090`, so the web UI is only reachable from the Docker host itself. Media folders are mounted **read-write** so generated subtitles can be written next to the video files; the state/database folder is mounted separately so the queue and library cache persist.
+
+### Filesystem ownership in Docker
+
+The container runs as root by default. Subtitles are written with the same UID/GID as the container process, which may differ from the host user that owns the media files. Before enabling translations, verify the container can write to your media directories:
+
+```bash
+# Create a test file through the running container
+docker compose exec subtitle-translator touch /media/movies/.write-test && docker compose exec subtitle-translator rm /media/movies/.write-test
+```
+
+If this fails, adjust the host directory ownership or set a `user:` in `docker-compose.yml` that matches your media owner.
 
 To stop:
 
 ```bash
 docker compose down
 ```
+
+### Single-process topology
+
+Only one application process may run against a database at a time. A second process will refuse to start while heartbeats from the first are still fresh. Do not scale the compose service or run multiple Uvicorn workers.
 
 ## Deployment: Mac Mini with Docker
 
@@ -92,6 +107,8 @@ See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for a step-by-step guide includin
 - The default bind address is `127.0.0.1` so the app is not exposed to the network.
 - CSRF tokens are signed with `SECRET_KEY` and validated on every `POST`.
 - Media paths are resolved and checked against the configured `MOVIE_PATH`/`TV_PATH` roots; symlinks that escape the roots are rejected.
+- Existing subtitles are never overwritten automatically; resuming an interrupted job uses a checkpoint, and completed outputs are protected.
+- The OpenAI client is not created until translation runs, so the API key is not required to start the app.
 - Keep `.env` out of version control (it is already ignored).
 
 ## Architecture
