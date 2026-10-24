@@ -16,6 +16,7 @@ __pycache__/
 *.checkpoint.json
 *.log
 *.tmp
+*.egg-info/
 
 # Local databases
 *.db
