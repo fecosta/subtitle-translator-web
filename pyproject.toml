@@ -39,6 +39,8 @@ packages = ["src/subtitle_web"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Browser tests are opt-in: `pytest -m e2e`.
+addopts = "-m 'not e2e'"
 pythonpath = ["src"]
 markers = [
     "ffmpeg: requires real ffmpeg/ffprobe binaries",
