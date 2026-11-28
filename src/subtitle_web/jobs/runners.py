@@ -368,12 +368,16 @@ def run_extraction(ctx: JobContext) -> None:
         deps.store.update_item(
             item["id"],
             status=js.ITEM_DONE,
-            reason=f"Extracted ({method})",
+            reason="Extracted",
             validation=report.to_dict(),
             entries_total=report.entries,
             finished_at=time.time(),
         )
-        ctx.log("info", f"Extracted {item['label']} → {output.name} ({report.entries} entries)")
+        ctx.log(
+            "info",
+            f"Extracted {item['label']} → {output.name} ({report.entries} entries, "
+            f"published via {method})",
+        )
         if item["library_key"] and item["item_key"]:
             deps.inventory.refresh_item(item["library_key"], item["item_key"])
     ctx.progress(force=True, processed_items=total, current_item=None)
@@ -675,7 +679,7 @@ def run_translation(ctx: JobContext) -> None:
         usage = deps.store.item_usage(item["id"])
         finish_item(
             js.ITEM_DONE,
-            f"Translation completed ({method})",
+            "Translation completed",
             validation=report.to_dict(),
             entries_total=result.total_entries,
             batches_done=result.batch_count,
@@ -685,7 +689,7 @@ def run_translation(ctx: JobContext) -> None:
             f"Translated {label} → {output.name}: {result.total_entries} entries, "
             f"{result.batch_count} batches, {result.duration_seconds:.1f}s"
             + f", {usage['input_tokens']:,} in / {usage['output_tokens']:,} out tokens, "
-            f"${usage['cost_usd']:.4f} estimated",
+            f"${usage['cost_usd']:.4f} estimated, published via {method}",
         )
         if alongside and item["library_key"] and item["item_key"]:
             deps.inventory.refresh_item(item["library_key"], item["item_key"])

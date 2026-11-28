@@ -474,6 +474,8 @@ class JobStore:
                 "UPDATE jobs SET run_seconds = run_seconds + ?, run_started_at = NULL WHERE id = ?",
                 (max(0.0, now - row["run_started_at"]), job_id),
             )
+        if to in (PAUSED, INTERRUPTED):
+            updates["control"] = None
         if to in TERMINAL:
             updates.setdefault("finished_at", now)
             updates["control"] = None
