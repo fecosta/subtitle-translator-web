@@ -1,31 +1,68 @@
-[build-system]
-requires = ["setuptools>=61.0"]
-build-backend = "setuptools.build_meta"
-
 [project]
-name = "subtitle-translator"
-version = "0.2.0"
-description = "Self-hosted web application for English-to-Brazilian-Portuguese subtitle translation."
-requires-python = ">=3.10"
+name = "subtitle-translator-web"
+version = "1.0.0"
+description = "Self-hosted web application for subtitle discovery, extraction and translation, built on the Subtitle Translator CLI."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12,<3.14"
 dependencies = [
-    "fastapi>=0.115.0",
-    "uvicorn[standard]>=0.32.0",
-    "jinja2>=3.1.2",
-    "python-multipart>=0.0.12",
-    "openai>=1.52.0",
-    "aiosqlite>=0.20.0",
+    # The CLI is the authoritative translation engine. It is pinned to an exact
+    # commit so behaviour only changes through a deliberate dependency bump.
+    "subtranslate @ git+https://github.com/fecosta/subtitle-translator-cli.git@18e61a64f468a139c04a34f884b76705509e5737",
+    "fastapi>=0.115,<1.0",
+    "uvicorn>=0.32,<1.0",
+    "python-multipart>=0.0.18",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.3.0",
-    "pytest-asyncio>=0.24.0",
-    "httpx>=0.27.0",
-    "asgi-lifespan>=2.1.0",
+    "pytest>=8.3",
+    "httpx2>=2.16",
+    "ruff>=0.8",
+]
+e2e = [
+    "playwright>=1.48",
 ]
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[project.scripts]
+subtitle-web = "subtitle_web.__main__:main"
 
-[tool.setuptools.package-dir]
-"" = "src"
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/subtitle_web"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = [
+    "ffmpeg: requires real ffmpeg/ffprobe binaries",
+    "e2e: browser-level end-to-end tests (requires playwright browsers)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM", "S", "BLE"]
+ignore = [
+    "S101",  # assert is fine in tests and for internal invariants
+    "S603",  # subprocess calls use argument arrays, never a shell
+    "S607",  # ffmpeg/ffprobe are resolved from PATH inside the container
+    "N818",  # control-flow exceptions (StorageUnavailable, JobStop) read better unsuffixed
+    "UP047",  # keep TypeVar style for readability
+    "S608",  # SQL is built from constant fragments only; values are always bound parameters
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S105", "S106", "S108", "S311", "BLE001", "B017"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Query", "fastapi.Depends", "fastapi.File", "fastapi.params.Query"]
