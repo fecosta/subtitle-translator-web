@@ -18,7 +18,7 @@ SECURITY_HEADERS = [
     (b"x-content-type-options", b"nosniff"),
     (b"x-frame-options", b"DENY"),
     (b"referrer-policy", b"no-referrer"),
-    (b"permissions-policy", b"camera=(), microphone=(), geolocation=(), interest-cohort=()"),
+    (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
     (b"cross-origin-opener-policy", b"same-origin"),
     (b"cross-origin-resource-policy", b"same-origin"),
 ]
@@ -124,6 +124,7 @@ class SecurityMiddleware:
             return message
 
         is_api = path.startswith("/api") or path == "/" or path.endswith(".html")
+        is_static = path.startswith("/static/")
         started = False
 
         async def secured_send(message: dict) -> None:
@@ -133,6 +134,9 @@ class SecurityMiddleware:
                 extra = list(SECURITY_HEADERS)
                 if is_api:
                     extra.append((b"cache-control", b"no-store"))
+                elif is_static:
+                    # Revalidate (cheap 304s) so an update never runs stale JS.
+                    extra.append((b"cache-control", b"no-cache"))
                 existing = {k.lower() for k, _ in message.get("headers", [])}
                 message["headers"] = list(message.get("headers", [])) + [
                     (k, v) for k, v in extra if k not in existing
