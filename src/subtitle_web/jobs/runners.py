@@ -70,16 +70,13 @@ class JobContext:
         self.deps = deps
         self.job = job
         self.job_id = job["id"]
-        self._last_control_check = 0.0
         self._last_progress = 0.0
 
     def check_control(self) -> None:
         if self.deps.stop_event.is_set():
             raise JobStop("shutdown")
-        current = time.monotonic()
-        if current - self._last_control_check < 0.25:
-            return
-        self._last_control_check = current
+        # Not throttled: a pause/cancel must be seen before the next paid request,
+        # however fast the previous one returned. It is a primary-key lookup.
         control = self.deps.store.control_of(self.job_id)
         if control in ("pause", "cancel"):
             raise JobStop(control)
