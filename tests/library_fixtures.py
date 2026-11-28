@@ -16,18 +16,38 @@ def build_movies(root: Path) -> None:
 
     movie("Brazil (2001)", "Brazil", ["Brazil.pt-BR.srt", "Brazil.en.srt"])
     movie("Generic (2002)", "Generic", ["Generic.por.srt", "Generic.en.srt"])
-    movie("English Only (2003)", "English Only", ["English Only.en.srt"],
-          [stream(2, "subrip", "eng")])
+    movie(
+        "English Only (2003)", "English Only", ["English Only.en.srt"], [stream(2, "subrip", "eng")]
+    )
     movie("Unlabeled (2004)", "Unlabeled", ["Unlabeled.srt"])
-    movie("Forced Only (2005)", "Forced Only", ["Forced Only.en.forced.srt"],
-          [stream(2, "subrip", "eng", forced=True), stream(3, "ass", "eng"),
-           stream(4, "subrip", "eng")])
-    movie("Nothing (2006)", "Nothing", [], [stream(2, "hdmv_pgs_subtitle", "eng"),
-                                            stream(3, "subrip", "spa")])
-    movie("Embedded (2007)", "Embedded", [],
-          [stream(2, "hdmv_pgs_subtitle", "eng"), stream(3, "ass", "eng", title="Signs"),
-           stream(4, "subrip", "eng", title="SDH", hi=False), stream(5, "subrip", "eng"),
-           stream(6, "subrip", None)])
+    movie(
+        "Forced Only (2005)",
+        "Forced Only",
+        ["Forced Only.en.forced.srt"],
+        [
+            stream(2, "subrip", "eng", forced=True),
+            stream(3, "ass", "eng"),
+            stream(4, "subrip", "eng"),
+        ],
+    )
+    movie(
+        "Nothing (2006)",
+        "Nothing",
+        [],
+        [stream(2, "hdmv_pgs_subtitle", "eng"), stream(3, "subrip", "spa")],
+    )
+    movie(
+        "Embedded (2007)",
+        "Embedded",
+        [],
+        [
+            stream(2, "hdmv_pgs_subtitle", "eng"),
+            stream(3, "ass", "eng", title="Signs"),
+            stream(4, "subrip", "eng", title="SDH", hi=False),
+            stream(5, "subrip", "eng"),
+            stream(6, "subrip", None),
+        ],
+    )
     movie("Two English (2008)", "Two English", ["Two English.en.srt", "Two English.eng.srt"])
     movie("Variant PT (2009)", "Variant PT", ["Variant PT.en.srt", "Variant PT.pt-BR.forced.srt"])
     movie("Has Output (2010)", "Has Output", ["Has Output.eng.srt", "Has Output.pt-br.srt"])

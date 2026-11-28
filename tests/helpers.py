@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,24 @@ from typing import Any
 
 import httpx
 import openai
+
+
+class NoBackoffTime:
+    """Stand-in for the CLI translator's ``time`` module with an instant ``sleep``.
+
+    The CLI backs off with ``time.sleep(2**attempt)``. Patching ``time.sleep``
+    itself would disable sleeping process-wide and turn every polling loop
+    (worker, test waits, the dev server) into a busy-wait, so only the CLI
+    module's reference is swapped.
+    """
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+    @staticmethod
+    def sleep(_seconds: float) -> None:
+        return None
+
 
 SAMPLE_TEXTS = [
     "Hello there.",
@@ -59,8 +78,14 @@ def fake_video(path: Path, streams: list[dict[str, Any]] | None = None) -> Path:
     return path
 
 
-def stream(index: int, codec: str = "subrip", lang: str | None = "eng", title: str = "",
-           forced: bool = False, hi: bool = False) -> dict[str, Any]:
+def stream(
+    index: int,
+    codec: str = "subrip",
+    lang: str | None = "eng",
+    title: str = "",
+    forced: bool = False,
+    hi: bool = False,
+) -> dict[str, Any]:
     tags: dict[str, Any] = {}
     if lang:
         tags["language"] = lang
@@ -101,8 +126,14 @@ def tree_hashes(root: Path) -> dict[str, str]:
     return result
 
 
-def write_mountinfo(path: Path, mount_point: Path, *, fstype: str = "cifs",
-                    source: str = "//nas.test/data", device: str | None = None) -> None:
+def write_mountinfo(
+    path: Path,
+    mount_point: Path,
+    *,
+    fstype: str = "cifs",
+    source: str = "//nas.test/data",
+    device: str | None = None,
+) -> None:
     if device is None:
         st = os.stat(mount_point)
         device = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
@@ -175,8 +206,9 @@ def connection_error() -> openai.APIConnectionError:
 
 def auth_error() -> openai.AuthenticationError:
     response = httpx.Response(401, request=_request(), json={"error": {"message": "bad key"}})
-    return openai.AuthenticationError("Incorrect API key provided: sk-abc123456789xyz",
-                                      response=response, body=None)
+    return openai.AuthenticationError(
+        "Incorrect API key provided: sk-abc123456789xyz", response=response, body=None
+    )
 
 
 def rate_limit_error() -> openai.RateLimitError:
@@ -199,8 +231,18 @@ def make_real_video(path: Path, subtitles: list[dict[str, Any]], workdir: Path) 
     ``subtitles``: list of {"texts": [...], "lang": "eng", "forced": bool, "title": str}.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    args = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-            "-f", "lavfi", "-i", "color=c=black:s=32x32:d=30:r=1"]
+    args = [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=32x32:d=30:r=1",
+    ]
     for index, sub in enumerate(subtitles):
         srt = write_srt(workdir / f"{path.stem}-in-{index}.srt", sub["texts"])
         args += ["-i", str(srt)]

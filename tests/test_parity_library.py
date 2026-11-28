@@ -7,6 +7,7 @@ from pathlib import Path
 from subtranslate.coverage import CoverageStatus, coverage_result_to_dict, scan_coverage
 from subtranslate.extract import ExtractionStatus, extract_embedded
 from subtranslate.scanner import ScanStatus, scan_library
+
 from subtitle_web.engine.translation import make_settings
 
 from .library_fixtures import build_movies, build_tv
@@ -30,7 +31,11 @@ def test_coverage_categories_match_cli(api, media: Path):
     web = _web_items(api, "movies")
     assert len(web) == cli["movies_discovered"]
     for movie in cli["movies"]:
-        key = f"{movie['path']}/{movie['movie_name']}" if movie["path"] != "." else movie["movie_name"]
+        key = (
+            f"{movie['path']}/{movie['movie_name']}"
+            if movie["path"] != "."
+            else movie["movie_name"]
+        )
         item = web[key]
         assert item["category"] == movie["category"], key
         assert sorted(s["filename"] for s in item["external"]) == sorted(
@@ -53,9 +58,13 @@ def test_every_category_is_represented(api, media: Path):
     api.scan(kind="coverage", libraries=["movies"])
     categories = {i["category"] for i in _web_items(api, "movies").values()}
     assert categories == {
-        CoverageStatus.HAS_PT_BR, CoverageStatus.HAS_GENERIC_PT, CoverageStatus.HAS_EN_ONLY,
-        CoverageStatus.HAS_UNLABELED, CoverageStatus.HAS_SPECIALIZED_ONLY,
-        CoverageStatus.NO_EXTERNAL_SUBS, CoverageStatus.AMBIGUOUS,
+        CoverageStatus.HAS_PT_BR,
+        CoverageStatus.HAS_GENERIC_PT,
+        CoverageStatus.HAS_EN_ONLY,
+        CoverageStatus.HAS_UNLABELED,
+        CoverageStatus.HAS_SPECIALIZED_ONLY,
+        CoverageStatus.NO_EXTERNAL_SUBS,
+        CoverageStatus.AMBIGUOUS,
     }
 
 
@@ -69,7 +78,11 @@ def test_tv_episodes_are_individual_items(api, media: Path):
     e1 = parks["Parks and Recreation/Season 05/Parks.and.Recreation.S05E01.720p"]
     assert e1["category"] == CoverageStatus.HAS_PT_BR
     assert (e1["show_name"], e1["season"], e1["episode"], e1["episode_code"]) == (
-        "Parks and Recreation", 5, 1, "S05E01")
+        "Parks and Recreation",
+        5,
+        1,
+        "S05E01",
+    )
     e2 = parks["Parks and Recreation/Season 05/Parks.and.Recreation.S05E02.720p"]
     assert e2["category"] == CoverageStatus.HAS_EN_ONLY
     assert [s["filename"] for s in e2["external"]] == ["Parks.and.Recreation.S05E02.720p.en.srt"]
@@ -88,9 +101,15 @@ def test_tv_episodes_are_individual_items(api, media: Path):
 
 
 def _plan_batch(api, library: str) -> dict:
-    response = api.post("/api/plans/batch-translation", json={
-        "library": library, "model": "gpt-4.1-mini", "batch_size": 40, "budget_usd": None,
-    })
+    response = api.post(
+        "/api/plans/batch-translation",
+        json={
+            "library": library,
+            "model": "gpt-4.1-mini",
+            "batch_size": 40,
+            "budget_usd": None,
+        },
+    )
     assert response.status_code == 201, response.text
     return response.json()
 
@@ -100,8 +119,10 @@ def test_translation_plan_matches_cli_scan_library(api, media: Path):
     build_movies(movies)
     api.scan(libraries=["movies"])
     plan = _plan_batch(api, "movies")
-    cli = scan_library(movies, make_settings(model="gpt-4.1-mini", source_lang="en",
-                                             target_lang="pt-BR", batch_size=40))
+    cli = scan_library(
+        movies,
+        make_settings(model="gpt-4.1-mini", source_lang="en", target_lang="pt-BR", batch_size=40),
+    )
     cli_by_dir = {
         str(item.movie_dir.relative_to(movies)): item
         for item in cli.items
@@ -147,10 +168,15 @@ def test_documented_planning_differences(api, media: Path):
     write_srt(orphan / "Orphan.en.srt")  # no video
     api.scan(libraries=["movies"])
     plan = _plan_batch(api, "movies")
-    cli = scan_library(movies, make_settings(model="gpt-4.1-mini", source_lang="en",
-                                             target_lang="pt-BR", batch_size=40))
-    cli_status = {str(i.movie_dir.relative_to(movies)): i.status for i in cli.items
-                  if i.movie_name in ("Legacy", "Orphan")}
+    cli = scan_library(
+        movies,
+        make_settings(model="gpt-4.1-mini", source_lang="en", target_lang="pt-BR", batch_size=40),
+    )
+    cli_status = {
+        str(i.movie_dir.relative_to(movies)): i.status
+        for i in cli.items
+        if i.movie_name in ("Legacy", "Orphan")
+    }
     assert cli_status == {"Legacy (2020)": "TRANSLATE", "Orphan (2021)": "TRANSLATE"}
     by_dir = {e["item_key"].rpartition("/")[0]: e for e in plan["entries"]}
     assert by_dir["Legacy (2020)"]["status"] == ScanStatus.SKIP
@@ -162,15 +188,22 @@ def test_include_variants_matches_cli(api, media: Path):
     movies = media / "movies"
     build_movies(movies)
     api.scan(libraries=["movies"])
-    response = api.post("/api/plans/batch-translation", json={
-        "library": "movies", "model": "gpt-4.1-mini", "batch_size": 40,
-        "include_variants": True,
-    })
+    response = api.post(
+        "/api/plans/batch-translation",
+        json={
+            "library": "movies",
+            "model": "gpt-4.1-mini",
+            "batch_size": 40,
+            "include_variants": True,
+        },
+    )
     plan = response.json()
     entry = next(e for e in plan["entries"] if e["item_key"].startswith("Forced Only"))
-    cli = scan_library(movies, make_settings(model="gpt-4.1-mini", source_lang="en",
-                                             target_lang="pt-BR", batch_size=40),
-                       include_variants=True)
+    cli = scan_library(
+        movies,
+        make_settings(model="gpt-4.1-mini", source_lang="en", target_lang="pt-BR", batch_size=40),
+        include_variants=True,
+    )
     cli_item = next(i for i in cli.items if i.movie_name == "Forced Only")
     assert (entry["status"], entry["reason"]) == (cli_item.status, cli_item.reason)
     assert entry["output_name"] == "Forced Only.pt-BR.forced.srt"
@@ -184,9 +217,7 @@ def test_extraction_plan_matches_cli_dry_run(api, media: Path):
     assert response.status_code == 201, response.text
     plan = response.json()
     cli = extract_embedded(movies, dry_run=True)
-    cli_outcomes = {
-        str(o.video_path.relative_to(movies)): o for o in cli.outcomes if o.video_path
-    }
+    cli_outcomes = {str(o.video_path.relative_to(movies)): o for o in cli.outcomes if o.video_path}
     assert len(plan["entries"]) == len(cli_outcomes)
     for entry in plan["entries"]:
         outcome = cli_outcomes[entry["video_rel"]]

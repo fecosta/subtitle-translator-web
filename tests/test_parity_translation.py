@@ -6,13 +6,13 @@ import copy
 from pathlib import Path
 
 import pytest
-
 import subtranslate.checkpoint as cli_checkpoint
 import subtranslate.translator as cli_translator
 from subtranslate.config import Settings
 from subtranslate.exceptions import TranslationError
 from subtranslate.naming import default_output_path
 from subtranslate.srt import load_subtitles
+
 from subtitle_web.engine.meter import MeteredClient, RequestEstimate
 from subtitle_web.engine.output import serialize_and_validate
 from subtitle_web.engine.translation import (
@@ -32,19 +32,22 @@ class NullMeter:
     def before_request(self, estimate: RequestEstimate) -> int:
         return len(self.events)
 
-    def after_request(self, token, *, outcome, estimate, input_tokens=0, output_tokens=0,
-                      error=None):
+    def after_request(
+        self, token, *, outcome, estimate, input_tokens=0, output_tokens=0, error=None
+    ):
         self.events.append((outcome, input_tokens, output_tokens))
 
 
 def hooks() -> EngineHooks:
-    return EngineHooks(check_control=lambda: None, check_budget=lambda _c: None,
-                       on_batch_done=lambda *_a: None)
+    return EngineHooks(
+        check_control=lambda: None, check_budget=lambda _c: None, on_batch_done=lambda *_a: None
+    )
 
 
 def settings(batch_size: int = 4, model: str = "gpt-4.1-mini") -> Settings:
-    return Settings(api_key="sk-test", model=model, source_lang="en", target_lang="pt-BR",
-                    batch_size=batch_size)
+    return Settings(
+        api_key="sk-test", model=model, source_lang="en", target_lang="pt-BR", batch_size=batch_size
+    )
 
 
 def run_cli(monkeypatch, tmp_path: Path, source: Path, fake: FakeOpenAI, s: Settings) -> Path:
@@ -58,8 +61,13 @@ def run_cli(monkeypatch, tmp_path: Path, source: Path, fake: FakeOpenAI, s: Sett
 
 def run_web(tmp_path: Path, source: Path, fake: FakeOpenAI, s: Settings) -> bytes:
     meter = NullMeter()
-    result = translate_entries(source, s, client=MeteredClient(fake, meter),
-                               checkpoint_dir=tmp_path / "web-cp", hooks=hooks())
+    result = translate_entries(
+        source,
+        s,
+        client=MeteredClient(fake, meter),
+        checkpoint_dir=tmp_path / "web-cp",
+        hooks=hooks(),
+    )
     data, report = serialize_and_validate(result.entries, result.source_entries, tmp_path / "tmp")
     assert report.passed
     return data
@@ -76,9 +84,10 @@ def test_output_and_prompts_identical_to_cli(monkeypatch, tmp_path):
     assert web_fake.calls == cli_fake.calls
     assert web_fake.calls[0]["temperature"] == 0.3
     assert web_fake.calls[0]["response_format"]["type"] == "json_schema"
-    assert web_fake.calls[0]["messages"][0]["content"] == cli_translator.translate_batch.__globals__[
-        "SYSTEM_PROMPT"
-    ]
+    assert (
+        web_fake.calls[0]["messages"][0]["content"]
+        == cli_translator.translate_batch.__globals__["SYSTEM_PROMPT"]
+    )
 
 
 def test_timestamps_order_and_ids_preserved(tmp_path):
@@ -176,12 +185,16 @@ def test_resume_from_checkpoint_only_requests_missing(tmp_path):
     cli_checkpoint.save_checkpoint(cp_path, identity, done)
 
     fake = FakeOpenAI()
-    result = translate_entries(source, s, client=MeteredClient(fake, NullMeter()),
-                               checkpoint_dir=cp_dir, hooks=hooks())
+    result = translate_entries(
+        source, s, client=MeteredClient(fake, NullMeter()), checkpoint_dir=cp_dir, hooks=hooks()
+    )
     assert result.resumed_entries == 4
     requested = sum(
-        sum(1 for sub in __import__("json").loads(c["messages"][1]["content"])["subtitles"]
-            if sub["translate"])
+        sum(
+            1
+            for sub in __import__("json").loads(c["messages"][1]["content"])["subtitles"]
+            if sub["translate"]
+        )
         for c in fake.calls
     )
     assert requested == len(entries) - 4
@@ -197,8 +210,9 @@ def test_changed_source_invalidates_checkpoint(tmp_path):
     cli_checkpoint.save_checkpoint(cp_path, identity, {1: "stale"})
     source.write_text(srt_text(["Changed."]), encoding="utf-8")
     fake = FakeOpenAI()
-    result = translate_entries(source, s, client=MeteredClient(fake, NullMeter()),
-                               checkpoint_dir=cp_dir, hooks=hooks())
+    result = translate_entries(
+        source, s, client=MeteredClient(fake, NullMeter()), checkpoint_dir=cp_dir, hooks=hooks()
+    )
     assert result.resumed_entries == 0
     assert result.entries[0].text == "[pt-BR] Changed."
 
@@ -235,6 +249,11 @@ def test_metering_counts_usage_of_responses_that_fail_validation(tmp_path):
 
     meter = NullMeter()
     fake = FakeOpenAI(script=[wrong])
-    translate_entries(source, settings(batch_size=40), client=MeteredClient(fake, meter),
-                      checkpoint_dir=tmp_path / "cp", hooks=hooks())
+    translate_entries(
+        source,
+        settings(batch_size=40),
+        client=MeteredClient(fake, meter),
+        checkpoint_dir=tmp_path / "cp",
+        hooks=hooks(),
+    )
     assert [e[0] for e in meter.events] == ["response", "response", "response"]

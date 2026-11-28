@@ -12,7 +12,7 @@ from subtitle_web.auth import hash_password
 from subtitle_web.config import AppConfig, LibraryRoot, StorageIdentity
 from subtitle_web.web.app import create_app
 
-from .helpers import FakeOpenAI, fake_prober, write_mountinfo
+from .helpers import FakeOpenAI, NoBackoffTime, fake_prober, write_mountinfo
 
 PASSWORD = "correct horse battery"
 _HASH = hash_password(PASSWORD)
@@ -24,7 +24,7 @@ def _no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
     """CLI retry backoff uses time.sleep(2**attempt); make tests fast."""
     import subtranslate.translator as cli_translator
 
-    monkeypatch.setattr(cli_translator.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(cli_translator, "time", NoBackoffTime())
 
 
 @pytest.fixture
@@ -52,8 +52,9 @@ def config(tmp_path: Path, media: Path) -> AppConfig:
             LibraryRoot("movies", "movie", media / "movies", "Movies"),
             LibraryRoot("tv", "tv", media / "tv", "TV Shows"),
         ),
-        storage=StorageIdentity(mount_point=media, fstype="cifs", source="//nas.test/data",
-                                required=True),
+        storage=StorageIdentity(
+            mount_point=media, fstype="cifs", source="//nas.test/data", required=True
+        ),
         admin_username="admin",
         admin_password_hash=_HASH,
         openai_api_key=TEST_KEY,
@@ -100,8 +101,9 @@ class Api:
     def get(self, url: str, **kwargs: Any) -> Any:
         return self.client.get(url, **kwargs)
 
-    def post(self, url: str, json: Any = None, headers: dict[str, str] | None = None,
-             **kwargs: Any) -> Any:
+    def post(
+        self, url: str, json: Any = None, headers: dict[str, str] | None = None, **kwargs: Any
+    ) -> Any:
         return self.client.post(url, json=json, headers=self._headers(headers), **kwargs)
 
     def put(self, url: str, json: Any = None, headers: dict[str, str] | None = None) -> Any:
