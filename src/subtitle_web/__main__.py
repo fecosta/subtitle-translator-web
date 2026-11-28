@@ -11,6 +11,8 @@ import tarfile
 import time
 from pathlib import Path
 
+from .sanitize import install_log_redaction
+
 
 def _serve(args: argparse.Namespace) -> int:
     import uvicorn
@@ -29,6 +31,7 @@ def _serve(args: argparse.Namespace) -> int:
         server_header=False,
         log_level=args.log_level,
         timeout_graceful_shutdown=100,
+        log_config=None,  # uvicorn logs propagate to the root handler, which redacts
     )
     return 0
 
@@ -59,11 +62,13 @@ def _backup(args: argparse.Namespace) -> int:
 
     config = load_config()
     destination = Path(args.destination)
-    destination.mkdir(parents=True, exist_ok=True)
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     db_copy = destination / f"app-{stamp}.db"
     Database(config.db_path).backup_to(db_copy)
     archive = destination / f"subtitle-translator-data-{stamp}.tar.gz"
+    # The database holds session and job data: keep the archive owner-only.
+    archive.touch(mode=0o600, exist_ok=False)
     with tarfile.open(archive, "w:gz") as tar:
         tar.add(db_copy, arcname="app.db")
         for name in ("checkpoints", "outputs", "uploads"):
@@ -88,6 +93,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
+    install_log_redaction()
     parser = argparse.ArgumentParser(prog="subtitle-web")
     sub = parser.add_subparsers(dest="command", required=True)
 

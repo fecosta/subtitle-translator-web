@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 
@@ -47,3 +48,22 @@ def safe_error(exc: BaseException) -> str:
     if not message:
         return name
     return safe_message(message)
+
+
+class RedactingFormatter(logging.Formatter):
+    """Log formatter that redacts secrets from the message and any traceback."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact(super().format(record))
+
+
+def install_log_redaction() -> None:
+    """Apply redaction to every handler on the root logger."""
+    for handler in logging.getLogger().handlers:
+        current = handler.formatter
+        handler.setFormatter(
+            RedactingFormatter(
+                current._fmt if current else None,  # noqa: SLF001 - reuse the configured format
+                current.datefmt if current else None,
+            )
+        )
