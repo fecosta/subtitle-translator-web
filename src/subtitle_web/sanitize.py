@@ -1,0 +1,49 @@
+"""Redaction helpers so secrets never reach logs, job events, or API responses."""
+
+from __future__ import annotations
+
+import re
+import threading
+
+_OPENAI_KEY_RE = re.compile(r"sk-[A-Za-z0-9_\-*]{4,}")
+_BEARER_RE = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9_\-.=]+")
+_MAX_MESSAGE = 2000
+
+_registered: set[str] = set()
+_lock = threading.Lock()
+
+
+def register_secret(value: str | None) -> None:
+    """Remember a secret value so it is redacted verbatim wherever it appears."""
+    if value and len(value) >= 8:
+        with _lock:
+            _registered.add(value)
+
+
+def redact(text: str) -> str:
+    """Remove API keys, bearer tokens and registered secrets from ``text``."""
+    if not text:
+        return text
+    with _lock:
+        secrets = sorted(_registered, key=len, reverse=True)
+    for secret in secrets:
+        text = text.replace(secret, "[redacted]")
+    text = _OPENAI_KEY_RE.sub("sk-[redacted]", text)
+    text = _BEARER_RE.sub(r"\1[redacted]", text)
+    return text
+
+
+def safe_message(text: str, limit: int = _MAX_MESSAGE) -> str:
+    text = redact(str(text))
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return text
+
+
+def safe_error(exc: BaseException) -> str:
+    """Return a sanitized, bounded, human-readable description of an exception."""
+    message = str(exc).strip()
+    name = type(exc).__name__
+    if not message:
+        return name
+    return safe_message(message)
