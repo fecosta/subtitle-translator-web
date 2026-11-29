@@ -204,6 +204,14 @@ docker compose ps
 
 Plain restart: `docker compose restart`.
 
+**Upgrading to effective coverage** (embedded-subtitle awareness): no database
+reset and no rescan are needed. New inventory columns are added and filled
+from the stored metadata on first start. Then run **Discover embedded** once
+per library. That re-probes cached videos to record track dispositions
+(forced / hearing-impaired / commentary). Translation plans created before the
+upgrade are refused; create them again. See
+[effective-coverage.md](effective-coverage.md).
+
 ## 15. Back up application data
 
 `subtitle-web backup` takes a consistent online snapshot: it uses the SQLite
@@ -246,7 +254,8 @@ ST_IMAGE_TAG=previous docker compose up -d --no-build
 ```
 
 If the new version changed the database, also restore the backup taken before
-the update (step 16). After that, set `ST_IMAGE_TAG=previous` in `.env`, or
+the update (step 16). (The effective-coverage upgrade only adds columns, which
+older versions ignore, so it does not need a restore.) After that, set `ST_IMAGE_TAG=previous` in `.env`, or
 retag the image as `local`, so later commands keep using it.
 
 ## 19. Stop without affecting other services

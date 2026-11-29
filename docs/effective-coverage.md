@@ -1,0 +1,209 @@
+# Effective subtitle coverage
+
+The application decides whether a media item still needs a Brazilian
+Portuguese (PT-BR) subtitle by looking at **every** subtitle the item already
+has, both the SRT files next to the video and the subtitle tracks inside the
+video. This page explains how that decision is made and how it affects
+translation, extraction and the UI.
+
+## Why it exists
+
+The CLI scanner, and the first version of the web application, only looked at
+external subtitle files. An episode whose video already contained a Brazilian
+Portuguese track was therefore treated as "English only". After its English
+track was extracted, it was translated again with paid OpenAI requests. Three
+things combined to cause that:
+
+1. Single-file translation planning did no coverage check at all.
+2. Batch planning and the check before each paid file used the CLI decision,
+   which looks at external files only.
+3. The embedded track was tagged `por` (generic Portuguese) and only its title,
+   "Português (Brasil)", said it was Brazilian. The CLI ignores titles when
+   normalizing languages.
+
+## External coverage vs effective coverage
+
+| | External coverage (CLI) | Effective coverage (web) |
+|---|---|---|
+| Source | Associated external `.srt` files | External files **and** embedded tracks, per video |
+| Values | `HAS_PT_BR`, `HAS_GENERIC_PT`, `HAS_EN_ONLY`, `HAS_UNLABELED`, `HAS_SPECIALIZED_ONLY`, `NO_EXTERNAL_SUBS`, `AMBIGUOUS` | See the statuses below |
+| Used for | Library "External files" chips, CSV `category`, CLI parity | Translation eligibility, the dashboard, "PT-BR coverage" filters, next action |
+
+External coverage is unchanged and still matches the CLI exactly
+(`tests/test_parity_library.py`). Effective coverage is a separate layer
+(`src/subtitle_web/engine/coverage.py`) on top of it.
+
+## Track normalization
+
+Each embedded track keeps its raw metadata: language tag, title, codec and
+dispositions as reported by ffprobe. A normalized view is added next to it.
+Matching ignores case and accents, and title markers must be whole words.
+
+**Language** comes from combining the tag and the title:
+
+| Evidence | Result |
+|---|---|
+| Tag `pt-BR`, `pt_BR`, `pob`, `ptbr` | PT-BR |
+| Title "Português (Brasil)", "Português Brasileiro", "Brazilian Portuguese", "Portuguese (Brazil)", "Portuguese (Brazilian)", "PT-BR", "pt_BR" | PT-BR |
+| Tag `por`/`pt` + a PT-BR title | PT-BR (the title refines the generic tag) |
+| Tag `por`/`pt`, title empty or just "Português" | Generic Portuguese |
+| Tag `pt-PT`, or a title naming Portugal / European Portuguese | European Portuguese (never PT-BR) |
+| Tag and title disagree (for example `eng` + "Português (Brasil)", or a title naming both variants) | Conflict: needs review |
+| "Brazil" alone in a title | Not evidence |
+
+**Variant** comes from the dispositions plus a bounded title match:
+
+- Forced: the `forced` disposition, or a title containing "Forced" or "Forçadas".
+- SDH: the `hearing_impaired` or `captions` disposition, or a title containing
+  "SDH", "HI", "CC", "Hearing", "Deaf", "Surdos" or "Closed Captions". A track
+  titled "SDH" counts even when `hearing_impaired=0`.
+- Commentary: the `comment` disposition, or a title containing "Commentary" or
+  "Comentários".
+
+Forced and commentary tracks never count as dialogue coverage. SDH tracks stay
+visible but need an explicit decision.
+
+**Playback vs extraction.** Text tracks (SubRip, ASS, mov_text, WebVTT) and
+image tracks (PGS, VobSub, DVB) both play in a video player, so both count as
+coverage. Only text tracks can be extracted to SRT. Image tracks would need
+OCR, which is not supported. Tracks with an unknown codec need review.
+
+## Statuses and precedence
+
+The first matching rule wins:
+
+| # | Status | When | Blocks automatic paid translation | Next action |
+|---|---|---|---|---|
+| 1 | `PT_BR` | Every video has standard PT-BR (external file, or embedded text or image track) | yes | extract PT-BR (optional, embedded text and no external file) or none |
+| 2 | `PT_BR_PARTIAL` | Only some videos of the item have standard PT-BR | yes | extract / review |
+| 3 | `PT_BR_SPECIALIZED` | Only PT-BR SDH/HI/CC exists | yes | review |
+| 4 | `GENERIC_PT` | Generic or European Portuguese exists | yes | review |
+| 5 | `AMBIGUOUS` | Portuguese language metadata conflicts, or a PT-BR track has an unknown codec | yes | review |
+| 6 | `PROBE_FAILED` | ffprobe failed for a video | yes | refresh discovery |
+| 7 | `NOT_INSPECTED` | A video has not been probed yet | yes | Discover embedded |
+| 8 | `NEEDS_TRANSLATION` | CLI decision is TRANSLATE and none of the above apply | no | translate |
+| 9 | `AMBIGUOUS` | CLI association is ambiguous | (CLI already skips) | review |
+| 10 | `NEEDS_EXTRACTION` | No external English, but an eligible embedded English track | (CLI already skips) | extract English |
+| 11 | `NO_SOURCE` | Nothing usable | (CLI already skips) | none |
+
+Evaluation is per video. An item with two videos is `PT_BR` only if both are
+covered.
+
+## Translation policy (target `pt-BR`)
+
+- **Existing PT-BR** (statuses 1–2): skipped, with the reason shown.
+  Extraction of the embedded track is offered.
+- **Generic, SDH-only or conflicting Portuguese** (statuses 3–5): no automatic
+  paid translation. Single-file translation can override it.
+- **Discovery failed or missing** (statuses 6–7): no automatic paid
+  translation. A failed probe never counts as "no embedded subtitles".
+- **Otherwise**: the CLI eligibility rules apply unchanged.
+
+Other target languages, and uploaded SRT files, are not affected. An upload is
+not linked to any video, so its plan says that coverage was not evaluated.
+
+### Single translation and the override
+
+The plan shows the existing coverage and evidence. If translation is blocked,
+the plan is not executable and offers **Retranslate anyway…**. That creates a
+**separate** plan with an `override` section: the blocking reason and the exact
+evidence (tracks and files). Confirming it requires an extra checkbox in the UI,
+and `override_confirmed: true` in the API (otherwise 409). The job log records
+the override.
+
+The override is checked again before the paid request. It stays valid only
+while the existing target-language evidence is the same set that was approved,
+or a subset of it. Any new PT-BR file or track voids it, and the item is skipped
+with no OpenAI request. There is no global "force" setting, and batches have no
+override.
+
+### Batch translation
+
+Every selected item is evaluated with the cached probes. Items without a valid
+cached probe are probed during planning, up to `PLAN_PROBE_LIMIT` (25) per plan,
+so a plan stays quick on large selections. Items beyond that limit are skipped
+as "discovery incomplete" with a warning to run **Discover embedded**. Skipped
+items carry their reason, add nothing to the estimate, and are counted in the
+plan as *already covered*, *needs review*, *extract first* or *discovery
+incomplete*.
+
+### Execution revalidation
+
+Before any paid request for a library file with a PT-BR target, the worker:
+
+1. re-checks the source hash, the paths, the destination and storage, as before;
+2. reads the folder again and runs a **fresh** ffprobe on every video of the
+   item, never using the cache;
+3. re-evaluates effective coverage. If translation is now blocked, the item is
+   skipped with a reason starting `COVERAGE:` and no request is made. Storage
+   errors still stop the job (NAS safeguards).
+
+This runs for new jobs, resumes and retries, so a checkpointed file whose
+target appeared while the app was down is not resumed. The checkpoint is kept,
+and the cost of earlier requests stays in history. Translation plans now have
+`version: 2`. A paid plan created before this change is refused at confirmation.
+
+## PT-BR extraction
+
+**Extract PT-BR** writes an embedded Brazilian Portuguese text track as
+`<video stem>.pt-BR.srt`. It uses the same FFmpeg path, validation and
+no-overwrite publication as English extraction, and makes no OpenAI calls.
+
+- **Default selection**: only standard PT-BR text tracks are chosen, SubRip
+  first, then the lowest stream index. Items that already have an external
+  standard `.pt-BR.srt` are skipped ("both are kept").
+- **Explicit selection**: picking a track in the item details also allows SDH
+  or forced tracks. The attribute goes in the filename (`.pt-BR.sdh.srt`,
+  `.pt-BR.forced.srt`).
+- Generic Portuguese, conflicting metadata and image tracks are never extracted
+  as PT-BR.
+- Existing files are never overwritten. If the output appears after planning,
+  the item is skipped. Videos are never modified.
+- Every item of a multi-item plan has its own progress and history. The job is
+  marked "No cost".
+
+## Interface
+
+- **Dashboard**: an effective PT-BR coverage bar, with PT-BR available (each
+  item counted once, split into external / embedded / both), PT-BR extractable,
+  generic PT, needs translation, needs review, missing PT-BR and discovery
+  incomplete. The CLI's external categories are in a collapsible section.
+- **Library**: a PT-BR coverage column with its reason, external category and
+  tags, embedded languages, next action and translation decision. Filters:
+  PT-BR available, embedded PT-BR, external PT-BR, generic PT, needs review,
+  ready to translate, PT-BR extractable, English extractable, not inspected,
+  ambiguous, probe errors and missing PT-BR, plus the external category chips.
+  The item details show raw and normalized metadata for each track, its
+  dispositions and type, per-video coverage, and English or PT-BR extraction
+  actions. Translation is disabled with the reason.
+- **Plans**: a coverage column, the *already covered / needs review / extract
+  first / discovery incomplete* counts, exclusion notes and the override
+  confirmation.
+- **Jobs**: "Paid · OpenAI" or "No cost", and a count of items skipped because
+  subtitles already existed.
+
+## Data, migration and rollback
+
+- New `media_items` columns: `coverage_status`, `coverage_action`,
+  `ptbr_external`, `ptbr_embedded`, `generic_pt`, `coverage_json`, and one
+  index. They are added idempotently at startup. `SCHEMA_VERSION` is unchanged.
+- **No rescan is required.** At startup, rows without coverage, or with an
+  older `rules_version`, are evaluated from the metadata already stored. This
+  makes no filesystem or ffprobe calls. Titles are always stored, so the
+  production case is fixed immediately after the upgrade.
+- Probe-cache entries now also store dispositions. Older entries are still used
+  for planning. **Discover embedded** re-probes them once to add the forced,
+  hearing-impaired and comment flags. The comment flag is otherwise invisible,
+  so run it once after upgrading.
+- Rolling back to the previous image needs no database restore. Old code
+  ignores the extra columns and the per-stream `disposition` key. Plans created
+  by the new version stay usable by the old one until they expire (one hour).
+
+## Limits
+
+- Decisions use metadata only: tags, titles, dispositions and codecs. Subtitle
+  text is never read to guess its language.
+- Image-based PT-BR counts as coverage for playback but cannot be converted to
+  SRT (no OCR).
+- Library batches still use the CLI pair (English → PT-BR). Coverage checks
+  apply to every PT-BR target (`pt-BR`, `pob`, `ptbr`).

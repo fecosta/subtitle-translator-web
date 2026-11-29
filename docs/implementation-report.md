@@ -105,6 +105,15 @@ stage 1; recorded in the checklist).
   data. The CLI counts only files that completed.
 - **Retries.** SDK retries are turned off and the same policy is applied by
   the meter, so the HTTP request count and content are the same as the CLI's.
+- **Effective coverage (added 2026-11-29).** For PT-BR targets, the web app
+  also considers embedded tracks (titles, dispositions, per video) before
+  authorizing paid translation. Existing PT-BR, generic, SDH-only or
+  conflicting Portuguese, and failed or missing probes all block automatic
+  translation. Single files can be overridden explicitly; batches cannot. Before
+  every paid file the worker re-checks with a fresh probe. English extraction
+  skips tracks whose language metadata conflicts. External categories still
+  match the CLI. Details and tests: `docs/effective-coverage.md`,
+  `tests/test_effective_coverage.py`.
 
 ### Explicitly unsupported
 

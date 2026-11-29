@@ -22,6 +22,30 @@ Status legend: `[x]` done · `[~]` in progress · `[ ]` pending
 - [x] 10. Consolidated review and remediation — independent review, 8 findings fixed
       with regression tests (98 tests + e2e), image rebuilt, container smoke test repeated
 
+## Effective subtitle coverage fix (2026-11-29, branch `fix/effective-subtitle-coverage`)
+
+Root cause (verified against a private copy of the production DB, not committed):
+single-translation planning had no coverage check, batch planning and pre-request
+revalidation used external-only CLI decisions, and a `por` track titled
+"Português (Brasil)" normalized to generic Portuguese.
+
+- [x] `engine/coverage.py`: track normalization (tag + title + dispositions), per-video
+      effective coverage, blockers, evidence keys for overrides
+- [x] Web ffprobe adds dispositions (incl. `comment`); legacy cache entries upgraded on
+      Discover embedded; startup backfill of inventory rows (no rescan, no probing)
+- [x] Policy in single and batch plans (`PLAN_VERSION` 2, bounded probing), confirmation
+      gate for v1 paid plans and overrides, fresh-probe revalidation before paid work
+- [x] PT-BR extraction (`.pt-BR[.sdh|.forced].srt`), no OpenAI calls
+- [x] UI: dashboard, library filters/columns/details, plan coverage, override flow,
+      paid vs no-cost jobs
+- [x] Tests: `tests/test_effective_coverage.py` (spec §14 table, real ffmpeg where practical),
+      e2e browser workflow extended; 161 tests + e2e pass; ruff clean
+- [x] Container smoke (isolated `docker run`, loopback, synthetic fixtures, no OpenAI key):
+      previous image reproduced the bug (TRANSLATE), new image on the same DB
+      backfilled 24 items → PT_BR/SKIP without rescan, PT-BR extraction validated,
+      videos unchanged; previous image ran fine on the upgraded DB (rollback)
+- [ ] Deploy — needs explicit authorization
+
 ## Consolidated review (2026-11-28/29)
 
 Independent reviewer (separate agent, read-only) over file safety, metering and
