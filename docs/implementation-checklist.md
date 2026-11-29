@@ -13,10 +13,59 @@ Status legend: `[x]` done · `[~]` in progress · `[ ]` pending
 - [x] 4. Library discovery, coverage, embedded probe, extraction
 - [x] 5. Translation, planning, cost, background jobs, recovery
 - [x] 6. Frontend (dashboard, library, translate, jobs, settings) — browser-checked 2026-11-28
-- [~] 7. Security and filesystem safeguards — implemented; dedicated tests pending (stage 9)
-- [ ] 8. Docker and deployment preparation (compose, Glance snippets, runbook)
-- [ ] 9. Automated validation (app/security/filesystem tests, browser e2e, docker build)
-- [ ] 10. Consolidated review and remediation
+- [x] 7. Security and filesystem safeguards — implemented and covered by tests
+- [x] 8. Docker and deployment preparation — Dockerfile, compose, `.env.example`,
+      `docs/deployment.md` (runbook, Glance snippets, acceptance checklist)
+- [x] 9. Automated validation — 80 tests (`pytest -q`) + browser e2e (`pytest -m e2e`),
+      ruff clean, image built on the Mac Mini (arm64), container smoke test on fixtures,
+      read-only NAS identity check from a throwaway container
+- [x] 10. Consolidated review and remediation — independent review, 8 findings fixed
+      with regression tests (98 tests + e2e), image rebuilt, container smoke test repeated
+
+## Consolidated review (2026-11-28/29)
+
+Independent reviewer (separate agent, read-only) over file safety, metering and
+budget, duplicate prevention, recovery, auth and CLI parity: no critical or high
+findings. All findings were confirmed (the medium ones by reproduction) and fixed;
+`tests/test_review_regressions.py` and the real-SDK parity test cover them (all but
+the two in-app retry/pause tests fail on the old code):
+
+1. Medium: a directory swapped for a symlink after planning redirected writes
+   outside the library root. Paths are re-validated at execution, and outputs are
+   published through a no-follow directory fd that is re-verified before the rename.
+2. Medium: overlapping storage checks made one report "unresponsive" and
+   interrupted jobs. Uncached checks are serialized; a check started after the
+   request is reused.
+3. Medium: with a ceiling, a paused or partly translated file could never
+   resume. The file-level guard counts only what is still to be paid.
+4. Low: responses without usage counted as $0. They now count at their estimate,
+   and a ceilinged batch stops after such a file (CLI parity).
+5. Low: startup temp cleanup could delete the new process's temp files. The
+   private tmp dir is cleared before the worker starts; journal cleanup only
+   handles entries created before startup.
+6. Low: no SDK-level retries or Retry-After, and a 120 s timeout. The meter now
+   applies the SDK's retry policy per metered attempt, and the timeout is 600 s.
+   HTTP request count and content match the CLI with the real SDK.
+7. Low: parallel logins could bypass the rate limit. Attempts are reserved
+   atomically before verifying the password.
+8. Low: items stayed "running" after a generic job failure; a resumed
+   extraction reported "skipped" for its own published output. Running items are
+   failed on error; the extraction output is reconciled by byte comparison.
+
+Rebuilt image smoke-tested (2026-11-29): healthy, scans, extraction published via
+`renameat2` on the dir fd, no temp leftovers, no secrets in logs, timeout 600 s.
+
+## Container validation (2026-11-28)
+
+- `docker build` OK (arm64, 220 MB, uid 1000, ffmpeg 7.1, CLI 18e61a6, no secrets in env).
+- `docker compose config` OK. Smoke stack (project `st-smoke`, 127.0.0.1:18095, fixtures,
+  expected identity set to the scratch tmpfs): healthy; login, scan, coverage with real
+  ffprobe, extraction write, dry-run plan; data survives restart; backup → restore →
+  rollback-by-tag commands from the runbook all worked; torn down afterwards.
+- Real NAS, read-only bind, `subtitle-web check-storage`: `cifs //<nas-ip>/<share>`
+  verified, both roots readable. Wrong source / plain directory → fail closed (exit 2).
+- Not verified (needs authorized deployment): writes to the real NAS, LAN/Tailscale access
+  from the MacBook, behaviour across a real NAS remount, Glance entries.
 
 ## Browser check (2026-11-28, Playwright Chromium on `tests/devserver.py`)
 

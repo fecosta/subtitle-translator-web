@@ -64,6 +64,13 @@ NAS: /mnt/nas/data (CIFS) ── verified by mount identity before every write
   then `link`, then an `O_EXCL` placeholder; never check-then-write). TV
   episodes are associated per video, because the CLI scanner is movie-oriented.
   Embedded probes are cached by file size and mtime.
+- **OpenAI retries.** The CLI builds its client with the SDK defaults: two
+  automatic retries per call that honour `Retry-After`, and a 600 s timeout.
+  The web app turns the SDK's own retries off so that every HTTP attempt is
+  metered, and applies the same rules itself (retryable errors, `Retry-After`,
+  backoff, two retries). Before each attempt it re-checks pause/cancel and the
+  spending ceiling. The number and content of HTTP requests match the CLI's
+  (checked against the real SDK in `tests/test_parity_translation.py`).
 - **Persistence.** Everything lives in `ST_DATA_DIR` (`/app/data` in the
   container): `app.db`, `checkpoints/`, `uploads/`, `outputs/` (download-only
   results), `tmp/`.
@@ -101,7 +108,7 @@ Server-side only; nothing here can be changed from the browser.
 | `ST_COOKIE_SECURE` | `false` | Set `true` only when served over HTTPS. |
 | `ST_SESSION_IDLE_HOURS` / `ST_SESSION_MAX_DAYS` | `12` / `7` | Session lifetime. |
 | `ST_MAX_UPLOAD_MB` | `5` | Upload size limit. |
-| `ST_OPENAI_TIMEOUT_SECONDS` | `120` | Per-request timeout. |
+| `ST_OPENAI_TIMEOUT_SECONDS` | `600` | Per-request timeout (the OpenAI SDK default the CLI uses). |
 | `ST_PLAN_TTL_MINUTES` | `60` | How long a preview plan can be confirmed. |
 | `ST_EXTRA_MODELS` | — | Extra selectable models (no local pricing → cost unknown). |
 | `ST_PORT` | `8095` | Listening port. |
@@ -120,6 +127,8 @@ documented in `.env.example`.
   'none'`, no CORS.
 - Passwords: scrypt. Sessions: server-side, `HttpOnly`, `SameSite=Strict`.
   Failed logins are rate limited (5 per client and 30 overall per 15 minutes).
+  Each attempt is counted before the password is checked, so parallel requests
+  cannot get around the limit.
 - Request bodies are size-limited; uploads are parsed as SRT and stored only in
   the app data directory.
 - **Transport:** the app is served over plain HTTP like the rest of the
@@ -137,7 +146,12 @@ documented in `.env.example`.
 ## NAS safety and failure behaviour
 
 - Library roots, item paths and destinations are validated canonically:
-  traversal and symlink escapes are rejected.
+  traversal and symlink escapes are rejected. This happens when a plan is
+  created and again when the job runs. Outputs are written through a handle on
+  the destination directory, opened one component at a time without following
+  symlinks. Just before the final rename the app checks that this is still the
+  directory at that path. A folder swapped for a symlink after planning
+  therefore cannot redirect a write outside the library.
 - Videos and existing subtitles are never modified. Outputs are written to a
   temporary file, validated (entries, timestamps, order, no empty entries),
   then published without overwriting. A file that appears after planning is
@@ -171,9 +185,14 @@ documented in `.env.example`.
 - Costs are **estimates** from the token usage OpenAI reports for each request,
   multiplied by the local price table (`gpt-4.1-mini`, `gpt-4.1-nano`,
   `gpt-4.1`, `gpt-4o-mini`). They are not billing data. Models without a local
-  price show "cost unknown". The spending ceiling is checked before each file
-  and each batch using the CLI's estimates, so a batch already in flight can
-  exceed it slightly. It is not an OpenAI billing cap.
+  price show "cost unknown". The spending ceiling is checked before each file,
+  each batch and each HTTP attempt using the CLI's estimates, so a request
+  already in flight can exceed it slightly. It is not an OpenAI billing cap.
+  Requests with an uncertain outcome and responses without usage data count at
+  their estimate. As in the CLI, a ceilinged batch stops after a file whose
+  real cost is unknown. A resumed file counts only its remaining part. Files
+  stopped by the ceiling need a new plan with a higher ceiling, which picks up
+  the existing checkpoint.
 
 ## Testing
 
