@@ -1,0 +1,71 @@
+# Subtitle Translator Web on the Mac Mini homelab.
+#
+# Copy this file and .env.example (as .env) into ~/subtitle-translator-stack
+# and create data/ and secrets/ there. See docs/deployment.md for the runbook.
+
+name: subtitle-translator
+
+services:
+  subtitle-translator:
+    build:
+      context: ${ST_SOURCE_DIR:-.}
+    image: subtitle-translator-web:${ST_IMAGE_TAG:-local}
+    container_name: subtitle-translator
+    restart: unless-stopped
+    # Same uid/gid as the CIFS mount (uid=1000,gid=1000) so writes next to the
+    # videos are permitted without changing any ownership on the NAS.
+    user: "${ST_UID:-1000}:${ST_GID:-1000}"
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # IPv4 only: an IPv6 listener would go through docker-proxy and hide the
+      # client address from the application's network allowlist.
+      - "${ST_BIND_ADDRESS:-0.0.0.0}:${ST_PORT:-8095}:8095"
+    env_file:
+      - .env
+    environment:
+      ST_DATA_DIR: /app/data
+      # Same paths inside and outside the container, so logs match the host.
+      ST_NAS_MOUNT_POINT: ${ST_NAS_HOST_PATH:-/mnt/nas/data}
+      ST_MOVIES_ROOT: ${ST_NAS_HOST_PATH:-/mnt/nas/data}/media/movies
+      ST_TV_ROOT: ${ST_NAS_HOST_PATH:-/mnt/nas/data}/media/tv
+      OPENAI_API_KEY_FILE: /run/secrets/openai_api_key
+      ST_ADMIN_PASSWORD_HASH_FILE: /run/secrets/admin_password_hash
+    secrets:
+      - openai_api_key
+      - admin_password_hash
+    volumes:
+      # The NAS. No SELinux relabel (shared with Jellyfin and the ARR stack),
+      # never created by Docker if missing, and rslave so a CIFS mount that
+      # appears on the host after the container started (for example the NAS
+      # was down at boot) becomes visible without recreating the container.
+      - type: bind
+        source: ${ST_NAS_HOST_PATH:-/mnt/nas/data}
+        target: ${ST_NAS_HOST_PATH:-/mnt/nas/data}
+        bind:
+          create_host_path: false
+          propagation: rslave
+      # Application data: database, checkpoints, uploads, outputs, temp files.
+      - type: bind
+        source: ${ST_DATA_HOST_PATH:-./data}
+        target: /app/data
+        bind:
+          create_host_path: false
+    stop_grace_period: 110s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
+          pids: 256
+
+secrets:
+  openai_api_key:
+    file: ${ST_SECRETS_DIR:-./secrets}/openai_api_key
+  admin_password_hash:
+    file: ${ST_SECRETS_DIR:-./secrets}/admin_password_hash
