@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import {
-  JOB_TYPE, badge, callout, coverageBar, coverageLegend, emptyState, errorBox, freshnessBadge,
+  COVERAGE, JOB_TYPE, badge, callout, coverageBar, coverageLegend, emptyState, errorBox, freshnessBadge,
   progressBar, statusBadge, toast,
 } from "../components.js";
 import { fmtDate, fmtInt, fmtRelative, fmtUSD, html, on, setHTML } from "../dom.js";
@@ -18,7 +18,8 @@ export function jobRow(job) {
       ${active || job.status === "paused" ? progressBar(done, total, { label: `Job ${job.id} progress`, indeterminate: active && !total }) : ""}
     </div>
     <div class="job-row-side">${statusBadge(job.status)}
-      ${job.paid ? html`<span class="small muted">${fmtUSD(job.cost_usd)}</span>` : ""}</div>
+      ${job.paid ? html`<span class="small muted" title="Paid OpenAI work (estimate)">${fmtUSD(job.cost_usd)}</span>`
+        : html`<span class="small muted" title="No OpenAI requests">no cost</span>`}</div>
   </a>`;
 }
 
@@ -39,16 +40,27 @@ function libraryCard(lib) {
       <div>${freshnessBadge(lib)}</div>
     </header>
     <div class="big-number">${fmtInt(s.total)} <span>${unit}</span></div>
-    ${coverageBar(s.categories, s.total)}
-    ${coverageLegend(s.categories)}
-    <div class="stat-row tight">
-      <a class="stat link" href="#/library?lib=${lib.key}&missing=1"><span>Missing PT-BR</span><strong>${fmtInt(s.missing_pt_br)}</strong></a>
-      <a class="stat link" href="#/library?lib=${lib.key}&cat=HAS_EN_ONLY"><span>English only</span><strong>${fmtInt(s.english_only)}</strong></a>
-      <a class="stat link" href="#/library?lib=${lib.key}&translatable=1"><span>Ready to translate</span><strong>${fmtInt(s.translatable)}</strong></a>
-      <a class="stat link" href="#/library?lib=${lib.key}&extractable=1"><span>Extractable embedded</span><strong>${fmtInt(s.extractable)}</strong></a>
-      <a class="stat link" href="#/library?lib=${lib.key}&ambiguous=1"><span>Ambiguous</span><strong>${fmtInt(s.ambiguous)}</strong></a>
-      <div class="stat"><span>Not probed</span><strong>${fmtInt(s.not_probed)}</strong></div>
+    <h3 class="subhead">Effective PT-BR coverage <span class="muted small">external files + embedded tracks</span></h3>
+    ${coverageBar(s.effective || {}, s.total, COVERAGE, "Effective PT-BR coverage")}
+    ${coverageLegend(s.effective || {}, COVERAGE, { hideEmpty: true })}
+    <div class="stat-row tight" data-coverage-stats>
+      <a class="stat link" href="#/library?lib=${lib.key}&ptbr_available=1" title="Each item counted once, external and/or embedded">
+        <span>PT-BR available</span><strong data-stat="ptbr_effective">${fmtInt(s.ptbr_effective)}</strong>
+        <small class="muted">${fmtInt(s.ptbr_external)} external · ${fmtInt(s.ptbr_embedded)} embedded${s.ptbr_both ? ` · ${fmtInt(s.ptbr_both)} both` : ""}</small></a>
+      <a class="stat link" href="#/library?lib=${lib.key}&extract_ptbr=1" title="Embedded PT-BR text tracks without an external .pt-BR.srt">
+        <span>PT-BR extractable</span><strong data-stat="extract_ptbr">${fmtInt(s.extract_ptbr)}</strong></a>
+      <a class="stat link" href="#/library?lib=${lib.key}&generic_pt=1"><span>Generic PT</span><strong data-stat="generic_pt">${fmtInt(s.generic_pt)}</strong></a>
+      <a class="stat link" href="#/library?lib=${lib.key}&translatable=1"><span>Needs translation</span><strong data-stat="translatable">${fmtInt(s.translatable)}</strong></a>
+      <a class="stat link" href="#/library?lib=${lib.key}&needs_review=1"><span>Needs review</span><strong data-stat="needs_review">${fmtInt(s.needs_review)}</strong></a>
+      <a class="stat link" href="#/library?lib=${lib.key}&missing=1" title="No PT-BR anywhere (inspected items only)"><span>Missing PT-BR</span><strong>${fmtInt(s.missing_pt_br)}</strong></a>
+      <a class="stat link" href="#/library?lib=${lib.key}&extractable=1"><span>English extractable</span><strong>${fmtInt(s.extractable)}</strong></a>
+      <a class="stat link" href="#/library?lib=${lib.key}&not_inspected=1" title="Embedded subtitles not inspected or inspection failed">
+        <span>Discovery incomplete</span><strong data-stat="discovery_incomplete">${fmtInt(s.discovery_incomplete)}</strong></a>
     </div>
+    <details class="external-categories"><summary class="small">External subtitle files (CLI categories)</summary>
+      ${coverageBar(s.categories, s.total)}
+      ${coverageLegend(s.categories)}
+    </details>
     ${lib.last_scan && lib.last_scan.status === "failed" ? callout("warning",
       html`Last scan failed ${fmtRelative(lib.last_scan.finished_at)}: ${lib.last_scan.message}. Showing the previous inventory.`) : ""}
     <footer class="card-actions">

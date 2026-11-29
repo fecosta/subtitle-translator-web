@@ -22,15 +22,18 @@ import uvicorn
 
 from subtitle_web.auth import hash_password
 from subtitle_web.config import AppConfig, LibraryRoot, StorageIdentity
+from subtitle_web.engine import library as web_library
 from subtitle_web.web.app import create_app
 
 from .helpers import (
     FakeOpenAI,
     NoBackoffTime,
     fake_prober,
+    fake_web_prober,
     have_ffmpeg,
     make_real_video,
     write_mountinfo,
+    write_srt,
 )
 from .library_fixtures import build_movies, build_tv
 
@@ -57,6 +60,25 @@ def build_environment(base: Path, *, real_video: bool = True) -> AppConfig:
             ],
             work,
         )
+        # Synthetic copy of the production regression: English extracted next to a
+        # video that already embeds Brazilian Portuguese (tagged "por").
+        season = tv / "Sample Show" / "Season 01"
+        stem = "Sample.Show.S01E02.720p.WEB.x264-GROUP"
+        make_real_video(
+            season / f"{stem}.mkv",
+            [
+                {"texts": ["Group intro."], "lang": "eng", "title": "ReleaseGroup - tagline"},
+                {"texts": ["[door creaks] Hello, class."], "lang": "eng", "title": "SDH"},
+                {
+                    "texts": ["Olá, turma.", "Bom dia."],
+                    "lang": "por",
+                    "title": "Português (Brasil)",
+                },
+                {"texts": ["Comentário."], "lang": "por", "title": "Português", "comment": True},
+            ],
+            work,
+        )
+        write_srt(season / f"{stem}.en.srt", ["Hello, class.", "Good morning."])
     mountinfo = base / "mountinfo"
     write_mountinfo(mountinfo, media)
     return AppConfig(
@@ -80,15 +102,22 @@ def build_environment(base: Path, *, real_video: bool = True) -> AppConfig:
 
 def _patch_prober() -> None:
     real = cli_coverage.probe_video_subtitles
+    real_web = web_library.probe_subtitle_streams
+
+    def is_fake(video: Path) -> bool:
+        try:
+            return video.read_bytes()[:1] == b"{"
+        except OSError:
+            return False
 
     def prober(video: Path):
-        try:
-            head = video.read_bytes()[:1]
-        except OSError:
-            head = b""
-        return fake_prober(video) if head == b"{" else real(video)
+        return fake_prober(video) if is_fake(video) else real(video)
+
+    def web_prober(video: Path):
+        return fake_web_prober(video) if is_fake(video) else real_web(video)
 
     cli_coverage.probe_video_subtitles = prober
+    web_library.probe_subtitle_streams = web_prober
     cli_translator.time = NoBackoffTime()
 
 

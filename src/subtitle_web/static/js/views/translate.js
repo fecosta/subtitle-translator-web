@@ -1,6 +1,7 @@
 import { api } from "../api.js";
 import {
-  badge, callout, errorBox, modelOptions, modelPriceHint, planSummary, progressBar, statusBadge, toast,
+  badge, callout, coverageBadge, errorBox, modelOptions, modelPriceHint, planSummary, progressBar,
+  statusBadge, toast,
 } from "../components.js";
 import { $, debounce, fmtDuration, fmtInt, fmtUSD, html, on, randomKey, setHTML } from "../dom.js";
 import { icon } from "../icons.js";
@@ -43,6 +44,7 @@ export async function translateView(root, params, ctx) {
   const state = {
     source: null, // {type:'library', item_id, filename, label} | {type:'upload', upload_id, label}
     plan: null,
+    request: null, // the body of the last preview, reused for an explicit override
     idempotencyKey: null,
   };
   let timer = null;
@@ -129,7 +131,8 @@ export async function translateView(root, params, ctx) {
       <span class="pick-title">${s.filename}</span>
       <span class="muted small">${s.rel_path}</span>
       <span>${badge(s.language_tag || "unlabeled", s.is_english ? "info" : "muted")}
-        ${s.attributes.map((a) => badge(a, "warning"))}</span></button>`));
+        ${s.attributes.map((a) => badge(a, "warning"))}
+        ${s.coverage_status ? coverageBadge(s.coverage_status, s.coverage_reason) : ""}</span></button>`));
   };
 
   const searchPicks = debounce(async () => {
@@ -180,7 +183,15 @@ export async function translateView(root, params, ctx) {
     setHTML(right, html`<section class="card"><header class="card-header"><h2>3. Preview</h2>
         ${badge("Dry run · no API calls", "info")}</header>
       ${planSummary(plan)}
+      ${!plan.executable && plan.override_available ? html`<div class="override-offer" data-override-offer>
+        <p class="small">Not translated because target-language subtitles already exist. Translating again is
+          normally unnecessary and costs money. To do it anyway, create a separate plan that records this
+          decision; it must be confirmed explicitly and is re-checked before any request.</p>
+        <button class="btn" type="button" data-override>${icon("translate")} Retranslate anyway…</button></div>` : ""}
       ${plan.executable ? html`<form data-go class="confirm-form">
+        ${plan.override ? html`<label class="check override-ack"><input type="checkbox" name="override_ack" required>
+          <span><strong>Retranslate anyway.</strong> This item already has target-language subtitles
+          (${plan.override.reason}). I want a new paid translation regardless.</span></label>` : ""}
         <label class="check"><input type="checkbox" name="ack" required>
           <span>Translate <strong>${plan.entries[0].label}</strong> into <code>${plan.entries[0].output_name}</code>
           (${plan.entries[0].output_mode === "alongside" ? "saved next to the source" : "download only"}).
@@ -216,24 +227,34 @@ export async function translateView(root, params, ctx) {
       ev.preventDefault();
       if (!state.source) return;
       previewButton.disabled = true;
+      state.request = {
+        source_type: state.source.type,
+        item_id: state.source.item_id,
+        filename: state.source.filename,
+        upload_id: state.source.upload_id,
+        model: form.model.value,
+        source_lang: form.source_lang.value,
+        target_lang: form.target_lang.value,
+        batch_size: Number(form.batch_size.value),
+        destination: form.destination.value,
+        budget_usd: form.budget.value ? Number(form.budget.value) : null,
+      };
       try {
-        const plan = await api.post("/api/plans/translation", {
-          source_type: state.source.type,
-          item_id: state.source.item_id,
-          filename: state.source.filename,
-          upload_id: state.source.upload_id,
-          model: form.model.value,
-          source_lang: form.source_lang.value,
-          target_lang: form.target_lang.value,
-          batch_size: Number(form.batch_size.value),
-          destination: form.destination.value,
-          budget_usd: form.budget.value ? Number(form.budget.value) : null,
-        });
-        showPlan(plan);
+        showPlan(await api.post("/api/plans/translation", state.request));
       } catch (error) {
         setHTML(right, errorBox(error.message));
       } finally {
         previewButton.disabled = false;
+      }
+    }),
+    on(root, "click", "[data-override]", async (_ev, el) => {
+      if (!state.request) return;
+      el.disabled = true;
+      try {
+        showPlan(await api.post("/api/plans/translation", { ...state.request, override_existing: true }));
+      } catch (error) {
+        el.disabled = false;
+        toast(error.message, "danger");
       }
     }),
     on(root, "submit", "[data-go]", async (ev, el) => {
@@ -244,6 +265,7 @@ export async function translateView(root, params, ctx) {
         const result = await api.post("/api/jobs", {
           plan_id: state.plan.id, plan_hash: state.plan.plan_hash, confirm: true,
           idempotency_key: state.idempotencyKey,
+          override_confirmed: Boolean(state.plan.override && el.elements.override_ack?.checked),
         });
         history.replaceState(null, "", `#/translate?job=${result.job.id}`);
         toast(result.created ? `Translation job #${result.job.id} started` : `Job #${result.job.id} already exists`, "success");

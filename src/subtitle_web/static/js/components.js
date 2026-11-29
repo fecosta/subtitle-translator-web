@@ -13,6 +13,31 @@ export const CATEGORY = {
 };
 export const CATEGORY_ORDER = Object.keys(CATEGORY);
 
+// Effective PT-BR coverage: external subtitles AND embedded tracks, per video.
+export const COVERAGE = {
+  PT_BR: { label: "PT-BR available", tone: "success", hint: "Standard Brazilian Portuguese subtitle for every video (external or embedded)" },
+  PT_BR_PARTIAL: { label: "PT-BR partial", tone: "warning", hint: "Brazilian Portuguese embedded in only some of the videos" },
+  PT_BR_SPECIALIZED: { label: "PT-BR SDH only", tone: "warning", hint: "Only SDH/HI/CC Brazilian Portuguese: decide whether it is enough" },
+  GENERIC_PT: { label: "Generic PT", tone: "teal", hint: "Portuguese not confirmed as Brazilian: review before translating" },
+  AMBIGUOUS: { label: "Needs review", tone: "danger", hint: "Conflicting language metadata or ambiguous association" },
+  NEEDS_TRANSLATION: { label: "Needs translation", tone: "info", hint: "English source available and no Portuguese subtitle" },
+  NEEDS_EXTRACTION: { label: "Extract English", tone: "violet", hint: "Only embedded English: extract it before translating" },
+  NO_SOURCE: { label: "No source", tone: "muted", hint: "No Portuguese subtitle and no usable English source" },
+  PROBE_FAILED: { label: "Probe failed", tone: "orange", hint: "Embedded subtitles could not be inspected" },
+  NOT_INSPECTED: { label: "Not inspected", tone: "muted", hint: "Embedded subtitles not inspected yet (run Discover embedded)" },
+};
+export const COVERAGE_ORDER = Object.keys(COVERAGE);
+
+export const NEXT_ACTION = {
+  none: { label: "Nothing to do", tone: "muted" },
+  extract_pt_br: { label: "Extract PT-BR (optional)", tone: "success" },
+  extract_en: { label: "Extract English", tone: "violet" },
+  translate: { label: "Translate", tone: "info" },
+  review: { label: "Review", tone: "warning" },
+  discover: { label: "Discover embedded", tone: "muted" },
+  refresh: { label: "Refresh discovery", tone: "orange" },
+};
+
 export const JOB_STATUS = {
   pending: { label: "Pending", tone: "muted" },
   running: { label: "Running", tone: "info" },
@@ -70,6 +95,27 @@ export function categoryBadge(category) {
   return badge(meta.label, meta.tone, meta.hint);
 }
 
+export function coverageBadge(status, reason = "") {
+  if (!status) return badge("Unknown", "muted", "Coverage not evaluated yet");
+  const meta = COVERAGE[status] || { label: status, tone: "muted", hint: "" };
+  return badge(meta.label, meta.tone, reason || meta.hint);
+}
+
+export function actionBadge(action) {
+  const meta = NEXT_ACTION[action] || { label: action || "—", tone: "muted" };
+  return badge(meta.label, meta.tone);
+}
+
+export function trackVariantBadges(normalized) {
+  if (!normalized) return "";
+  const out = [];
+  if (normalized.forced) out.push(badge("Forced", "warning", "Forced/foreign-parts track: not full coverage"));
+  if (normalized.sdh) out.push(badge("SDH", "violet", "SDH/HI/CC accessibility track"));
+  if (normalized.commentary) out.push(badge("Commentary", "muted", "Commentary track: not dialogue coverage"));
+  if (normalized.conflict) out.push(badge("Conflict", "danger", normalized.conflict));
+  return out;
+}
+
 export function statusBadge(status) {
   const meta = JOB_STATUS[status] || { label: status, tone: "muted" };
   return badge(meta.label, meta.tone);
@@ -96,18 +142,19 @@ export function progressBar(done, total, { label = "", indeterminate = false } =
     </div>`;
 }
 
-export function coverageBar(categories, total) {
+export function coverageBar(categories, total, meta = CATEGORY, label = "Coverage distribution") {
   if (!total) return html`<div class="coverage-bar empty"><span>No items indexed</span></div>`;
-  return html`<div class="coverage-bar" role="img" aria-label="Coverage distribution">
-    ${CATEGORY_ORDER.filter((c) => categories[c]).map((c) => html`<span
-      class="seg tone-${CATEGORY[c].tone}" data-w="${((categories[c] / total) * 100).toFixed(2)}"
-      title="${CATEGORY[c].label}: ${categories[c]}"></span>`)}
+  return html`<div class="coverage-bar" role="img" aria-label="${label}">
+    ${Object.keys(meta).filter((c) => categories[c]).map((c) => html`<span
+      class="seg tone-${meta[c].tone}" data-w="${((categories[c] / total) * 100).toFixed(2)}"
+      title="${meta[c].label}: ${categories[c]}"></span>`)}
   </div>`;
 }
 
-export function coverageLegend(categories) {
-  return html`<ul class="legend">${CATEGORY_ORDER.map((c) => html`<li>
-      <span class="dot tone-${CATEGORY[c].tone}"></span>${CATEGORY[c].label}
+export function coverageLegend(categories, meta = CATEGORY, { hideEmpty = false } = {}) {
+  const keys = Object.keys(meta).filter((c) => !hideEmpty || categories[c]);
+  return html`<ul class="legend">${keys.map((c) => html`<li title="${meta[c].hint || ""}">
+      <span class="dot tone-${meta[c].tone}"></span>${meta[c].label}
       <strong>${fmtInt(categories[c] || 0)}</strong></li>`)}</ul>`;
 }
 
@@ -178,17 +225,20 @@ export function openModal({ title, body, wide = false, onClose }) {
 
 function planEntriesTable(plan) {
   const isExtract = plan.kind === "extract";
+  const withCoverage = !isExtract && plan.entries.some((e) => e.coverage);
   const rows = plan.entries.slice(0, 500);
   return html`<div class="table-wrap plan-table"><table class="table compact">
-    <thead><tr><th>Status</th><th>${isExtract ? "Video" : "Item"}</th><th>Details</th>
+    <thead><tr><th>Status</th>${withCoverage ? html`<th>Coverage</th>` : ""}<th>${isExtract ? "Video" : "Item"}</th><th>Details</th>
       ${isExtract ? html`<th>Track</th>` : html`<th class="num">Entries</th><th class="num">Est. cost</th>`}</tr></thead>
-    <tbody>${rows.map((e) => html`<tr>
+    <tbody>${rows.map((e) => html`<tr data-entry-status="${e.status}">
       <td>${decisionBadge(e.status)}</td>
+      ${withCoverage ? html`<td>${e.coverage ? coverageBadge(e.coverage.status, e.coverage.reason) : "—"}</td>` : ""}
       <td class="wrap">${e.label}</td>
       <td class="wrap small">${e.reason || (e.output_name ? html`→ <code>${e.output_name}</code>` : "")}
         ${e.reason && e.output_name ? html`<div class="muted">→ <code>${e.output_name}</code></div>` : ""}</td>
       ${isExtract
-        ? html`<td class="small">${e.track ? `#${e.track.stream_index} · ${e.track.codec}${e.track.title ? ` · ${e.track.title}` : ""}` : "—"}</td>`
+        ? html`<td class="small">${e.track ? `#${e.track.stream_index} · ${e.track.codec}${e.track.raw_language_tag ? ` · ${e.track.raw_language_tag}` : ""}${e.track.title ? ` · ${e.track.title}` : ""}` : "—"}
+            ${e.variant && e.variant !== "standard" ? badge(e.variant === "sdh" ? "SDH" : e.variant, "violet") : ""}</td>`
         : html`<td class="num">${e.entries ? fmtInt(e.entries) : "—"}</td><td class="num">${e.status === "TRANSLATE" ? fmtUSD(e.est_cost_usd) : "—"}</td>`}
     </tr>`)}</tbody></table>
     ${plan.entries.length > rows.length ? html`<p class="muted small">Showing first ${rows.length} of ${plan.entries.length} entries.</p>` : ""}
@@ -199,13 +249,22 @@ export function planSummary(plan) {
   const t = plan.totals;
   const blockers = plan.blockers || [];
   const warnings = plan.warnings || [];
+  const notes = plan.notes || [];
+  const coverageStats = plan.coverage_policy && plan.kind === "batch_translate"
+    ? html`<div class="stat" title="Brazilian Portuguese already available (external or embedded)"><span>Already covered</span><strong data-stat="covered">${fmtInt(t.covered || 0)}</strong></div>
+        <div class="stat" title="Generic/partial/SDH-only Portuguese or conflicting metadata"><span>Needs review</span><strong data-stat="review">${fmtInt(t.review || 0)}</strong></div>
+        <div class="stat" title="Embedded English only: extract English first"><span>Extract first</span><strong>${fmtInt(t.extract_first || 0)}</strong></div>
+        <div class="stat" title="Embedded subtitles not inspected or inspection failed"><span>Discovery incomplete</span><strong data-stat="discovery">${fmtInt(t.discovery || 0)}</strong></div>`
+    : "";
   const stats = plan.kind === "extract"
     ? html`<div class="stat-row">
         <div class="stat"><span>Would extract</span><strong>${fmtInt(t.would_extract)}</strong></div>
-        <div class="stat"><span>Skipped</span><strong>${fmtInt(t.skipped)}</strong></div></div>`
-    : html`<div class="stat-row">
-        <div class="stat"><span>Eligible</span><strong>${fmtInt(t.eligible)}</strong></div>
         <div class="stat"><span>Skipped</span><strong>${fmtInt(t.skipped)}</strong></div>
+        <div class="stat"><span>Cost</span><strong>No OpenAI calls</strong></div></div>`
+    : html`<div class="stat-row">
+        <div class="stat"><span>To translate</span><strong data-stat="eligible">${fmtInt(t.eligible)}</strong></div>
+        <div class="stat"><span>Skipped</span><strong>${fmtInt(t.skipped)}</strong></div>
+        ${coverageStats}
         <div class="stat"><span>Ambiguous</span><strong>${fmtInt(t.ambiguous)}</strong></div>
         <div class="stat"><span>Errors</span><strong>${fmtInt(t.errors)}</strong></div>
         <div class="stat"><span>Subtitle entries</span><strong>${fmtInt(t.entries)}</strong></div>
@@ -219,11 +278,28 @@ export function planSummary(plan) {
     ${plan.settings ? html`<p class="muted small">Model <code>${plan.settings.model}</code> ·
       ${plan.settings.source_lang} → ${plan.settings.target_lang} · batch size ${plan.settings.batch_size}
       ${plan.pricing ? html` · $${plan.pricing.input}/$${plan.pricing.output} per 1M tokens (in/out)` : " · pricing unknown"}</p>` : ""}
+    ${coverageDetails(plan)}
     ${blockers.map((b) => callout("danger", b))}
     ${warnings.map((w) => callout("warning", w))}
+    ${notes.map((n) => callout("info", n))}
     ${planEntriesTable(plan)}
     <p class="muted small">Plan #${plan.id} · created ${fmtDate(plan.created_at)} · expires ${fmtDate(plan.expires_at)}.
       Plans are read-only previews; nothing has been changed yet.</p>`;
+}
+
+/** Existing subtitles found for a single-item translation plan. */
+function coverageDetails(plan) {
+  if (plan.kind !== "translate") return "";
+  const entry = plan.entries[0];
+  const coverage = entry && entry.coverage;
+  if (!coverage) return "";
+  const evidence = coverage.evidence || [];
+  return html`<div class="coverage-summary" data-plan-coverage>
+    <p><strong>Existing subtitle coverage:</strong> ${coverageBadge(coverage.status, coverage.reason)}
+      <span class="small">${coverage.reason}</span></p>
+    ${evidence.length ? html`<ul class="small evidence-list">${evidence.map((ev) => html`<li>${ev.description}</li>`)}</ul>` : ""}
+    ${(coverage.notes || []).map((n) => html`<p class="muted small">${n}</p>`)}
+  </div>`;
 }
 
 /**
@@ -235,19 +311,26 @@ export function confirmPlan(plan, { onStarted } = {}) {
   const paid = plan.kind !== "extract";
   const idempotencyKey = randomKey();
   const cost = plan.totals?.est_cost_usd;
+  const extension = plan.language === "pt-BR" ? ".pt-BR.srt" : ".en.srt";
+  const override = plan.override;
   const modal = openModal({
     title: plan.kind === "extract" ? "Extraction plan" : "Translation plan",
     wide: true,
     body: html`${planSummary(plan)}
       ${plan.executable ? html`<form class="confirm-form" data-confirm>
+        ${override ? html`<label class="check override-ack">
+          <input type="checkbox" name="override_ack" required>
+          <span><strong>Retranslate anyway.</strong> I understand that this item already has
+          target-language subtitles (${override.reason}) and that this paid translation is normally
+          unnecessary. If those subtitles change before the job runs, it will not translate.</span></label>` : ""}
         ${paid ? html`<label class="check">
           <input type="checkbox" name="ack" required>
           <span>I authorize OpenAI API calls for this plan. Estimated cost <strong>${fmtUSD(cost)}</strong>
           ${plan.budget_usd ? html`, stopping before the local estimated ceiling of <strong>${fmtUSD(plan.budget_usd)}</strong>` : ""}.
           Estimates are not OpenAI billing.</span></label>`
         : html`<label class="check"><input type="checkbox" name="ack" required>
-          <span>Write ${fmtInt(plan.totals.would_extract)} new <code>.en.srt</code> file(s) next to the videos.
-          Videos and existing subtitles are never modified.</span></label>`}
+          <span>Write ${fmtInt(plan.totals.would_extract)} new <code>${extension}</code> file(s) next to the videos.
+          Videos and existing subtitles are never modified. No OpenAI requests are made.</span></label>`}
         <div class="form-actions">
           <button type="button" class="btn btn-ghost" data-close>Cancel</button>
           <button type="submit" class="btn btn-primary">${icon("play")} Confirm and start</button>
@@ -263,6 +346,7 @@ export function confirmPlan(plan, { onStarted } = {}) {
       try {
         const result = await api.post("/api/jobs", {
           plan_id: plan.id, plan_hash: plan.plan_hash, confirm: true, idempotency_key: idempotencyKey,
+          override_confirmed: Boolean(override && form.elements.override_ack?.checked),
         });
         modal.close();
         toast(result.created ? `Job #${result.job.id} started` : `Job #${result.job.id} was already started`, "success");
