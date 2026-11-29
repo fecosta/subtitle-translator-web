@@ -111,7 +111,9 @@ stage 1; recorded in the checklist).
   conflicting Portuguese, and failed or missing probes all block automatic
   translation. Single files can be overridden explicitly; batches cannot. Before
   every paid file the worker re-checks with a fresh probe. English extraction
-  skips tracks whose language metadata conflicts. External categories still
+  skips tracks whose language metadata conflicts. With known dispositions,
+  "hi" inside technical labels ("Hi-Res", "Hi-Fi") no longer marks a track as
+  SDH (the CLI's title rule does). External categories still
   match the CLI. Details and tests: `docs/effective-coverage.md`,
   `tests/test_effective_coverage.py`.
 

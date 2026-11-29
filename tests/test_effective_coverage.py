@@ -244,9 +244,28 @@ def test_sdh_title_is_recognized_with_hearing_impaired_zero() -> None:
         assert normalize_track(track("eng", title))["sdh"], title
     for title in ("Hindi", "Chinese", "Archive", "Signs & Songs"):
         assert not normalize_track(track("eng", title))["sdh"], title
-    # "Hi-Res" is SDH only under the CLI's own token rules (kept for parity);
-    # the marker says where the flag came from.
-    assert normalize_track(track("eng", "Hi-Res"))["markers"] == ["SDH/HI/CC (CLI rules)"]
+
+
+@pytest.mark.parametrize(
+    "title", ["Hi-Res", "English Hi-Res", "Hi Res", "HI-FI", "Hi-Def", "Hi10P"]
+)
+def test_technical_release_labels_are_not_hearing_impaired(title: str) -> None:
+    normalized = normalize_track(track("eng", title))
+    assert not normalized["sdh"] and normalized["variant"] == "standard", title
+    # A real disposition still wins over the label.
+    assert normalize_track(track("eng", title, hi=True))["sdh"]
+
+
+@pytest.mark.parametrize("title", ["HI", "English (HI)", "SDH", "English [CC]", "Hearing Impaired"])
+def test_legitimate_hearing_impaired_titles_are_kept(title: str) -> None:
+    assert normalize_track(track("eng", title))["variant"] == "sdh", title
+
+
+def test_legacy_probes_keep_the_cli_flag_until_rediscovery() -> None:
+    # Cached before dispositions were recorded: the CLI flag cannot be split
+    # into disposition and title, so it is kept (blocks rather than allows).
+    legacy = normalize_track(track("eng", "Hi-Res", dispositions=False))
+    assert legacy["sdh"] and legacy["markers"] == ["SDH/HI/CC (CLI rules)"]
 
 
 def test_forced_and_commentary_from_dispositions_and_titles() -> None:
@@ -591,6 +610,25 @@ def test_default_ptbr_track_shown_is_the_one_extracted(media: Path, api: Api) ->
     )
 
 
+def test_hi_res_labelled_tracks_are_standard_end_to_end(media: Path, api: Api) -> None:
+    movie(media, "EnglishLabel", [stream(2, "subrip", "eng", title="English Hi-Res")])
+    movie(media, "BrazilLabel", [stream(2, "subrip", "por", title="Português (Brasil) Hi-Res")])
+    movie(media, "RealHi", [stream(2, "subrip", "eng", title="English Hi-Res", hi=True)])
+    scan_all(api)
+    english = find(api, "EnglishLabel")
+    assert (
+        english["coverage_status"] == "NEEDS_EXTRACTION" and english["extract_status"] == "ELIGIBLE"
+    )
+    (track_data,) = detail(api, english)["embedded"]
+    assert track_data["selected"] and not track_data["is_sdh"]
+    brazil = find(api, "BrazilLabel")
+    assert brazil["coverage_status"] == "PT_BR" and brazil["coverage_action"] == "extract_pt_br"
+    assert detail(api, brazil)["embedded"][0]["ptbr_selected"]
+    real = find(api, "RealHi")
+    assert real["extract_status"] != "ELIGIBLE"
+    assert detail(api, real)["embedded"][0]["normalized"]["variant"] == "sdh"
+
+
 def test_multiple_videos_are_evaluated_individually(media: Path, api: Api) -> None:
     partial = media / "movies" / "Multi (2020)"
     fake_video(partial / "Multi.mkv", [stream(2, "subrip", "por", title=BR_TITLE)])
@@ -698,6 +736,76 @@ def test_target_track_added_after_planning_skips_paid_work(
     assert not (first.parent / "First.pt-BR.srt").exists()
     assert result["coverage_skips"] == 1
     assert any("no OpenAI request" in e["message"] for e in result["events"])
+
+
+def test_paused_job_is_revalidated_on_resume_and_keeps_its_checkpoint(
+    media: Path, api: Api, config: Any, fake_openai: FakeOpenAI
+) -> None:
+    video = movie(media, "Paused", [stream(2, "subrip", "eng")], subs=(".en.srt",))
+    scan_all(api)
+    plan = plan_single(api, library_source(subtitle(api, "Paused")), batch_size=2)
+    job_id = start(api, plan)
+    fake_openai.hook = lambda n, _kw: n == 2 and api.post(f"/api/jobs/{job_id}/pause")
+    api.run_jobs()
+    paused = job(api, job_id)
+    assert paused["status"] == "paused" and len(fake_openai.calls) == 2
+    checkpoints = sorted(p.name for p in config.checkpoint_dir.iterdir())
+    assert checkpoints
+    cost = paused["cost_usd"]
+
+    fake_video(video, [stream(2, "subrip", "eng"), stream(3, "subrip", "pob")])
+    fake_openai.hook = None
+    assert api.post(f"/api/jobs/{job_id}/resume", json={}).status_code == 200
+    api.run_jobs()
+    resumed = job(api, job_id)
+    (item,) = resumed["items"]
+    assert item["status"] == "skipped" and item["reason"].startswith("COVERAGE:")
+    assert len(fake_openai.calls) == 2  # nothing after the resume
+    assert resumed["cost_usd"] == pytest.approx(cost)
+    assert sorted(p.name for p in config.checkpoint_dir.iterdir()) == checkpoints
+
+
+def test_retry_of_a_failed_item_is_revalidated(
+    media: Path, api: Api, fake_openai: FakeOpenAI
+) -> None:
+    video = movie(media, "Retry", [stream(2, "subrip", "eng")], subs=(".en.srt",))
+    scan_all(api)
+    fake_openai.script = [lambda _payload: []] * 20  # wrong entry count: the file fails
+    job_id = start(api, plan_single(api, library_source(subtitle(api, "Retry"))))
+    api.run_jobs()
+    failed = job(api, job_id)
+    assert failed["items"][0]["status"] == "failed" and "retry" in failed["actions"]
+    calls = len(fake_openai.calls)
+
+    fake_video(video, [stream(2, "subrip", "eng"), stream(3, "subrip", "por", title=BR_TITLE)])
+    fake_openai.script = []
+    assert api.post(f"/api/jobs/{job_id}/retry", json={}).status_code == 200
+    api.run_jobs()
+    (item,) = job(api, job_id)["items"]
+    assert item["status"] == "skipped" and item["reason"].startswith("COVERAGE:")
+    assert len(fake_openai.calls) == calls
+
+
+def test_jobs_stored_by_the_previous_version_are_revalidated(
+    media: Path, api: Api, config: Any, fake_openai: FakeOpenAI
+) -> None:
+    video = movie(media, "Legacy", [stream(2, "subrip", "eng")], subs=(".en.srt",))
+    scan_all(api)
+    job_id = start(api, plan_single(api, library_source(subtitle(api, "Legacy"))))
+    # The previous version stored only these parameters (no override, no language).
+    import json
+
+    with sqlite3.connect(config.db_path) as conn:
+        (raw,) = conn.execute("SELECT params_json FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        params = {
+            k: v for k, v in json.loads(raw).items() if k in ("settings", "library", "destination")
+        }
+        conn.execute("UPDATE jobs SET params_json = ? WHERE id = ?", (json.dumps(params), job_id))
+    fake_video(video, [stream(2, "subrip", "eng"), stream(3, "subrip", "por", title=BR_TITLE)])
+    api.run_jobs()
+    (item,) = job(api, job_id)["items"]
+    assert item["status"] == "skipped" and item["reason"].startswith("COVERAGE:")
+    assert fake_openai.calls == []
 
 
 def test_stale_probe_cache_is_revalidated_before_paid_work(
@@ -1092,3 +1200,73 @@ def test_upgrade_backfills_coverage_without_rescan_or_probing(
         assert item["coverage_status"] == "PT_BR" and item["translate_status"] == "SKIP"
         assert summary(api)["ptbr_embedded"] == 1
     assert probes == []
+
+
+_NEW_COLUMNS = (
+    "coverage_status",
+    "coverage_action",
+    "ptbr_external",
+    "ptbr_embedded",
+    "generic_pt",
+    "coverage_json",
+)
+
+
+def _snapshot(path: Path) -> dict[str, list[tuple]]:
+    """Every table's rows over the previous release's columns."""
+    with sqlite3.connect(path) as conn:
+        tables = [
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            )
+        ]
+        result = {}
+        for table in sorted(tables):
+            columns = [
+                r[1]
+                for r in conn.execute(f"PRAGMA table_info({table})")
+                if r[1] not in _NEW_COLUMNS
+            ]
+            result[table] = conn.execute(
+                f"SELECT {', '.join(columns)} FROM {table} ORDER BY rowid"
+            ).fetchall()
+    return result
+
+
+def test_additive_migration_is_repeatable_and_preserves_records(
+    media: Path, config: Any, fake_probe: None
+) -> None:
+    from subtitle_web.db import SCHEMA_VERSION, Database
+
+    movie(media, "Kept", [stream(2, "subrip", "eng")], subs=(".en.srt",))
+    with make_client(config, FakeOpenAI()) as client:
+        api = Api(client)
+        api.login()
+        scan_all(api)
+        api.services.db.set_settings({"default_model": "gpt-4.1-nano", "page_size": 100})
+        plan_single(api, library_source(subtitle(api, "Kept")))
+
+    # The previous release's database: same data, none of the additive columns.
+    with sqlite3.connect(config.db_path) as conn:
+        conn.execute("DROP INDEX media_items_coverage")
+        for column in _NEW_COLUMNS:
+            conn.execute(f"ALTER TABLE media_items DROP COLUMN {column}")
+    before = _snapshot(config.db_path)
+    assert before["jobs"] and before["plans"] and before["media_items"] and before["settings"]
+
+    for _ in range(3):  # every start migrates; repeating must be harmless
+        Database(config.db_path)
+    with sqlite3.connect(config.db_path) as conn:
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(media_items)")}
+        versions = [r[0] for r in conn.execute("SELECT version FROM schema_version")]
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert set(_NEW_COLUMNS) <= columns
+    assert versions == [SCHEMA_VERSION]  # unchanged: the previous image still opens it
+    assert _snapshot(config.db_path) == before
+
+    with make_client(config, FakeOpenAI()) as client:  # startup backfill on the old rows
+        api = Api(client)
+        api.login()
+        assert find(api, "Kept")["coverage_status"] == "NEEDS_TRANSLATION"
+        assert api.services.db.get_setting("default_model") == "gpt-4.1-nano"

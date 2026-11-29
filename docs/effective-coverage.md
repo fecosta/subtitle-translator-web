@@ -55,8 +55,16 @@ Matching ignores case and accents, and title markers must be whole words.
 
 - Forced: the `forced` disposition, or a title containing "Forced" or "Forçadas".
 - SDH: the `hearing_impaired` or `captions` disposition, or a title containing
-  "SDH", "HI", "CC", "Hearing", "Deaf", "Surdos" or "Closed Captions". A track
-  titled "SDH" counts even when `hearing_impaired=0`.
+  "SDH", "HI", "CC", "Hearing", "Deaf", "Surdos" or "Closed Captions" as a
+  separate word. A track titled "SDH" counts even when `hearing_impaired=0`.
+  Technical release labels such as "Hi-Res", "Hi Res", "Hi-Fi" or "Hi-Def" are
+  not hearing-impaired markers. The CLI's own rule flags any "hi" token, so
+  wherever the real dispositions are known (every probe made by this version)
+  the web app re-derives the flag with this rule. That applies to English
+  extraction eligibility too. Probes cached by earlier versions keep the CLI
+  flag until **Discover embedded** refreshes them. That direction is
+  conservative: a track may be treated as SDH, which never authorizes paid
+  translation.
 - Commentary: the `comment` disposition, or a title containing "Commentary" or
   "Comentários".
 
@@ -195,9 +203,20 @@ no-overwrite publication as English extraction, and makes no OpenAI calls.
   for planning. **Discover embedded** re-probes them once to add the forced,
   hearing-impaired and comment flags. The comment flag is otherwise invisible,
   so run it once after upgrading.
+- The migration is repeatable. It runs in one transaction at every start and
+  only adds what is missing. It does not change settings, jobs, job history,
+  usage or cost records, plans, sessions or the probe cache. The only existing
+  values it rewrites are the derived `translate_status` and `translate_reason`
+  of inventory items, which the startup backfill re-evaluates under the new
+  policy.
 - Rolling back to the previous image needs no database restore. Old code
-  ignores the extra columns and the per-stream `disposition` key. Plans created
-  by the new version stay usable by the old one until they expire (one hour).
+  ignores the extra columns and the per-stream `disposition` key.
+- **Rolling back also restores the previous translation eligibility, including
+  the bug this change fixes.** The previous version decides from external
+  subtitles only, again, every time it plans. Its library listing shows the
+  re-evaluated `translate_status` until its next scan. Plans created by the new
+  version stay usable by the old one until they expire (one hour), and they
+  carry only the decisions made under the new policy.
 
 ## Limits
 

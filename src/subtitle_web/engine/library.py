@@ -13,6 +13,7 @@ item even when a whole season shares a directory.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -35,6 +36,8 @@ from subtranslate.coverage import (
     _is_video_file,
 )
 from subtranslate.naming import SubtitleName, parse_subtitle_name
+
+from .coverage import specialized_sdh
 
 # ---------------------------------------------------------------------------
 # Directory state (CLI coverage association)
@@ -349,10 +352,25 @@ def probe_video(
     output = (prober or probe_subtitle_streams)(video)
     streams, error = output[0], output[1]
     dispositions = output[2] if len(output) > 2 else None
+    if dispositions is not None:
+        streams = [_refine_sdh(s, dispositions.get(s.subtitle_stream_index, {})) for s in streams]
     result = ProbeResult(streams=streams, error=error, cached=False, dispositions=dispositions)
     if cache is not None:
         cache.put(video, st, result)
     return result
+
+
+def _refine_sdh(
+    track: EmbeddedSubtitleInventory, disposition: dict[str, Any]
+) -> EmbeddedSubtitleInventory:
+    """Re-derive ``is_sdh`` with the web's bounded title rule (see coverage.py).
+
+    The CLI flags any title containing the token "hi", so a technical label such
+    as "Hi-Res" would make a regular track look hearing-impaired. Only possible
+    when the real dispositions are known; the rest of the CLI parse is kept.
+    """
+    sdh = specialized_sdh(track.title, disposition)
+    return track if sdh == track.is_sdh else dataclasses.replace(track, is_sdh=sdh)
 
 
 @dataclass(slots=True)

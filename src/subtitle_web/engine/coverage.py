@@ -117,10 +117,11 @@ _TITLE_EN = re.compile(r"\benglish\b|\bingles\b")
 # Bounded, word-delimited markers. The CLI flags (forced: "forced";
 # SDH: "sdh", "hi", "cc", "hearing", "deaf") are always honoured as well.
 _TITLE_FORCED = re.compile(r"\bforced\b|\bforcad[oa]s?\b")
-# "hi" only as a standalone token: not "Hi-Res", "hi-fi".
+# "hi" only as a standalone token, and not a technical release label
+# ("Hi-Res", "Hi Res", "Hi-Fi", "Hi-Def"), which the CLI's own rule flags as SDH.
 _TITLE_SDH = re.compile(
-    r"\b(?:sdh|cc)\b|(?<![\w-])hi(?![\w-])|\bhearing\b|\bdeaf\b|\bsurdos?\b"
-    r"|\bclosed[\s-]*captions?\b"
+    r"\b(?:sdh|cc)\b|(?<![\w-])hi(?![\w-])(?!\s+(?:res|fi|def)\b)|\bhearing\b|\bdeaf\b"
+    r"|\bsurdos?\b|\bclosed[\s-]*captions?\b"
 )
 _TITLE_COMMENTARY = re.compile(r"\bcommentar(?:y|ies)\b|\bcomentarios?\b")
 
@@ -216,7 +217,9 @@ def normalize_track(track: dict[str, Any]) -> dict[str, Any]:
 
     sdh_title = bool(_TITLE_SDH.search(folded))
     sdh_disp = bool(disp.get("hearing_impaired")) or bool(disp.get("captions"))
-    sdh = bool(track.get("is_sdh")) or sdh_title or sdh_disp
+    # With real dispositions the CLI flag adds nothing but its broader title rule;
+    # without them (probes cached by older versions) it is kept, conservatively.
+    sdh = sdh_title or sdh_disp or (not known and bool(track.get("is_sdh")))
     if disp.get("hearing_impaired"):
         markers.append("hearing impaired (disposition)")
     if disp.get("captions"):
@@ -264,6 +267,15 @@ def normalize_track(track: dict[str, Any]) -> dict[str, Any]:
         "playback": True if kind in ("text", "image") else None,
         "extractable": bool(track.get("is_supported_text")),
     }
+
+
+def specialized_sdh(title: str | None, disposition: dict[str, Any]) -> bool:
+    """SDH/HI/CC from real dispositions and the bounded title rule."""
+    return (
+        bool(disposition.get("hearing_impaired"))
+        or bool(disposition.get("captions"))
+        or bool(_TITLE_SDH.search(fold(title)))
+    )
 
 
 def markers_has(markers: Iterable[str], word: str) -> bool:

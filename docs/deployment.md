@@ -254,9 +254,12 @@ ST_IMAGE_TAG=previous docker compose up -d --no-build
 ```
 
 If the new version changed the database, also restore the backup taken before
-the update (step 16). (The effective-coverage upgrade only adds columns, which
-older versions ignore, so it does not need a restore.) After that, set `ST_IMAGE_TAG=previous` in `.env`, or
-retag the image as `local`, so later commands keep using it.
+the update (step 16). The effective-coverage upgrade only adds columns, which
+older versions ignore, so it does not need a restore. Rolling it back restores
+the previous translation eligibility, including its blind spot for embedded
+PT-BR tracks, so check plans by hand while on that version. After that, set
+`ST_IMAGE_TAG=previous` in `.env`, or retag the image as `local`, so later
+commands keep using it.
 
 ## 19. Stop without affecting other services
 
