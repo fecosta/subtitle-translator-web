@@ -23,21 +23,47 @@ from subtranslate.naming import default_output_path
 from .config import AppConfig
 from .db import Database
 from .engine import pricing
+from .engine.coverage import DISCOVERY_STATUSES, REVIEW_STATUSES, Effective, is_brazilian_target
 from .engine.decisions import (
+    EXTRACTION_LANGUAGES,
     ExtractionStatus,
     ScanStatus,
-    extraction_decisions,
+    extraction_decisions_for,
+    item_coverage,
+    policy_decision,
     translation_decision,
 )
-from .engine.library import ProbeCache, embedded_to_dict, probe_video, read_directory
+from .engine.library import ProbeCache, embedded_to_dict, probe_item_videos, read_directory
 from .engine.translation import dry_run, make_settings
 from .inventory import Inventory
 from .paths import PathRejected, assert_regular_file, relative_to_root, safe_join
 from .sanitize import safe_message
 from .storage import StorageMonitor
 
-PLAN_VERSION = 1
+# Version 2: translation plans carry the effective-coverage policy. Paid plans
+# of an earlier version are refused at confirmation time.
+PLAN_VERSION = 2
 _ABSOLUTE_KEYS = ("source_path", "output_path", "video_path")
+# Fresh ffprobe runs allowed while building one batch plan; items beyond it
+# are reported as "discovery incomplete" instead of being probed in-request.
+PLAN_PROBE_LIMIT = 25
+
+
+def _coverage_view(coverage: dict[str, Any], *, full: bool) -> dict[str, Any]:
+    keys = ["status", "action", "reason"]
+    if full:
+        keys += [
+            "pt_br_external",
+            "pt_br_embedded",
+            "pt_br_specialized",
+            "generic_pt",
+            "en_external",
+            "en_embedded",
+            "evidence",
+            "notes",
+            "videos",
+        ]
+    return {key: coverage[key] for key in keys}
 
 
 class PlanError(Exception):
@@ -176,9 +202,25 @@ class Planner:
                 cost = None
                 break
             cost += entry["est_cost_usd"]  # type: ignore[operator]
+        skipped = [e for e in entries if e["status"] == ScanStatus.SKIP]
+
+        def coverage_in(statuses: Any) -> int:
+            return sum(1 for e in skipped if (e.get("coverage") or {}).get("status") in statuses)
+
         return {
             "eligible": len(eligible),
-            "skipped": sum(1 for e in entries if e["status"] == ScanStatus.SKIP),
+            "skipped": len(skipped),
+            # Why skipped items are not paid for (effective PT-BR coverage).
+            "covered": coverage_in({Effective.PT_BR}),
+            "review": coverage_in(REVIEW_STATUSES),
+            "discovery": sum(
+                1
+                for e in skipped
+                if e.get("policy_skip")
+                and (e.get("coverage") or {}).get("status") in DISCOVERY_STATUSES
+            ),
+            "extract_first": coverage_in({Effective.NEEDS_EXTRACTION}),
+            "excluded_by_coverage": sum(1 for e in skipped if e.get("policy_skip")),
             "ambiguous": sum(1 for e in entries if e["status"] == ScanStatus.AMBIGUOUS),
             "errors": sum(1 for e in entries if e["status"] == ScanStatus.ERROR),
             "entries": sum(e.get("entries", 0) for e in eligible),
@@ -204,11 +246,14 @@ class Planner:
         batch_size: int,
         destination: str,
         budget_usd: Any,
+        override_existing: bool = False,
     ) -> dict[str, Any]:
         settings = self._settings(model, source_lang, target_lang, batch_size)
         budget = self._budget(budget_usd)
         if destination not in ("alongside", "download_only"):
             raise PlanError("Destination must be 'alongside' or 'download_only'")
+        coverage: dict[str, Any] | None = None
+        notes: list[str] = []
 
         entry: dict[str, Any] = {
             "seq": 0,
@@ -230,6 +275,10 @@ class Planner:
             )
             destination = "download_only"
             out_name = default_output_path(Path(upload["original_name"]), target_lang).name
+            notes.append(
+                "Uploaded subtitle: it is not associated with a library video, so existing "
+                "subtitle coverage is not evaluated."
+            )
         elif source.get("type") == "library":
             self._require_storage()
             src, item = self._library_srt(source)
@@ -247,6 +296,9 @@ class Planner:
                 out_name = default_output_path(src, target_lang).name
             except ValueError as exc:
                 raise PlanError(str(exc)) from exc
+            if is_brazilian_target(target_lang):
+                coverage = self._item_coverage_now(src.parent, item["item_key"])
+                entry["coverage"] = _coverage_view(coverage, full=True)
         else:
             raise PlanError("Source type must be 'library' or 'upload'")
 
@@ -277,6 +329,26 @@ class Planner:
                 output_rel=out_name,
             )
 
+        override: dict[str, Any] | None = None
+        override_available = False
+        blocker = (coverage or {}).get("blocker")
+        if blocker and entry["status"] == ScanStatus.TRANSLATE:
+            if override_existing:
+                # Explicit, per-operation retranslation. The approved evidence is
+                # part of the immutable plan and is re-checked before execution.
+                override = {
+                    "status": blocker["status"],
+                    "reason": blocker["reason"],
+                    "evidence_keys": coverage["evidence_keys"],  # type: ignore[index]
+                    "evidence": coverage["evidence"],  # type: ignore[index]
+                }
+                entry["reason"] = "Retranslation explicitly requested despite existing coverage"
+            else:
+                entry["status"] = ScanStatus.SKIP
+                entry["reason"] = blocker["reason"]
+                entry["policy_skip"] = True
+                override_available = True
+
         if entry["status"] == ScanStatus.TRANSLATE:
             self._dry_run_entry(entry, src, settings)
 
@@ -288,6 +360,11 @@ class Planner:
         if verdict and not blockers:
             blockers.append(verdict)
         warnings = []
+        if override is not None:
+            warnings.append(
+                f"Translation is normally unnecessary: {override['reason']}. This plan "
+                "retranslates anyway because you asked for it; confirm the override explicitly."
+            )
         if totals["est_cost_usd"] is None and entry["status"] == ScanStatus.TRANSLATE:
             warnings.append("Pricing for this model is unknown; cost cannot be estimated.")
         if not self.config.openai_configured:
@@ -310,9 +387,25 @@ class Planner:
             "totals": totals,
             "blockers": blockers,
             "warnings": warnings,
+            "notes": notes,
+            "coverage_policy": coverage is not None,
+            "override": override,
+            "override_available": override_available,
             "executable": not blockers,
         }
         return self._store("translate", body)
+
+    def _item_coverage_now(self, directory: Path, item_key: str) -> dict[str, Any]:
+        """Effective coverage from a fresh directory read and (cached or new) probes."""
+        stem = item_key.rpartition("/")[2]
+        try:
+            state = read_directory(directory)
+        except OSError as exc:
+            raise PlanError(f"Folder is not accessible: {safe_message(str(exc), 300)}") from exc
+        if stem not in state.videos:
+            raise PlanError("Media item no longer present; rescan the library")
+        probes = probe_item_videos(state.videos[stem], self.probe_cache, allow_probe=True)
+        return item_coverage(state, stem, probes)
 
     def _upload(self, upload_id: str) -> dict[str, Any]:
         with self.db.connect() as conn:
@@ -391,6 +484,7 @@ class Planner:
         rows = self._item_rows(library, item_ids)
         root = self.config.root(library)
         entries: list[dict[str, Any]] = []
+        probe_budget = PLAN_PROBE_LIMIT
         for _rel_dir, state, dir_rows, error in self._grouped(library, rows):
             for row in dir_rows:
                 label = (
@@ -418,10 +512,25 @@ class Planner:
                     entry["reason"] = error or "Media item no longer present; rescan the library"
                     entries.append(entry)
                     continue
-                decision = translation_decision(
+                cli = translation_decision(
                     state, stem, target_lang=settings.target_lang, include_variants=include_variants
                 )
+                # Effective coverage (external + embedded), probing at most
+                # PLAN_PROBE_LIMIT videos that have no valid cached probe.
+                probes = probe_item_videos(
+                    state.videos[stem],
+                    self.probe_cache,
+                    allow_probe=probe_budget > 0 and cli.status == ScanStatus.TRANSLATE,
+                    max_fresh=probe_budget,
+                )
+                probe_budget -= probes.fresh
+                coverage = item_coverage(state, stem, probes)
+                decision = policy_decision(cli, coverage, target_lang=settings.target_lang)
                 entry["status"], entry["reason"] = decision.status, decision.reason
+                entry["coverage"] = _coverage_view(coverage, full=False)
+                entry["policy_skip"] = (
+                    cli.status == ScanStatus.TRANSLATE and decision.status == ScanStatus.SKIP
+                )
                 if decision.source is not None:
                     entry["source_path"] = str(decision.source)
                     entry["source_rel"] = relative_to_root(decision.source, root.path)
@@ -445,6 +554,19 @@ class Planner:
             warnings.append("OpenAI API key is not configured; translation cannot start.")
         if budget is None and totals["eligible"]:
             warnings.append("No spending ceiling is set for this batch.")
+        if totals["discovery"]:
+            warnings.append(
+                f"{totals['discovery']} item(s) were left out because their embedded subtitles "
+                "are not inspected yet or could not be inspected. Run Discover embedded, then "
+                "plan again."
+            )
+        notes = []
+        if totals["excluded_by_coverage"]:
+            notes.append(
+                f"{totals['excluded_by_coverage']} item(s) with an English source were excluded "
+                "because Portuguese subtitles already exist, need review, or could not be ruled "
+                "out (see each reason). They add nothing to the estimated cost."
+            )
         body = {
             "kind": "batch_translate",
             "library": library,
@@ -462,6 +584,8 @@ class Planner:
             "totals": totals,
             "blockers": blockers,
             "warnings": warnings,
+            "notes": notes,
+            "coverage_policy": is_brazilian_target(settings.target_lang),
             "executable": not blockers,
         }
         return self._store("batch_translate", body)
@@ -473,7 +597,10 @@ class Planner:
         library: str,
         item_ids: list[int] | None,
         track_overrides: dict[str, dict[str, int]] | None = None,
+        language: str = "en",
     ) -> dict[str, Any]:
+        if language not in EXTRACTION_LANGUAGES:
+            raise PlanError("Extraction language must be 'en' or 'pt-BR'")
         self._require_storage()
         rows = self._item_rows(library, item_ids)
         root = self.config.root(library)
@@ -498,24 +625,22 @@ class Planner:
                         }
                     )
                     continue
-                streams: list[Any] = []
-                probe_error: str | None = None
-                for video in sorted(state.videos[stem]):
-                    try:
-                        result = probe_video(
-                            video, self.probe_cache, use_cache=True, allow_probe=True
-                        )
-                    except OSError as exc:
-                        probe_error = probe_error or f"cannot read {video.name}: {exc.strerror}"
-                        continue
-                    if result is not None:
-                        streams.extend(result.streams)
-                        if result.error and probe_error is None:
-                            probe_error = result.error
+                probes = probe_item_videos(state.videos[stem], self.probe_cache, allow_probe=True)
                 override = overrides.get(str(row["id"]))
-                for decision in extraction_decisions(
-                    state, stem, streams, probe_error, track_override=override
+                for decision in extraction_decisions_for(
+                    language,
+                    state,
+                    stem,
+                    streams=probes.streams,
+                    tracks=probes.tracks,
+                    probe_error=probes.probe_error,
+                    track_override=override,
                 ):
+                    explicit = bool(override and decision.video.name in override)
+                    track = None
+                    if decision.track:
+                        track = embedded_to_dict(decision.track, decision.disposition)
+                        track["selection"] = "explicit" if explicit else "default"
                     entry = {
                         **base,
                         "seq": len(entries),
@@ -524,8 +649,10 @@ class Planner:
                         "video_rel": relative_to_root(decision.video, root.path),
                         "status": decision.status,
                         "reason": decision.reason,
-                        "track": embedded_to_dict(decision.track) if decision.track else None,
-                        "explicit_track": bool(override and decision.video.name in override),
+                        "track": track,
+                        "explicit_track": explicit,
+                        "language": decision.language,
+                        "variant": decision.variant,
                     }
                     if decision.output is not None:
                         entry["output_path"] = str(decision.output)
@@ -541,6 +668,7 @@ class Planner:
         body = {
             "kind": "extract",
             "library": library,
+            "language": language,
             "entries": entries,
             "totals": {
                 "would_extract": would,

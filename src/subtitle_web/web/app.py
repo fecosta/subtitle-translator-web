@@ -59,6 +59,11 @@ def build_services(config: AppConfig, openai_factory: OpenAIFactory | None = Non
     storage = StorageMonitor(config)
     probe_cache = ProbeCache(db)
     inventory = Inventory(db, config, storage, probe_cache)
+    # Effective coverage for rows stored by earlier versions (metadata only, no I/O
+    # on the media library), so an upgrade does not require a rescan.
+    backfilled = inventory.backfill_coverage()
+    if backfilled:
+        log.info("Evaluated effective subtitle coverage for %d inventory item(s)", backfilled)
     planner = Planner(db, config, storage, inventory, probe_cache)
     store = JobStore(db)
     journal = TempJournal(db)

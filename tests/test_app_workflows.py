@@ -17,9 +17,11 @@ import subtranslate.coverage as cli_coverage
 
 import subtitle_web.jobs.runners as runners
 from subtitle_web.db import Database
+from subtitle_web.engine import library as web_library
 
 from .conftest import Api, make_client
 from .helpers import (
+    REAL_WEB_PROBE,
     FakeOpenAI,
     have_ffmpeg,
     make_real_video,
@@ -194,6 +196,7 @@ def test_real_ffmpeg_extraction(
     media: Path, api: Api, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(cli_coverage, "probe_video_subtitles", REAL_PROBE)
+    monkeypatch.setattr(web_library, "probe_subtitle_streams", REAL_WEB_PROBE)
     video = media / "movies" / "Real (2019)" / "Real.mkv"
     make_real_video(
         video,

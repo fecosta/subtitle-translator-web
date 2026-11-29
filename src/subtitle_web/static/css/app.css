@@ -280,6 +280,19 @@ input[type="checkbox"], input[type="radio"] { width: 16px; height: 16px; accent-
 .stat.link:hover { background: var(--primary-soft); text-decoration: none; }
 .stat-accent { background: var(--primary-soft); }
 .stat-accent strong { color: var(--primary); }
+.stat small { font-size: 0.72rem; }
+
+/* Effective PT-BR coverage */
+.tag-strong { font-weight: 700; color: var(--success); }
+.chip-label { align-self: center; margin-right: 2px; }
+.coverage-summary { padding: 10px 12px; margin: 10px 0; border-radius: var(--radius-sm); background: var(--surface-2); }
+.coverage-summary p { margin: 0 0 6px; }
+.evidence-list { margin: 4px 0 0; padding-left: 18px; }
+.override-ack { padding: 10px 12px; border-radius: var(--radius-sm); background: var(--warning-soft); }
+.override-offer { margin-top: 12px; }
+.track-actions { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.external-categories { margin-top: 14px; }
+.external-categories summary { cursor: pointer; color: var(--muted); }
 .progress { height: 8px; border-radius: 999px; background: var(--surface-2); overflow: hidden; margin: 8px 0; }
 .progress-bar { width: var(--pct, 0%); height: 100%; background: var(--primary); border-radius: inherit; transition: width 0.4s ease; }
 .progress.indeterminate .progress-bar { animation: slide 1.4s ease-in-out infinite; }

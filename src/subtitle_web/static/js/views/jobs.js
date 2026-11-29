@@ -68,6 +68,18 @@ function controls(job) {
     ${job.control ? badge(`${job.control} requested`, "warning") : ""}</div>`;
 }
 
+// Items skipped by the existing-subtitle policy carry a "COVERAGE:" reason prefix.
+function coverageReason(reason) {
+  if (!reason || !reason.startsWith("COVERAGE: ")) return reason || "";
+  return html`${badge("Existing subtitles", "success", "Skipped by the existing-subtitle check: no OpenAI request, no cost")}
+    ${reason.slice("COVERAGE: ".length)}`;
+}
+
+export function costKindBadge(job) {
+  return job.paid ? badge("Paid · OpenAI", "warning", "Uses OpenAI API requests (estimated cost)")
+    : badge("No cost", "success", "Local work only: no OpenAI requests");
+}
+
 function itemsTable(job) {
   const paid = job.paid;
   return html`<div class="table-wrap"><table class="table compact">
@@ -77,7 +89,7 @@ function itemsTable(job) {
       <td class="muted">${item.seq + 1}</td>
       <td class="wrap">${item.label}${item.output_name ? html`<div class="muted small">→ <code>${item.output_name}</code></div>` : ""}</td>
       <td>${badge(item.status.replace("_", " "), ITEM_STATUS[item.status] || "muted")}</td>
-      <td class="small wrap">${item.reason || ""}
+      <td class="small wrap">${coverageReason(item.reason)}
         ${item.validation ? html`<div class="${item.validation.passed ? "text-success" : "text-danger"}">Validation ${item.validation.passed ? "passed" : "failed"}: ${item.validation.message}</div>` : ""}
         ${item.uncertain_requests ? html`<div class="text-warning">${item.uncertain_requests} uncertain request(s)</div>` : ""}</td>
       ${paid ? html`<td class="num">${fmtInt(item.batches_done)}/${fmtInt(item.batches_total)}</td>
@@ -94,12 +106,15 @@ function detail(job) {
   return html`<div class="page-header"><div>
       <a href="#/jobs" class="small">← All jobs</a>
       <h1>#${job.id} ${job.title}</h1>
-      <p class="muted">${JOB_TYPE[job.type] || job.type} · attempt ${job.attempt}</p></div>
+      <p class="muted">${JOB_TYPE[job.type] || job.type} · attempt ${job.attempt} · ${costKindBadge(job)}</p></div>
       <div class="header-side">${statusBadge(job.status)}${controls(job)}</div></div>
     ${job.needs_uncertain_ack ? callout("warning", html`<strong>Uncertain paid work.</strong> ${fmtInt(job.uncertain_requests)}
       OpenAI request(s) were in flight when the application stopped. They may have completed and been billed without the result
       being recorded. Resuming will ask you to acknowledge that the work may be repeated.`) : ""}
     ${job.error ? callout(job.status === "interrupted" ? "warning" : "danger", job.error) : ""}
+    ${job.coverage_skips ? callout("info", html`<strong>${fmtInt(job.coverage_skips)} item(s) not translated</strong>
+      because Portuguese subtitles already exist (external or embedded), need review, or could not be ruled out.
+      They made no OpenAI requests and add nothing to the cost.`) : ""}
     <div class="grid grid-3">
       <section class="card"><h3>Progress</h3>
         ${progressBar(progressDone, progressTotal, { label: "Job progress", indeterminate: job.status === "running" && !progressTotal })}

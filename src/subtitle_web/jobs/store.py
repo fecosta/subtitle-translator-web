@@ -53,6 +53,15 @@ ITEM_INTERRUPTED = "interrupted"
 ITEM_RESUMABLE = frozenset({ITEM_PENDING, ITEM_RUNNING, ITEM_INTERRUPTED})
 
 
+# Reason prefix of items skipped by the effective-coverage policy (no OpenAI request).
+COVERAGE_SKIP = "COVERAGE"
+
+
+def _skip_reason(entry: dict[str, Any]) -> str:
+    prefix = COVERAGE_SKIP if entry.get("policy_skip") else entry["status"]
+    return f"{prefix}: {entry['reason']}"
+
+
 class JobError(Exception):
     """A request against the job store is not valid in the current state."""
 
@@ -324,6 +333,7 @@ class JobStore:
         plan_hash: str,
         idempotency_key: str,
         openai_configured: bool,
+        override_confirmed: bool = False,
     ) -> CreatedJob:
         request_hash = hashlib.sha256(f"{plan['id']}:{plan_hash}".encode()).hexdigest()
         body = plan["body"]
@@ -358,12 +368,28 @@ class JobStore:
             if not body.get("executable"):
                 raise JobError("Plan is not executable: " + "; ".join(body.get("blockers", [])))
             paid = kind in PAID_TYPES
+            if paid and int(body.get("version", 1)) < 2:
+                # Created before the effective-coverage policy: never executable.
+                raise JobError(
+                    "This plan was created before existing-subtitle checks were added; "
+                    "create a new plan"
+                )
+            if body.get("override") and not override_confirmed:
+                raise JobError(
+                    "This plan retranslates although target-language subtitles exist; "
+                    "confirm the override explicitly",
+                    status_code=409,
+                )
             if paid and not openai_configured:
                 raise JobError("OpenAI API key is not configured on the server")
 
             entries = body["entries"]
             if kind == "extract":
-                title = f"Extract embedded subtitles ({body['totals']['would_extract']} track(s))"
+                which = "PT-BR" if body.get("language") == "pt-BR" else "English"
+                title = (
+                    f"Extract embedded {which} subtitles "
+                    f"({body['totals']['would_extract']} track(s))"
+                )
                 runnable = {ExtractionStatus.WOULD_EXTRACT}
             elif kind == "batch_translate":
                 title = f"Batch translation ({body['totals']['eligible']} file(s))"
@@ -384,6 +410,15 @@ class JobStore:
                     "settings": body.get("settings"),
                     "library": body.get("library"),
                     "destination": body.get("destination"),
+                    "language": body.get("language"),
+                    "override": (
+                        {
+                            "reason": body["override"]["reason"],
+                            "evidence_keys": body["override"]["evidence_keys"],
+                        }
+                        if body.get("override")
+                        else None
+                    ),
                 },
                 plan_id=plan["id"],
                 paid=paid,
@@ -413,7 +448,7 @@ class JobStore:
                         entry.get("output_path"),
                         entry.get("output_mode", "alongside"),
                         status,
-                        None if status == ITEM_PENDING else f"{entry['status']}: {entry['reason']}",
+                        None if status == ITEM_PENDING else _skip_reason(entry),
                         entry.get("est_input_tokens", 0),
                         entry.get("est_output_tokens", 0),
                         entry.get("est_cost_usd"),
@@ -445,6 +480,14 @@ class JobStore:
                 (idempotency_key, request_hash, job_id, _now()),
             )
             self._event(conn, job_id, "info", f"Job created from plan #{plan['id']}: {title}")
+            if body.get("override"):
+                self._event(
+                    conn,
+                    job_id,
+                    "warning",
+                    "Retranslation override confirmed despite existing target-language "
+                    f"subtitles: {body['override']['reason']}",
+                )
             if body.get("budget_usd") is not None:
                 self._event(
                     conn,
@@ -666,6 +709,15 @@ class JobStore:
                 (job_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def coverage_skips(self, job_id: int) -> int:
+        """Items not translated because of existing (or unverifiable) subtitle coverage."""
+        with self.db.connect() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) AS n FROM job_items WHERE job_id = ? AND status = ? "
+                "AND reason LIKE ?",
+                (job_id, ITEM_SKIPPED, f"{COVERAGE_SKIP}:%"),
+            ).fetchone()["n"]
 
     def item_counts(self, job_id: int) -> dict[str, int]:
         with self.db.connect() as conn:

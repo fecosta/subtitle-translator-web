@@ -84,7 +84,71 @@ def test_full_workflow_in_the_browser(browser, tmp_path: Path) -> None:
         expect(page.locator("table.table tbody tr")).to_have_count(4)
         page.click("[data-cat=HAS_EN_ONLY]")
 
+        # Effective coverage: the production regression (embedded PT-BR tagged "por").
+        for kind in ("library", "coverage"):
+            page.goto(f"{url}/#/library?lib=tv")
+            page.click(f"[data-scan={kind}]")
+            _open_new_job(page)
+            _job_status(page, "Completed")
+        tv_summary = next(
+            lib["summary"]
+            for lib in page.request.get(f"{url}/api/status").json()["libraries"]
+            if lib["key"] == "tv"
+        )
+        page.goto(f"{url}/#/")
+        tv_card = page.locator(".library-card").filter(has_text="TV Shows")
+        expect(tv_card.locator("[data-stat=ptbr_effective]")).to_have_text(
+            str(tv_summary["ptbr_effective"])
+        )
+        expect(tv_card.locator("[data-stat=extract_ptbr]")).to_have_text("1")
+        page.goto(f"{url}/#/library?lib=tv")
+        page.click("[data-quick=ptbr_embedded]")
+        rows = page.locator("table.table tbody tr")
+        expect(rows).to_have_count(1)
+        expect(rows.first).to_contain_text("PT-BR available")
+        expect(rows.first).to_contain_text("Extract PT-BR (optional)")
+        page.get_by_role("button", name=re.compile("S01E02")).click()
+        dialog = page.locator("dialog")
+        expect(dialog.locator("[data-item-coverage]")).to_contain_text("Português (Brasil)")
+        expect(dialog.locator("[data-normalized]").filter(has_text="PT-BR")).to_have_count(1)
+        expect(dialog.locator("[data-plan-translate]")).to_be_disabled()
+        expect(dialog).to_contain_text("Translation is not offered")
+        dialog.locator("[data-close]").first.click()
+
+        # Single translation shows the existing coverage; retranslation needs an override.
+        page.goto(f"{url}/#/translate")
+        page.select_option("[data-pick-lib]", "tv")
+        page.fill("[data-pick-q]", "S01E02")
+        page.locator("[data-pick]").first.click()
+        page.click("[data-preview]")
+        expect(page.locator("[data-plan-coverage]")).to_contain_text("PT-BR available")
+        # The evidence lists the existing tracks and files (never blank lines).
+        evidence = page.locator("[data-plan-coverage] .evidence-list li")
+        expect(evidence.filter(has_text="Português (Brasil)")).to_contain_text("stream #")
+        assert all(text.strip() for text in evidence.all_inner_texts())
+        expect(page.locator("[data-go]")).to_have_count(0)
+        page.click("[data-override]")
+        expect(page.locator("[data-go] input[name=override_ack]")).to_be_visible()
+        expect(page.locator("[data-right]")).to_contain_text("retranslates anyway")
+
+        # No-cost extraction of the embedded PT-BR track.
+        page.goto(f"{url}/#/library?lib=tv&ptbr_embedded=1")
+        page.get_by_role("button", name=re.compile("S01E02")).click()
+        page.click("dialog [data-plan-extract-ptbr]")
+        confirm = page.locator("dialog [data-confirm]")
+        expect(confirm).to_contain_text(".pt-BR.srt")
+        expect(confirm).to_contain_text("No OpenAI requests")
+        page.check("dialog [data-confirm] input[name=ack]")
+        page.click("dialog [data-confirm] button[type=submit]")
+        _open_new_job(page)
+        _job_status(page, "Completed")
+        expect(page.get_by_text("No cost", exact=True)).to_be_visible()
+        season = tmp_path / "media" / "tv" / "Sample Show" / "Season 01"
+        extracted = season / "Sample.Show.S01E02.720p.WEB.x264-GROUP.pt-BR.srt"
+        assert "Olá, turma." in extracted.read_text(encoding="utf-8")
+
         # Inspect embedded tracks, preview and run an extraction.
+        page.goto(f"{url}/#/library?lib=movies")
         page.get_by_role("button", name=re.compile("Real Embedded")).click()
         expect(page.locator("dialog").get_by_text("selected", exact=True)).to_be_visible()
         page.click("dialog [data-plan-extract]")
@@ -121,6 +185,9 @@ def test_full_workflow_in_the_browser(browser, tmp_path: Path) -> None:
         page.click("[data-bulk-translate]")
         page.fill("#b-size", "1")
         page.click("dialog [data-batch] button[type=submit]")
+        # Items already covered by PT-BR are excluded from the paid plan, with reasons.
+        expect(page.locator("dialog [data-stat=covered]")).not_to_have_text("0")
+        expect(page.locator("dialog [data-entry-status=SKIP]").first).to_be_visible()
         page.check("dialog [data-confirm] input[name=ack]")
         page.click("dialog [data-confirm] button[type=submit]")
         _open_new_job(page)

@@ -13,24 +13,31 @@ jobs, progress, pause/resume/cancel, recovery after restarts, cost accounting,
 NAS identity checks, and a browser UI.
 
 Deployment runbook: [docs/deployment.md](docs/deployment.md).
+How existing subtitles (external and embedded) decide what gets translated:
+[docs/effective-coverage.md](docs/effective-coverage.md).
 
 ## Features
 
-- **Dashboard** — movie/episode counts, external-subtitle coverage, missing
-  PT-BR, English-only, extractable embedded tracks, ambiguous items, active and
-  recent jobs, recent errors, estimated spending, NAS and application health,
-  last successful scan.
-- **Library** — movies and TV episodes with search, sorting, coverage and
-  quick filters, pagination, multi-select (page or "all matching"), external
-  and embedded subtitle inventories, per-item eligibility and skip reasons,
-  extraction and translation planning, JSON/CSV export.
+- **Dashboard** — movie/episode counts, effective PT-BR coverage (external
+  files and embedded tracks, each item counted once), PT-BR extractable,
+  generic Portuguese, needs translation / review, discovery incomplete,
+  external-subtitle categories, active and recent jobs, recent errors,
+  estimated spending, NAS and application health, last successful scan.
+- **Library** — movies and TV episodes with search, sorting, effective
+  coverage and external-category filters, pagination, multi-select (page or
+  "all matching"), external and embedded subtitle inventories with raw and
+  normalized track metadata, next recommended action, per-item eligibility and
+  skip reasons, English and PT-BR extraction, translation planning, JSON/CSV
+  export.
 - **Translate** — one SRT from the library or an uploaded file; languages,
   model, batch size and spending ceiling; dry-run preview with subtitle count,
   batches, token and cost estimates and the output name; explicit
   confirmation; live progress; validation result; download or save next to the
   source (never overwriting).
 - **Batch translation and extraction** — read-only plans with the CLI's
-  eligibility rules, then one confirmed background job.
+  eligibility rules plus the effective-coverage policy (items that already have
+  PT-BR, embedded or external, are excluded with a reason and cost nothing),
+  then one confirmed background job.
 - **Jobs** — pending, running, paused, interrupted, completed and failed jobs
   with progress, per-item results, sanitized logs, tokens and estimated cost,
   and pause / resume / cancel / retry where the state allows it.
@@ -63,7 +70,12 @@ NAS: /mnt/nas/data (CIFS) ── verified by mount identity before every write
   file and published with a no-overwrite primitive (`renameat2(RENAME_NOREPLACE)`,
   then `link`, then an `O_EXCL` placeholder; never check-then-write). TV
   episodes are associated per video, because the CLI scanner is movie-oriented.
-  Embedded probes are cached by file size and mtime.
+  Embedded probes are cached by file size and mtime. **Effective coverage**
+  (`engine/coverage.py`) adds embedded tracks, titles and dispositions to the
+  CLI's external-only decision for PT-BR targets: existing PT-BR, generic or
+  conflicting Portuguese, failed or missing probes all block automatic paid
+  translation, and the worker re-checks with a fresh probe before every paid
+  file. See [docs/effective-coverage.md](docs/effective-coverage.md).
 - **OpenAI retries.** The CLI builds its client with the SDK defaults: two
   automatic retries per call that honour `Retry-After`, and a 600 s timeout.
   The web app turns the SDK's own retries off so that every HTTP attempt is
@@ -212,8 +224,11 @@ They never touch the NAS, real media or the OpenAI API.
 
 - Library batch translation follows the CLI scanner: English sources, PT-BR
   targets. Other language pairs are available for single-file translation.
-- Image-based subtitles (PGS/VobSub) are reported but cannot be extracted;
-  there is no OCR.
+- Image-based subtitles (PGS/VobSub) are reported, and image-based PT-BR
+  counts as coverage for playback, but they cannot be extracted; there is no
+  OCR.
+- Subtitle languages are decided from metadata (tags, titles, dispositions),
+  never from the subtitle text.
 - Cost figures are local estimates (see above).
 - Plain HTTP on the LAN (see Security model).
 - If the CIFS share is remounted on the host while the container is running,

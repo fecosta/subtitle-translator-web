@@ -22,18 +22,35 @@ from subtranslate.extract import select_eligible_track
 
 from .config import AppConfig, LibraryRoot
 from .db import Database
+from .engine.coverage import (
+    DISCOVERY_STATUSES,
+    EFFECTIVE_ORDER,
+    REVIEW_STATUSES,
+    RULES_VERSION,
+    Action,
+    Effective,
+    evaluate_item,
+    normalize_track,
+    video_probes,
+)
 from .engine.decisions import (
     ExtractionStatus,
+    TranslationDecision,
+    default_ptbr_track,
     eligible_tracks,
     extraction_decisions,
+    item_coverage,
+    policy_decision,
+    ptbr_candidates,
     translation_decision,
+    usable_streams,
 )
 from .engine.library import (
     DirectoryState,
     ProbeCache,
-    embedded_to_dict,
+    embedded_from_dict,
     parse_episode,
-    probe_video,
+    probe_item_videos,
     read_directory,
     subtitle_to_dict,
 )
@@ -334,33 +351,28 @@ class Inventory:
         rel_dir = self._rel(root, state.path)
         display = state.display_names[stem]
 
-        streams: list[EmbeddedSubtitleInventory] = []
-        probe_error: str | None = None
-        not_probed = False
-        did_probe = 0
-        for video in videos:
-            try:
-                result = probe_video(
-                    video, self.probe_cache, use_cache=not reprobe, allow_probe=probe
-                )
-            except OSError as exc:
-                probe_error = probe_error or f"cannot read {video.name}: {exc.strerror}"
-                continue
-            if result is None:
-                not_probed = True
-                continue
-            did_probe += 0 if result.cached else 1
-            streams.extend(result.streams)
-            if result.error and probe_error is None:
-                probe_error = result.error
+        # Background discovery also upgrades probes cached by earlier versions
+        # (which lack dispositions); plain library scans only read the cache.
+        probes = probe_item_videos(
+            videos,
+            self.probe_cache,
+            use_cache=not reprobe,
+            allow_probe=probe,
+            refresh_legacy=probe,
+        )
+        did_probe = probes.fresh
+        probe_error = probes.probe_error
         # Unknown (not probed) only when nothing failed; a probe error is a
         # definite result that the CLI rules treat as "skip".
-        embedded: list[EmbeddedSubtitleInventory] | None = (
-            None if not_probed and probe_error is None else streams
-        )
+        embedded = probes.embedded
 
         category = state.category(stem)
-        tdecision = translation_decision(state, stem, target_lang=DEFAULT_TARGET_LANG)
+        coverage = item_coverage(state, stem, probes)
+        tdecision = policy_decision(
+            translation_decision(state, stem, target_lang=DEFAULT_TARGET_LANG),
+            coverage,
+            target_lang=DEFAULT_TARGET_LANG,
+        )
         edecisions = extraction_decisions(state, stem, embedded, probe_error)
         would = [d for d in edecisions if d.status == ExtractionStatus.WOULD_EXTRACT]
         extract_status = "ELIGIBLE" if would else "SKIP"
@@ -375,13 +387,15 @@ class Inventory:
         embedded_dicts: list[dict[str, Any]] | None = None
         if embedded is not None:
             embedded_dicts = []
+            usable = tuple(usable_streams(embedded))
             for video in videos:
-                selected = select_eligible_track(tuple(embedded), video.name)
+                selected = select_eligible_track(usable, video.name)
                 eligible = {t.subtitle_stream_index for t in eligible_tracks(embedded, video.name)}
-                for track in embedded:
-                    if track.video_file != video.name:
+                for data in probes.tracks:
+                    if data["video_file"] != video.name:
                         continue
-                    data = embedded_to_dict(track)
+                    track = embedded_from_dict(data)
+                    data = dict(data)
                     data["eligible"] = track.subtitle_stream_index in eligible
                     data["selected"] = selected is not None and (
                         selected.subtitle_stream_index == track.subtitle_stream_index
@@ -416,8 +430,71 @@ class Inventory:
             "translate_reason": tdecision.reason,
             "extract_status": extract_status,
             "extract_reason": extract_reason,
+            "coverage": coverage,
         }
         return item, did_probe
+
+    # -------------------------------------------------------------- coverage
+    def backfill_coverage(self) -> int:
+        """Evaluate effective coverage for rows stored without it (or with old rules).
+
+        Uses only the metadata already in the inventory: no filesystem access,
+        no probing. Rows written before this feature get coverage at startup,
+        so an upgrade needs no rescan.
+        """
+        updated = 0
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, video_files_json, external_json, embedded_json, probe_status, "
+                "probe_error, translate_status, translate_reason, coverage_json FROM media_items"
+            ).fetchall()
+        changes: list[tuple[Any, ...]] = []
+        for row in rows:
+            previous = json.loads(row["coverage_json"]) if row["coverage_json"] else None
+            if previous is not None and previous.get("rules_version") == RULES_VERSION:
+                continue
+            videos = json.loads(row["video_files_json"])
+            tracks = json.loads(row["embedded_json"]) if row["embedded_json"] else []
+            if previous is not None:
+                cli = previous["cli_translate"]
+                states = {
+                    v["video"]: {"state": v["probe"], "error": v["error"]}
+                    for v in previous["videos"]
+                }
+            else:
+                cli = {"status": row["translate_status"], "reason": row["translate_reason"]}
+                states = video_probes(videos, tracks, row["probe_status"], row["probe_error"])
+            coverage = evaluate_item(
+                videos=videos,
+                external=json.loads(row["external_json"]),
+                tracks=tracks,
+                probes=states,
+                cli_status=cli["status"],
+                cli_reason=cli["reason"] or "",
+            )
+            decision = policy_decision(
+                TranslationDecision(cli["status"], cli["reason"] or ""),
+                coverage,
+                target_lang=DEFAULT_TARGET_LANG,
+            )
+            changes.append(
+                (
+                    decision.status,
+                    decision.reason,
+                    *_coverage_columns(coverage),
+                    row["id"],
+                )
+            )
+        if changes:
+            with self.db.transaction() as conn:
+                conn.executemany(
+                    "UPDATE media_items SET translate_status = ?, translate_reason = ?, "
+                    "coverage_status = ?, coverage_action = ?, ptbr_external = ?, "
+                    "ptbr_embedded = ?, generic_pt = ?, coverage_json = ? WHERE id = ?",
+                    changes,
+                )
+            updated = len(changes)
+        return updated
 
     def refresh_item(self, library_key: str, item_key: str) -> None:
         """Re-evaluate one item after the app wrote a subtitle next to it."""
@@ -461,8 +538,33 @@ class Inventory:
             clauses.append(f"category IN ({','.join('?' * len(categories))})")
             args += categories
         if params.get("missing_ptbr"):
-            clauses.append("category != ?")
-            args.append(CoverageStatus.HAS_PT_BR)
+            # Effective coverage: determined not to have standard PT-BR (unknowns excluded).
+            clauses.append("coverage_status NOT IN (?, ?, ?)")
+            args += [Effective.PT_BR, Effective.NOT_INSPECTED, Effective.PROBE_FAILED]
+        if params.get("ptbr_available"):
+            clauses.append("coverage_status = ?")
+            args.append(Effective.PT_BR)
+        if params.get("ptbr_embedded"):
+            clauses.append("ptbr_embedded = 1")
+        if params.get("ptbr_external"):
+            clauses.append("ptbr_external = 1")
+        if params.get("generic_pt"):
+            clauses.append("generic_pt = 1")
+        if params.get("needs_review"):
+            review = sorted(REVIEW_STATUSES)
+            clauses.append(f"coverage_status IN ({','.join('?' * len(review))})")
+            args += review
+        if params.get("not_inspected"):
+            clauses.append("coverage_status = ?")
+            args.append(Effective.NOT_INSPECTED)
+        if params.get("discovery_incomplete"):
+            # Not inspected or inspection failed: the dashboard's "Discovery incomplete".
+            pending = sorted(DISCOVERY_STATUSES)
+            clauses.append(f"coverage_status IN ({','.join('?' * len(pending))})")
+            args += pending
+        if params.get("extract_ptbr"):
+            clauses.append("coverage_action = ?")
+            args.append(Action.EXTRACT_PT_BR)
         if params.get("ambiguous"):
             clauses.append("(category = ? OR translate_status = 'AMBIGUOUS')")
             args.append(CoverageStatus.AMBIGUOUS)
@@ -540,12 +642,12 @@ class Inventory:
         with self.db.connect() as conn:
             rows = conn.execute(
                 "SELECT show_name, COUNT(*) AS episodes, "
-                "SUM(category = ?) AS pt_br, "
+                "SUM(coverage_status = ?) AS pt_br, "
                 "SUM(translate_status = 'TRANSLATE') AS translatable, "
                 "SUM(eligible_tracks > 0) AS extractable "
                 "FROM media_items WHERE library_key = ? GROUP BY show_name "
                 "ORDER BY show_name COLLATE NOCASE",
-                (CoverageStatus.HAS_PT_BR, library_key),
+                (Effective.PT_BR, library_key),
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -563,18 +665,52 @@ class Inventory:
                 "COALESCE(SUM(translate_status = 'AMBIGUOUS' OR category = 'AMBIGUOUS'), 0) "
                 "AS ambiguous, "
                 "COALESCE(SUM(probe_status = 'error'), 0) AS probe_errors, "
-                "COALESCE(SUM(probe_status = 'not_probed'), 0) AS not_probed "
+                "COALESCE(SUM(probe_status = 'not_probed'), 0) AS not_probed, "
+                # The external/embedded split of "PT-BR available" (partial items,
+                # PT-BR in only some videos, are not available and not split).
+                "COALESCE(SUM(ptbr_external = 1 AND coverage_status = ?), 0) AS ptbr_external, "
+                "COALESCE(SUM(ptbr_embedded = 1 AND coverage_status = ?), 0) AS ptbr_embedded, "
+                "COALESCE(SUM(ptbr_external = 1 AND ptbr_embedded = 1 AND coverage_status = ?), 0) "
+                "AS ptbr_both, "
+                "COALESCE(SUM(generic_pt = 1), 0) AS generic_pt, "
+                "COALESCE(SUM(coverage_action = ?), 0) AS extract_ptbr "
                 "FROM media_items WHERE library_key = ?",
-                (library_key,),
+                (
+                    Effective.PT_BR,
+                    Effective.PT_BR,
+                    Effective.PT_BR,
+                    Action.EXTRACT_PT_BR,
+                    library_key,
+                ),
             ).fetchone()
+            effective_rows = conn.execute(
+                "SELECT coverage_status, COUNT(*) AS n FROM media_items WHERE library_key = ? "
+                "GROUP BY coverage_status",
+                (library_key,),
+            ).fetchall()
         counts = dict.fromkeys(CATEGORIES, 0)
         for row in rows:
             counts[row["category"]] = row["n"]
+        effective = dict.fromkeys(EFFECTIVE_ORDER, 0)
+        for row in effective_rows:
+            if row["coverage_status"] in effective:
+                effective[row["coverage_status"]] = row["n"]
         total = extra["total"]
+        discovery = sum(effective[s] for s in DISCOVERY_STATUSES)
         return {
             "total": total,
             "categories": counts,
-            "missing_pt_br": total - counts[CoverageStatus.HAS_PT_BR],
+            "effective": effective,
+            # Each item counts once, whether its PT-BR is external, embedded or both.
+            "ptbr_effective": effective[Effective.PT_BR],
+            "ptbr_external": extra["ptbr_external"],
+            "ptbr_embedded": extra["ptbr_embedded"],
+            "ptbr_both": extra["ptbr_both"],
+            "generic_pt": extra["generic_pt"],
+            "needs_review": sum(effective[s] for s in REVIEW_STATUSES),
+            "discovery_incomplete": discovery,
+            "extract_ptbr": extra["extract_ptbr"],
+            "missing_pt_br": total - effective[Effective.PT_BR] - discovery,
             "english_only": counts[CoverageStatus.HAS_EN_ONLY],
             "extractable": extra["extractable"],
             "translatable": extra["translatable"],
@@ -616,6 +752,12 @@ class Inventory:
                 "season",
                 "episode",
                 "category",
+                "effective_ptbr_coverage",
+                "recommended_action",
+                "coverage_reason",
+                "ptbr_external",
+                "ptbr_embedded",
+                "generic_portuguese",
                 "external_subtitles",
                 "embedded_tracks",
                 "eligible_embedded_tracks",
@@ -639,6 +781,12 @@ class Inventory:
                     detail["season"] if detail["season"] is not None else "",
                     detail["episode"] if detail["episode"] is not None else "",
                     detail["category"],
+                    detail["coverage_status"] or "",
+                    detail["coverage_action"] or "",
+                    _csv_safe(detail["coverage_reason"] or ""),
+                    int(detail["ptbr_external"]),
+                    int(detail["ptbr_embedded"]),
+                    int(detail["generic_pt"]),
                     _csv_safe("; ".join(s["filename"] for s in detail["external"])),
                     len(detail["embedded"] or []),
                     detail["eligible_tracks"],
@@ -662,10 +810,13 @@ def _csv_safe(value: str) -> str:
 
 
 def _ineligible_reason(track: EmbeddedSubtitleInventory) -> str | None:
+    """Why a track is not an English extraction candidate (CLI rules + conflicts)."""
     if track.is_image:
         return "image-based codec (needs OCR)"
     if not track.is_supported_text:
         return "unknown codec"
+    if not usable_streams([track]):
+        return "conflicting language metadata"
     if track.is_unknown_language:
         return "unknown language"
     if not track.is_english:
@@ -677,6 +828,17 @@ def _ineligible_reason(track: EmbeddedSubtitleInventory) -> str | None:
     return None
 
 
+def _coverage_columns(coverage: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        coverage["status"],
+        coverage["action"],
+        int(coverage["pt_br_external"]),
+        int(coverage["pt_br_embedded"]),
+        int(coverage["generic_pt"]),
+        json.dumps(coverage, ensure_ascii=False),
+    )
+
+
 def _insert_item(
     conn: Any, library_key: str, item: dict[str, Any], scan_id: int, now: float
 ) -> None:
@@ -685,7 +847,8 @@ def _insert_item(
         "show_name, season, episode, episode_code, video_files_json, category, ambiguous_json, "
         "external_json, embedded_json, probe_status, probe_error, probed_at, eligible_tracks, "
         "translate_status, translate_reason, extract_status, extract_reason, scan_id, "
-        "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "updated_at, coverage_status, coverage_action, ptbr_external, ptbr_embedded, generic_pt, "
+        "coverage_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             library_key,
             item["item_key"],
@@ -712,6 +875,7 @@ def _insert_item(
             item["extract_reason"],
             scan_id,
             now,
+            *_coverage_columns(item["coverage"]),
         ),
     )
 
@@ -724,9 +888,25 @@ def _scan_dict(row: Any) -> dict[str, Any] | None:
     return data
 
 
+def _embedded_languages(embedded: list[dict[str, Any]] | None) -> list[str]:
+    """Distinct track languages: normalized where recognized, otherwise the raw tag."""
+    if not embedded:
+        return []
+    seen: dict[str, None] = {}
+    for track in embedded:
+        normalized = normalize_track(track)
+        label = normalized["language"] or (
+            "conflict" if normalized["conflict"] else (track.get("raw_language_tag") or "und")
+        )
+        seen.setdefault(label, None)
+    priority = {"pt-BR": 0, "pt": 1, "pt-PT": 2, "en": 3, "conflict": 4}
+    return sorted(seen, key=lambda value: (priority.get(value, 9), value))
+
+
 def item_summary(row: Any) -> dict[str, Any]:
     external = json.loads(row["external_json"])
     embedded = json.loads(row["embedded_json"]) if row["embedded_json"] is not None else None
+    coverage = json.loads(row["coverage_json"]) if row["coverage_json"] else {}
     return {
         "id": row["id"],
         "library": row["library_key"],
@@ -759,23 +939,52 @@ def item_summary(row: Any) -> dict[str, Any]:
         "extract_reason": row["extract_reason"],
         "ambiguous": bool(json.loads(row["ambiguous_json"])),
         "updated_at": row["updated_at"],
+        "coverage_status": row["coverage_status"],
+        "coverage_action": row["coverage_action"],
+        "coverage_reason": coverage.get("reason"),
+        "ptbr_external": bool(row["ptbr_external"]),
+        "ptbr_embedded": bool(row["ptbr_embedded"]),
+        "generic_pt": bool(row["generic_pt"]),
+        "embedded_languages": _embedded_languages(embedded),
     }
+
+
+def _annotate_tracks(embedded: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+    """Add current normalized metadata and PT-BR extraction eligibility for display."""
+    if embedded is None:
+        return None
+    result = []
+    defaults: dict[str, int] = {}
+    for video in dict.fromkeys(t["video_file"] for t in embedded):
+        default = default_ptbr_track(embedded, video)
+        if default is not None:
+            defaults[video] = default[0]["subtitle_stream_index"]
+    for track in embedded:
+        data = dict(track)
+        data["normalized"] = normalize_track(track)
+        candidates = {
+            t["subtitle_stream_index"] for t, _n in ptbr_candidates(embedded, track["video_file"])
+        }
+        data["ptbr_eligible"] = track["subtitle_stream_index"] in candidates
+        data["ptbr_selected"] = defaults.get(track["video_file"]) == track["subtitle_stream_index"]
+        result.append(data)
+    return result
 
 
 def item_detail(row: Any) -> dict[str, Any]:
     data = item_summary(row)
+    embedded = json.loads(row["embedded_json"]) if row["embedded_json"] is not None else None
     data.update(
         {
             "item_key": row["item_key"],
             "video_files": json.loads(row["video_files_json"]),
             "external": json.loads(row["external_json"]),
-            "embedded": (
-                json.loads(row["embedded_json"]) if row["embedded_json"] is not None else None
-            ),
+            "embedded": _annotate_tracks(embedded),
             "ambiguous": json.loads(row["ambiguous_json"]),
             "probe_error": row["probe_error"],
             "probed_at": row["probed_at"],
             "scan_id": row["scan_id"],
+            "coverage": json.loads(row["coverage_json"]) if row["coverage_json"] else None,
         }
     )
     return data

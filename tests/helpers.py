@@ -15,6 +15,13 @@ from typing import Any
 
 import httpx
 import openai
+import subtranslate.coverage as _cli_coverage
+
+from subtitle_web.engine import library as _web_library
+
+# Captured at import, before any fixture patches them.
+REAL_CLI_PROBE = _cli_coverage.probe_video_subtitles
+REAL_WEB_PROBE = _web_library.probe_subtitle_streams
 
 
 class NoBackoffTime:
@@ -85,17 +92,21 @@ def stream(
     title: str = "",
     forced: bool = False,
     hi: bool = False,
+    comment: bool = False,
 ) -> dict[str, Any]:
     tags: dict[str, Any] = {}
     if lang:
         tags["language"] = lang
     if title:
         tags["title"] = title
+    disposition = {"forced": int(forced), "hearing_impaired": int(hi)}
+    if comment:
+        disposition["comment"] = 1
     return {
         "index": index,
         "codec_name": codec,
         "tags": tags,
-        "disposition": {"forced": int(forced), "hearing_impaired": int(hi)},
+        "disposition": disposition,
     }
 
 
@@ -112,6 +123,21 @@ def fake_prober(video: Path):
     return [
         _parse_embedded_stream(s, i, video) for i, s in enumerate(data.get("streams", []))
     ], None
+
+
+def fake_web_prober(video: Path):
+    """Stand-in for subtitle_web.engine.library.probe_subtitle_streams (adds dispositions)."""
+    from subtitle_web.engine.library import disposition_of
+
+    streams, error = fake_prober(video)
+    if error:
+        return streams, error, None
+    data = json.loads(video.read_text(encoding="utf-8"))
+    return (
+        streams,
+        None,
+        {i: disposition_of(s) for i, s in enumerate(data.get("streams", []))},
+    )
 
 
 def sha256(path: Path) -> str:
@@ -255,7 +281,8 @@ def make_real_video(path: Path, subtitles: list[dict[str, Any]], workdir: Path) 
             args += [f"-metadata:s:s:{index}", f"language={sub['lang']}"]
         if sub.get("title"):
             args += [f"-metadata:s:s:{index}", f"title={sub['title']}"]
-        args += [f"-disposition:s:{index}", "forced" if sub.get("forced") else "0"]
+        flags = [name for name in ("forced", "comment", "hearing_impaired") if sub.get(name)]
+        args += [f"-disposition:s:{index}", "+".join(flags) if flags else "0"]
     args.append(str(path))
     subprocess.run(args, check=True, timeout=60)
     return path

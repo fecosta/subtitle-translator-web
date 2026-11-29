@@ -20,15 +20,17 @@ from subtranslate.srt import load_subtitles
 
 from ..config import AppConfig
 from ..engine import pricing
+from ..engine.coverage import is_brazilian_target, override_allows
 from ..engine.decisions import (
     ExtractionSkipReason,
     ExtractionStatus,
     ScanStatus,
-    extraction_decisions,
+    extraction_decisions_for,
+    item_coverage,
     translation_decision,
 )
 from ..engine.extraction import ExtractionFailedError, extract_track_entries
-from ..engine.library import ProbeCache, probe_video, read_directory
+from ..engine.library import ProbeCache, probe_item_videos, probe_video, read_directory
 from ..engine.meter import MeteredClient, RequestEstimate
 from ..engine.output import publish_to_app_dir, publish_to_library, serialize_and_validate
 from ..engine.translation import (
@@ -306,6 +308,8 @@ def _escalate_if_storage_down(deps: RunnerDeps, exc: BaseException) -> None:
 
 def run_extraction(ctx: JobContext) -> None:
     deps = ctx.deps
+    # Jobs created before PT-BR extraction existed have no language: English.
+    language = ctx.job["params"].get("language") or "en"
     items = deps.store.pending_items(ctx.job_id)
     total = ctx.job["total_items"]
     done_before = total - len(items)
@@ -350,14 +354,19 @@ def run_extraction(ctx: JobContext) -> None:
             skip(f"Video is no longer accessible: {safe_error(exc)}")
             continue
         streams = list(fresh.streams) if fresh else []
+        tracks = fresh.track_dicts() if fresh else []
         for other in sorted(state.videos.get(stem, [])):
             if other != video:
                 with contextlib.suppress(OSError):
                     extra = probe_video(other, deps.probe_cache, use_cache=True, allow_probe=True)
                     if extra:
                         streams.extend(extra.streams)
+                        tracks.extend(extra.track_dicts())
         override = None
-        if planned is not None:
+        # English plans always pin the planned track (CLI-eligible only). A default
+        # PT-BR plan is re-decided without pinning, so subtitles added since
+        # planning (an external pt-BR file) still cause a skip.
+        if planned is not None and (language == "en" or planned.get("selection") == "explicit"):
             override = {video.name: int(planned["subtitle_stream_index"])}
         probe_error = fresh.error if fresh else "probe failed"
 
@@ -366,13 +375,20 @@ def run_extraction(ctx: JobContext) -> None:
             _video=video,
             _stem=stem,
             _streams=streams,
+            _tracks=tracks,
             _override=override,
             _error=probe_error,
         ) -> Any:
             matches = [
                 d
-                for d in extraction_decisions(
-                    directory_state, _stem, _streams, _error, track_override=_override
+                for d in extraction_decisions_for(
+                    language,
+                    directory_state,
+                    _stem,
+                    streams=_streams,
+                    tracks=_tracks,
+                    probe_error=_error,
+                    track_override=_override,
                 )
                 if d.video == _video
             ]
@@ -696,6 +712,17 @@ def run_translation(ctx: JobContext) -> None:
             finish_item(js.ITEM_SKIPPED, "Output file appeared after planning")
             continue
 
+        # Effective PT-BR coverage, re-evaluated with a fresh probe of every video
+        # of the item before any paid request (new runs, resumes and retries, and
+        # jobs created from plans made before this check existed).
+        if item["source_kind"] == "library" and is_brazilian_target(settings.target_lang):
+            refusal = _coverage_refusal(ctx, item, source, override=job["params"].get("override"))
+            if refusal is not None:
+                # The checkpoint is kept: an explicit override can still use it later.
+                finish_item(js.ITEM_SKIPPED, f"{js.COVERAGE_SKIP}: {refusal}")
+                ctx.log("warning", f"Not translated (no OpenAI request): {label}: {refusal}")
+                continue
+
         meter = _JobMeter(ctx, item["id"], budget)
         client = MeteredClient(inner_client, meter)
 
@@ -821,6 +848,48 @@ def run_translation(ctx: JobContext) -> None:
             ctx.log("warning", f"Stopping: {reason}")
             break
     ctx.progress(force=True, current_item=None, processed_items=total)
+
+
+def _coverage_refusal(
+    ctx: JobContext, item: dict[str, Any], source: Path, *, override: dict[str, Any] | None
+) -> str | None:
+    """Why a library item must not be translated now, or ``None`` when it may.
+
+    A failed or impossible probe never counts as "no embedded subtitles". An
+    approved override (single translation only) holds only while the existing
+    target-language evidence is the evidence that was approved.
+    """
+    deps = ctx.deps
+    stem = (item["item_key"] or "").rpartition("/")[2]
+    try:
+        state = read_directory(source.parent)
+    except OSError as exc:
+        _escalate_if_storage_down(deps, exc)
+        return f"Existing subtitles could not be checked: {safe_error(exc)}"
+    if stem not in state.videos:
+        return "Media item is no longer present; existing subtitles could not be checked"
+    probes = probe_item_videos(
+        state.videos[stem], deps.probe_cache, use_cache=False, allow_probe=True
+    )
+    if probes.probe_error:
+        _escalate_if_storage_down(deps, RuntimeError(probes.probe_error))
+    coverage = item_coverage(state, stem, probes)
+    blocker = coverage["blocker"]
+    if blocker is None:
+        return None
+    if override is not None:
+        if override_allows(override.get("evidence_keys"), coverage["evidence_keys"]):
+            ctx.log(
+                "warning",
+                f"{item['label']}: retranslating despite existing coverage (approved "
+                f"override): {blocker['reason']}",
+            )
+            return None
+        return (
+            "Target-language coverage changed since the retranslation override was approved: "
+            f"{blocker['reason']}"
+        )
+    return f"Existing target-language coverage: {blocker['reason']}"
 
 
 def _complete_reconciled(ctx: JobContext, item: dict[str, Any], settings: Any) -> None:

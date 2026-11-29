@@ -43,9 +43,19 @@ def test_coverage_categories_match_cli(api, media: Path):
         ), key
         assert item["ambiguous"] == movie["ambiguous_reasons"], key
         assert (item["probe_error"] is not None) == (movie["probe_error"] is not None), key
+        # Web-only additions (raw dispositions, normalized metadata, eligibility
+        # flags) are additive; every CLI field must match exactly.
+        web_only = (
+            "eligible",
+            "selected",
+            "ineligible_reason",
+            "disposition",
+            "normalized",
+            "ptbr_eligible",
+            "ptbr_selected",
+        )
         web_tracks = [
-            {k: v for k, v in t.items() if k not in ("eligible", "selected", "ineligible_reason")}
-            for t in (item["embedded"] or [])
+            {k: v for k, v in t.items() if k not in web_only} for t in (item["embedded"] or [])
         ]
         assert web_tracks == movie["embedded_subtitles"], key
 

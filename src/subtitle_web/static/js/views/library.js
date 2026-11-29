@@ -1,17 +1,27 @@
 import { api } from "../api.js";
 import {
-  CATEGORY, CATEGORY_ORDER, badge, callout, categoryBadge, confirmPlan, decisionBadge, emptyState,
-  errorBox, freshnessBadge, modelOptions, modelPriceHint, openModal, toast,
+  CATEGORY, CATEGORY_ORDER, actionBadge, badge, callout, categoryBadge, confirmPlan,
+  coverageBadge, decisionBadge, emptyState, errorBox, freshnessBadge, modelOptions, modelPriceHint,
+  openModal, toast, trackVariantBadges,
 } from "../components.js";
 import { $, $all, debounce, fmtDate, fmtInt, html, navigate, on, setHTML } from "../dom.js";
 import { icon } from "../icons.js";
 
+// [URL/state key, API filter, label, hint]. Coverage filters use effective coverage
+// (external subtitles and embedded tracks); "External" chips use the CLI categories.
 const QUICK_FILTERS = [
-  ["missing", "Missing PT-BR"],
-  ["translatable", "Ready to translate"],
-  ["extractable", "Extractable embedded"],
-  ["ambiguous", "Ambiguous"],
-  ["probe_error", "Probe errors"],
+  ["missing", "missing_ptbr", "Missing PT-BR", "No standard Brazilian Portuguese, external or embedded (inspected items only)"],
+  ["ptbr_available", "ptbr_available", "PT-BR available", "Standard Brazilian Portuguese for every video, external or embedded"],
+  ["ptbr_embedded", "ptbr_embedded", "Embedded PT-BR", "A standard Brazilian Portuguese track inside the video"],
+  ["ptbr_external", "ptbr_external", "External PT-BR", "A standard .pt-BR subtitle file next to the video"],
+  ["generic_pt", "generic_pt", "Generic PT", "Portuguese not confirmed as Brazilian (external or embedded)"],
+  ["needs_review", "needs_review", "Needs review", "Generic, partial or SDH-only Portuguese, or conflicting metadata"],
+  ["translatable", "translatable", "Ready to translate", "English source and nothing Portuguese"],
+  ["extract_ptbr", "extract_ptbr", "PT-BR extractable", "Embedded Brazilian Portuguese text track without an external file"],
+  ["extractable", "extractable", "English extractable", "Embedded English text track eligible for extraction"],
+  ["discovery_incomplete", "discovery_incomplete", "Discovery incomplete", "Embedded subtitles not inspected yet, or inspection failed"],
+  ["ambiguous", "ambiguous", "Ambiguous", "External subtitles match more than one video"],
+  ["probe_error", "probe_error", "Probe errors", "Embedded subtitle inspection failed"],
 ];
 
 function stateFromParams(params, libraries, settings) {
@@ -20,11 +30,7 @@ function stateFromParams(params, libraries, settings) {
     lib,
     q: params.get("q") || "",
     categories: params.getAll("cat"),
-    missing: params.get("missing") === "1",
-    translatable: params.get("translatable") === "1",
-    extractable: params.get("extractable") === "1",
-    ambiguous: params.get("ambiguous") === "1",
-    probe_error: params.get("probe_error") === "1",
+    ...Object.fromEntries(QUICK_FILTERS.map(([key]) => [key, params.get(key) === "1"])),
     show: params.get("show") || "",
     sort: params.get("sort") || (libraries.find((l) => l.key === lib)?.kind === "tv" ? "episode" : "title"),
     order: params.get("order") || "asc",
@@ -35,16 +41,16 @@ function stateFromParams(params, libraries, settings) {
   };
 }
 
+function quickFilterValues(state) {
+  return Object.fromEntries(QUICK_FILTERS.map(([key, apiKey]) => [apiKey, state[key]]));
+}
+
 function apiFilters(state) {
   return {
     library: state.lib,
     q: state.q,
     category: state.categories,
-    missing_ptbr: state.missing,
-    translatable: state.translatable,
-    extractable: state.extractable,
-    ambiguous: state.ambiguous,
-    probe_error: state.probe_error,
+    ...quickFilterValues(state),
     show: state.show || undefined,
   };
 }
@@ -53,11 +59,7 @@ function filterBody(state) {
   return {
     q: state.q || null,
     categories: state.categories.length ? state.categories : null,
-    missing_ptbr: state.missing,
-    translatable: state.translatable,
-    extractable: state.extractable,
-    ambiguous: state.ambiguous,
-    probe_error: state.probe_error,
+    ...quickFilterValues(state),
     show: state.show || null,
   };
 }
@@ -84,18 +86,26 @@ function itemName(item) {
     <div class="muted small truncate" title="${item.rel_path}">${item.display_name}</div>`;
 }
 
+function embeddedLanguages(item) {
+  if (item.embedded_count === null) return html`<span class="muted" title="Run Discover embedded">not inspected</span>`;
+  if (!item.embedded_count) return html`<span class="muted">none</span>`;
+  return html`${item.embedded_languages.map((l) => html`<code class="tag ${l === "pt-BR" ? "tag-strong" : ""}">${l}</code>`)}
+    <span class="muted"> · ${fmtInt(item.embedded_count)} track${item.embedded_count === 1 ? "" : "s"}</span>`;
+}
+
 function rows(items, state) {
   return items.map((item) => html`<tr data-id="${item.id}" class="${state.selected.has(item.id) ? "selected" : ""}">
     <td class="col-check"><input type="checkbox" data-select="${item.id}" aria-label="Select ${item.display_name}"
       ${state.selected.has(item.id) || state.allMatching ? "checked" : ""} ${state.allMatching ? "disabled" : ""}></td>
     <td><button class="link-button" data-open="${item.id}">${itemName(item)}</button></td>
-    <td data-label="Coverage">${categoryBadge(item.category)}</td>
-    <td class="small" data-label="External">${item.external_tags.length ? item.external_tags.map((t) => html`<code class="tag">${t}</code>`) : html`<span class="muted">—</span>`}</td>
-    <td class="small" data-label="Embedded">${item.embedded_count === null ? html`<span class="muted" title="Run coverage discovery">not probed</span>`
-      : html`${fmtInt(item.embedded_count)}${item.eligible_tracks ? html` · <span class="text-success">${item.eligible_tracks} eligible</span>` : ""}`}
+    <td data-label="Coverage" data-coverage="${item.coverage_status || ""}">${coverageBadge(item.coverage_status, item.coverage_reason)}
+      <div class="muted small reason">${item.coverage_reason || ""}</div></td>
+    <td class="small" data-label="External">${categoryBadge(item.category)}
+      <div>${item.external_tags.length ? item.external_tags.map((t) => html`<code class="tag">${t}</code>`) : ""}</div></td>
+    <td class="small" data-label="Embedded">${embeddedLanguages(item)}
       ${item.probe_status === "error" ? badge("probe error", "danger") : ""}</td>
-    <td data-label="Translation">${decisionBadge(item.translate_status)}<div class="muted small reason">${item.translate_reason}</div></td>
-    <td data-label="Extraction">${decisionBadge(item.extract_status)}</td>
+    <td data-label="Next action">${actionBadge(item.coverage_action)}</td>
+    <td data-label="Translation">${decisionBadge(item.translate_status)}</td>
   </tr>`);
 }
 
@@ -104,37 +114,101 @@ function exportHref(state, fmt) {
   const f = apiFilters(state);
   if (f.q) q.set("q", f.q);
   f.category.forEach((c) => q.append("category", c));
-  for (const key of ["missing_ptbr", "translatable", "extractable", "ambiguous", "probe_error"]) if (f[key]) q.set(key, "true");
+  for (const [, key] of QUICK_FILTERS) if (f[key]) q.set(key, "true");
   if (f.show) q.set("show", f.show);
   return `/api/library/export?${q}`;
 }
 
+const LANGUAGE_LABEL = { "pt-BR": "PT-BR", "pt-PT": "European PT", pt: "Generic PT", en: "English", other: "Other" };
+
+function normalizedLanguage(t) {
+  const n = t.normalized;
+  if (!n) return html`<span class="muted">—</span>`;
+  if (n.conflict) return html`${badge("Conflict", "danger", n.conflict)}`;
+  const label = LANGUAGE_LABEL[n.language] || (n.language ? n.language : "unknown");
+  const tone = n.language === "pt-BR" ? "success" : n.language === "pt" || n.language === "pt-PT" ? "teal" : n.language === "en" ? "info" : "muted";
+  return html`${badge(label, tone, `From the ${n.language_basis || "metadata"}${n.refined_by_title ? " (title refines the tag)" : ""}`)}`;
+}
+
+function dispositionText(t) {
+  if (!t.disposition) return html`<span class="muted small" title="Probed before dispositions were recorded; refresh discovery">not recorded</span>`;
+  const set = Object.entries(t.disposition).filter(([, v]) => v).map(([k]) => k);
+  return html`<span class="small">${set.length ? set.join(", ") : "none"}</span>`;
+}
+
+function englishCell(t) {
+  if (t.eligible) {
+    return html`${t.selected ? badge("selected", "success", "CLI default choice") : badge("eligible", "info")}
+      <button class="btn btn-xs" data-extract-track="${t.subtitle_stream_index}" data-video="${t.video_file}">Extract EN</button>`;
+  }
+  if (t.normalized && t.normalized.language === "en") return html`<span class="muted small">${t.ineligible_reason || "not eligible"}</span>`;
+  return "";
+}
+
+function ptbrCell(t) {
+  if (!t.ptbr_eligible) return "";
+  return html`${t.ptbr_selected ? badge("default", "success", "Chosen when extracting PT-BR without picking a track") : ""}
+    <button class="btn btn-xs" data-extract-ptbr-track="${t.subtitle_stream_index}" data-video="${t.video_file}">Extract PT-BR</button>`;
+}
+
 function trackTable(item) {
   if (item.embedded === null) {
-    return html`<p class="muted">Embedded tracks have not been probed yet. Run <strong>Discover embedded</strong>.</p>`;
+    return html`<p class="muted">Embedded tracks have not been inspected yet. Run <strong>Discover embedded</strong>.</p>`;
   }
   if (!item.embedded.length) return html`<p class="muted">No embedded subtitle streams.</p>`;
-  return html`<div class="table-wrap"><table class="table compact">
-    <thead><tr><th>Video</th><th>Stream</th><th>Sub #</th><th>Language</th><th>Codec</th><th>Title</th>
-      <th>Flags</th><th>Extraction</th><th></th></tr></thead>
-    <tbody>${item.embedded.map((t) => html`<tr>
+  return html`<div class="table-wrap"><table class="table compact track-table">
+    <thead><tr><th>Video</th><th>Stream</th><th>Raw tag</th><th>Title</th><th>Codec</th><th>Dispositions</th>
+      <th>Normalized</th><th>Type</th><th>Extraction</th></tr></thead>
+    <tbody>${item.embedded.map((t) => html`<tr data-stream="${t.stream_index}">
       <td class="small"><span class="truncate" title="${t.video_file}">${t.video_file}</span></td>
-      <td>${t.stream_index}</td><td>${t.subtitle_stream_index}</td>
-      <td>${t.language_tag || html`<span class="muted">unknown</span>`}
-        ${t.raw_language_tag && t.raw_language_tag !== t.language_tag ? html`<span class="muted small"> (${t.raw_language_tag})</span>` : ""}</td>
-      <td><code>${t.codec || "?"}</code> ${badge(t.codec_kind, t.codec_kind === "text" ? "info" : t.codec_kind === "image" ? "warning" : "muted")}</td>
+      <td>#${t.stream_index}<div class="muted small">sub ${t.subtitle_stream_index}</div></td>
+      <td>${t.raw_language_tag ? html`<code>${t.raw_language_tag}</code>` : html`<span class="muted">none</span>`}</td>
       <td class="small wrap">${t.title || "—"}</td>
-      <td>${t.is_forced ? badge("forced", "warning") : ""}${t.is_sdh ? badge("SDH/HI", "warning") : ""}</td>
-      <td>${t.eligible ? (t.selected ? badge("selected", "success", "CLI default choice") : badge("eligible", "info"))
-        : html`<span class="muted small">${t.ineligible_reason || "not eligible"}</span>`}</td>
-      <td>${t.eligible ? html`<button class="btn btn-xs" data-extract-track="${t.subtitle_stream_index}" data-video="${t.video_file}">Extract</button>` : ""}</td>
+      <td><code>${t.codec || "?"}</code> ${badge(t.codec_kind, t.codec_kind === "text" ? "info" : t.codec_kind === "image" ? "warning" : "muted",
+        t.codec_kind === "image" ? "Plays in the video player; cannot be extracted to SRT without OCR" : "")}</td>
+      <td>${dispositionText(t)}</td>
+      <td data-normalized>${normalizedLanguage(t)}</td>
+      <td>${t.normalized && t.normalized.variant !== "standard" ? trackVariantBadges(t.normalized) : html`<span class="small">standard</span>`}</td>
+      <td class="track-actions">${englishCell(t)}${ptbrCell(t)}</td>
     </tr>`)}</tbody></table></div>`;
 }
 
+const ACTION_HINT = {
+  none: "Subtitles are available; no translation is needed.",
+  extract_pt_br: "Optional: write the embedded PT-BR track as an external .pt-BR.srt (no OpenAI calls).",
+  extract_en: "Extract the embedded English track first; translation then uses the extracted file.",
+  translate: "An English source exists and no Portuguese subtitle was found.",
+  review: "Check the existing Portuguese subtitles before deciding to translate.",
+  discover: "Run Discover embedded so existing embedded subtitles are known.",
+  refresh: "Embedded discovery failed; refresh it before deciding.",
+};
+
+function coverageSection(item) {
+  const c = item.coverage;
+  if (!c) return "";
+  const videos = c.videos || [];
+  return html`<section class="coverage-summary" data-item-coverage>
+    <dl class="kv">
+      <dt>Effective PT-BR</dt><dd>${coverageBadge(c.status, c.reason)} ${c.reason}</dd>
+      <dt>Next action</dt><dd>${actionBadge(c.action)} <span class="muted small">${ACTION_HINT[c.action] || ""}</span></dd>
+      <dt>Sources</dt><dd class="small">External PT-BR: ${c.pt_br_external ? "yes" : "no"} · Embedded PT-BR: ${c.pt_br_embedded ? "yes" : "no"}
+        · Generic PT: ${c.generic_pt ? "yes" : "no"} · English: ${c.en_external ? "external" : c.en_embedded ? "embedded only" : "none"}</dd>
+      ${videos.length > 1 ? html`<dt>Per video</dt><dd>${videos.map((v) => html`<div class="small"><code>${v.video}</code>:
+        ${v.pt_br ? badge("PT-BR", "success") : badge("no PT-BR", "muted")} ${v.probe !== "ok" ? badge(v.probe === "error" ? "probe failed" : "not inspected", "orange") : ""}</div>`)}</dd>` : ""}
+    </dl>
+    ${(c.notes || []).map((n) => html`<p class="muted small">${n}</p>`)}
+  </section>`;
+}
+
 function detailBody(item) {
+  const ptbrTracks = (item.embedded || []).filter((t) => t.ptbr_eligible);
+  const defaultPtbr = ptbrTracks.some((t) => t.ptbr_selected);
+  const blocked = item.coverage && item.coverage.status && item.translate_status === "SKIP" && item.coverage.action !== "translate";
   return html`<div class="detail">
-    <div class="detail-head">${categoryBadge(item.category)}
+    <div class="detail-head">${coverageBadge(item.coverage_status, item.coverage_reason)}
+      <span class="muted small">External: ${categoryBadge(item.category)}</span>
       <span class="muted small">Updated ${fmtDate(item.updated_at)}</span></div>
+    ${coverageSection(item)}
     <dl class="kv">
       <dt>Folder</dt><dd><code>${item.rel_dir || "(library root)"}</code></dd>
       <dt>Video files</dt><dd>${item.video_files.map((v) => html`<code class="block">${v}</code>`)}</dd>
@@ -157,9 +231,14 @@ function detailBody(item) {
       </tr>`)}</tbody></table></div>` : html`<p class="muted">No external subtitles are associated with this video.</p>`}
     <h3 class="subhead">Embedded subtitles</h3>
     ${trackTable(item)}
+    ${blocked && item.coverage.blocker ? callout("info", html`Translation is not offered: ${item.coverage.blocker.reason}.
+      To retranslate anyway, use <strong>Translate…</strong> on an English subtitle and confirm the override explicitly.`) : ""}
     <div class="form-actions">
-      <button class="btn" data-plan-extract ${item.extract_status === "ELIGIBLE" ? "" : "disabled"}>${icon("extract")} Plan extraction</button>
-      <button class="btn btn-primary" data-plan-translate ${item.translate_status === "TRANSLATE" ? "" : "disabled"}>${icon("translate")} Plan translation</button>
+      <button class="btn" data-plan-extract-ptbr ${defaultPtbr ? "" : "disabled"}
+        title="${defaultPtbr ? "Write the embedded Brazilian Portuguese track as a .pt-BR.srt file (no OpenAI calls)" : "No standard embedded PT-BR text track to extract by default; pick a track above"}">${icon("extract")} Extract PT-BR</button>
+      <button class="btn" data-plan-extract ${item.extract_status === "ELIGIBLE" ? "" : "disabled"}>${icon("extract")} Extract English</button>
+      <button class="btn btn-primary" data-plan-translate ${item.translate_status === "TRANSLATE" ? "" : "disabled"}
+        title="${item.translate_status === "TRANSLATE" ? "" : item.translate_reason}">${icon("translate")} Plan translation</button>
     </div></div>`;
 }
 
@@ -180,6 +259,9 @@ export function batchTranslateDialog({ library, selection, settings, onStarted }
         <small class="muted">Local estimate checked before each file and batch; not an OpenAI billing cap.</small></div>
       <div class="field"><label>Languages</label><div class="static">English → Brazilian Portuguese (pt-BR)</div>
         <small class="muted">Library batches follow the CLI scanner, which recognizes English sources and Portuguese targets.</small></div>
+      <p class="muted small span-2">Items that already have Brazilian Portuguese subtitles (external files or
+        embedded tracks), only generic/SDH Portuguese, conflicting metadata, or uninspected embedded
+        subtitles are excluded automatically, with the reason shown in the plan. Batches have no override.</p>
       <label class="check span-2"><input type="checkbox" name="include_variants">
         <span>Include forced/SDH/HI/CC English variants as sources (CLI <code>--include-variants</code>)</span></label>
       <div class="form-actions span-2"><button type="button" class="btn btn-ghost" data-close>Cancel</button>
@@ -213,7 +295,7 @@ export function batchTranslateDialog({ library, selection, settings, onStarted }
 
 export async function planExtraction(library, body, onStarted) {
   try {
-    toast("Building extraction plan (probing changed videos)…");
+    toast(`Building ${body.language === "pt-BR" ? "PT-BR" : "English"} extraction plan (probing changed videos)…`);
     const plan = await api.post("/api/plans/extraction", { library, ...body });
     confirmPlan(plan, { onStarted });
   } catch (error) {
@@ -234,7 +316,8 @@ export async function libraryView(root, params, ctx) {
   const library = () => libraries.find((l) => l.key === state.lib) || libraries[0];
 
   setHTML(root, html`<div class="page-header"><div><h1>Library</h1>
-      <p class="muted">External and embedded subtitle inventory. Coverage analysis is read-only.</p></div>
+      <p class="muted">External and embedded subtitle inventory. PT-BR coverage counts external files and
+        embedded tracks; analysis is read-only.</p></div>
       <div class="actions">
         <button class="btn" data-scan="library">${icon("refresh")} Scan</button>
         <button class="btn" data-scan="coverage">${icon("search")} Discover embedded</button>
@@ -254,10 +337,11 @@ export async function libraryView(root, params, ctx) {
       </select>
       <button class="btn btn-ghost btn-icon" data-order aria-label="Toggle sort order" title="Toggle sort order">${state.order === "asc" ? "↑" : "↓"}</button>
       <select data-show aria-label="Show" ${library().kind === "tv" ? "" : "hidden"}><option value="">All shows</option></select>
-      <div class="chips" role="group" aria-label="Coverage filter">${CATEGORY_ORDER.map((c) => html`<button class="chip tone-${CATEGORY[c].tone}"
-        data-cat="${c}" aria-pressed="${String(state.categories.includes(c))}">${CATEGORY[c].label}</button>`)}</div>
-      <div class="chips" role="group" aria-label="Quick filters">${QUICK_FILTERS.map(([k, l]) => html`<button class="chip"
-        data-quick="${k}" aria-pressed="${String(state[k])}">${l}</button>`)}</div>
+      <div class="chips" role="group" aria-label="Quick filters">${QUICK_FILTERS.map(([k, , l, hint]) => html`<button class="chip"
+        data-quick="${k}" title="${hint}" aria-pressed="${String(state[k])}">${l}</button>`)}</div>
+      <div class="chips" role="group" aria-label="External subtitle category filter"><span class="muted small chip-label">External files:</span>
+        ${CATEGORY_ORDER.map((c) => html`<button class="chip tone-${CATEGORY[c].tone}"
+        data-cat="${c}" title="${CATEGORY[c].hint}" aria-pressed="${String(state.categories.includes(c))}">${CATEGORY[c].label}</button>`)}</div>
     </div>
     <div class="selection-bar" data-selection hidden></div>
     <div class="card table-card"><div data-table aria-live="polite"></div></div>
@@ -289,7 +373,8 @@ export async function libraryView(root, params, ctx) {
       ${listing && listing.total ? html`<button class="btn btn-xs btn-ghost" data-select-all>${state.allMatching ? "Select page items only" : `Select all ${fmtInt(listing.total)} matching`}</button>` : ""}
       ${count ? html`<button class="btn btn-xs btn-ghost" data-clear>Clear</button>
         <span class="spacer"></span>
-        <button class="btn btn-sm" data-bulk-extract>${icon("extract")} Plan extraction</button>
+        <button class="btn btn-sm" data-bulk-extract-ptbr title="Extract embedded Brazilian Portuguese tracks (no OpenAI calls)">${icon("extract")} Extract PT-BR</button>
+        <button class="btn btn-sm" data-bulk-extract>${icon("extract")} Extract English</button>
         <button class="btn btn-sm btn-primary" data-bulk-translate>${icon("translate")} Plan translation</button>` : ""}`);
   };
 
@@ -313,8 +398,8 @@ export async function libraryView(root, params, ctx) {
     } else {
       setHTML(table, html`<div class="table-wrap"><table class="table stack">
         <thead><tr><th class="col-check"><input type="checkbox" data-select-page aria-label="Select page"></th>
-          <th>${library().kind === "tv" ? "Episode" : "Movie"}</th><th>Coverage</th><th>External</th><th>Embedded</th>
-          <th>Translation</th><th>Extraction</th></tr></thead>
+          <th>${library().kind === "tv" ? "Episode" : "Movie"}</th><th>PT-BR coverage</th><th>External</th><th>Embedded</th>
+          <th>Next action</th><th>Translation</th></tr></thead>
         <tbody>${rows(listing.items, state)}</tbody></table></div>`);
     }
     setHTML(pages, listing.pages > 1 ? html`<button class="btn btn-sm" data-page="${state.page - 1}" ${state.page <= 1 ? "disabled" : ""}>Previous</button>
@@ -365,9 +450,21 @@ export async function libraryView(root, params, ctx) {
         track_overrides: { [String(item.id)]: { [el.dataset.video]: Number(el.dataset.extractTrack) } },
       }, started);
     });
+    on(modal.content, "click", "[data-extract-ptbr-track]", (_ev, el) => {
+      modal.close();
+      planExtraction(item.library, {
+        item_ids: [item.id],
+        language: "pt-BR",
+        track_overrides: { [String(item.id)]: { [el.dataset.video]: Number(el.dataset.extractPtbrTrack) } },
+      }, started);
+    });
     on(modal.content, "click", "[data-plan-extract]", () => {
       modal.close();
       planExtraction(item.library, { item_ids: [item.id] }, started);
+    });
+    on(modal.content, "click", "[data-plan-extract-ptbr]", () => {
+      modal.close();
+      planExtraction(item.library, { item_ids: [item.id], language: "pt-BR" }, started);
     });
     on(modal.content, "click", "[data-plan-translate]", () => {
       modal.close();
@@ -454,6 +551,9 @@ export async function libraryView(root, params, ctx) {
     }),
     on(root, "click", "[data-bulk-extract]", () => {
       planExtraction(state.lib, selectionPayload().body, started);
+    }),
+    on(root, "click", "[data-bulk-extract-ptbr]", () => {
+      planExtraction(state.lib, { ...selectionPayload().body, language: "pt-BR" }, started);
     }),
     on(root, "click", "[data-scan]", async (_ev, el) => {
       el.disabled = true;
