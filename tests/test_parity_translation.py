@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 
+import httpx
+import openai
+import openai._base_client as openai_base_client
 import pytest
 import subtranslate.checkpoint as cli_checkpoint
 import subtranslate.translator as cli_translator
@@ -13,6 +17,7 @@ from subtranslate.exceptions import TranslationError
 from subtranslate.naming import default_output_path
 from subtranslate.srt import load_subtitles
 
+from subtitle_web.engine import meter
 from subtitle_web.engine.meter import MeteredClient, RequestEstimate
 from subtitle_web.engine.output import serialize_and_validate
 from subtitle_web.engine.translation import (
@@ -22,15 +27,19 @@ from subtitle_web.engine.translation import (
     translate_entries,
 )
 
-from .helpers import FakeOpenAI, connection_error, srt_text, timeout_error, write_srt
+from .helpers import FakeOpenAI, NoBackoffTime, srt_text, timeout_error, write_srt
 
 
 class NullMeter:
     def __init__(self) -> None:
         self.events: list[tuple[str, int, int]] = []
+        self.waits: list[float] = []
 
     def before_request(self, estimate: RequestEstimate) -> int:
         return len(self.events)
+
+    def wait(self, seconds: float) -> None:
+        self.waits.append(seconds)
 
     def after_request(
         self, token, *, outcome, estimate, input_tokens=0, output_tokens=0, error=None
@@ -113,17 +122,79 @@ def test_transient_retry_parity(monkeypatch, tmp_path, script_len):
     assert len(web_fake.calls) == len(cli_fake.calls) == script_len + 1
 
 
-def test_retry_limit_parity(monkeypatch, tmp_path):
+REAL_OPENAI = openai.OpenAI
+
+
+def _sdk_client(requests: list[httpx.Request], status: int, headers: dict, **kwargs):
+    """A real OpenAI SDK client whose HTTP transport always answers ``status``."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        body = {"error": {"message": "busy", "type": "server_error", "code": None}}
+        return httpx.Response(status, headers=headers, json=body)
+
+    transport = httpx.MockTransport(handler)
+    return REAL_OPENAI(http_client=httpx.Client(transport=transport), **kwargs)
+
+
+def test_sdk_retry_constants_match_the_installed_sdk():
+    from openai import _constants
+
+    assert meter.SDK_MAX_RETRIES == _constants.DEFAULT_MAX_RETRIES
+    assert meter.SDK_INITIAL_RETRY_DELAY == _constants.INITIAL_RETRY_DELAY
+    assert meter.SDK_MAX_RETRY_DELAY == _constants.MAX_RETRY_DELAY
+    assert _constants.DEFAULT_TIMEOUT.read == meter.SDK_TIMEOUT_SECONDS
+    client = meter.make_openai_client("sk-test", meter.SDK_TIMEOUT_SECONDS)
+    assert client.max_retries == 0  # every HTTP attempt goes through the meter
+    assert client.timeout.read == meter.SDK_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "expected"),
+    [
+        # CLI loop (4 attempts) x SDK (1 + 2 retries), Retry-After honoured.
+        (429, {"retry-after-ms": "1500"}, 12),
+        (503, {}, 12),
+        # The server forbids SDK retries; only the CLI loop retries.
+        (503, {"x-should-retry": "false"}, 4),
+        # Not transient: neither layer retries.
+        (400, {}, 1),
+    ],
+)
+def test_http_attempts_match_the_cli_with_the_real_sdk(
+    monkeypatch, tmp_path, status, headers, expected
+):
+    """Same number and content of HTTP requests as the CLI's SDK-default client."""
     source = write_srt(tmp_path / "Movie.en.srt", ["One.", "Two."])
-    cli_fake = FakeOpenAI(script=[connection_error() for _ in range(10)])
-    web_fake = FakeOpenAI(script=[connection_error() for _ in range(10)])
+    monkeypatch.setattr(openai_base_client, "time", NoBackoffTime())  # SDK backoff
     monkeypatch.setattr(cli_checkpoint, "CHECKPOINT_BASE_DIR", tmp_path / "cli-cp")
-    monkeypatch.setattr(cli_translator.openai, "OpenAI", lambda **_kw: cli_fake)
+    cli_requests: list[httpx.Request] = []
+    monkeypatch.setattr(
+        cli_translator.openai,
+        "OpenAI",
+        lambda **kw: _sdk_client(cli_requests, status, headers, **kw),
+    )
     with pytest.raises(TranslationError):
         cli_translator.translate(source, tmp_path / "x.pt-BR.srt", settings(batch_size=40))
+
+    web_requests: list[httpx.Request] = []
+    web_client = _sdk_client(web_requests, status, headers, api_key="sk-test", max_retries=0)
+    null = NullMeter()
     with pytest.raises(TranslationError):
-        run_web(tmp_path, source, web_fake, settings(batch_size=40))
-    assert len(web_fake.calls) == len(cli_fake.calls) == cli_translator.MAX_RETRIES + 1
+        translate_entries(
+            source,
+            settings(batch_size=40),
+            client=MeteredClient(web_client, null),
+            checkpoint_dir=tmp_path / "web-cp",
+            hooks=hooks(),
+        )
+    assert len(cli_requests) == len(web_requests) == expected
+    assert [json.loads(r.content) for r in web_requests] == [
+        json.loads(r.content) for r in cli_requests
+    ]
+    assert len(null.events) == expected  # every attempt was metered
+    if "retry-after-ms" in headers:
+        assert null.waits == [1.5] * (expected - 4)
 
 
 def test_split_recovery_parity(monkeypatch, tmp_path):
