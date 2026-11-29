@@ -8,6 +8,7 @@ anywhere between the authorized root and the target.
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 from pathlib import Path, PurePosixPath
@@ -73,6 +74,40 @@ def safe_join(root: Path, rel: str, *, must_exist: bool = True) -> Path:
     if os.path.commonpath([real_root, real_target]) != real_root:
         raise PathRejected("Path escapes the authorized root")
     return current
+
+
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def open_dir_nofollow(root: Path, rel: str) -> int:
+    """Open ``root/rel`` as a directory file descriptor, one component at a time.
+
+    Each component is opened relative to its parent's descriptor with
+    ``O_NOFOLLOW``, so a directory swapped for a symlink at any level after
+    validation cannot redirect the result outside ``root``. Raises
+    ``PathRejected`` for symlinks and non-directories, ``OSError`` otherwise.
+    """
+    pure = validate_relative(rel) if rel else PurePosixPath()
+    try:
+        fd = os.open(root, DIR_FLAGS)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PathRejected("Library root must be a real directory") from None
+        raise
+    try:
+        for part in pure.parts:
+            try:
+                child = os.open(part, DIR_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise PathRejected("Symbolic links are not followed") from None
+                raise
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def relative_to_root(path: Path, root: Path) -> str:

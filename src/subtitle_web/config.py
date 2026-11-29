@@ -65,7 +65,7 @@ class AppConfig:
     admin_username: str
     admin_password_hash: str | None = field(repr=False)
     openai_api_key: str | None = field(repr=False)
-    openai_timeout_seconds: float = 120.0
+    openai_timeout_seconds: float = 600.0
     allowed_hosts: tuple[str, ...] = DEFAULT_ALLOWED_HOSTS
     trusted_networks: tuple[IPNetwork, ...] = ()
     cookie_secure: bool = False
@@ -230,7 +230,7 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         admin_username=(env.get("ST_ADMIN_USERNAME") or "admin").strip(),
         admin_password_hash=password_hash,
         openai_api_key=api_key,
-        openai_timeout_seconds=_number(env, "ST_OPENAI_TIMEOUT_SECONDS", 120.0, minimum=5),
+        openai_timeout_seconds=_number(env, "ST_OPENAI_TIMEOUT_SECONDS", 600.0, minimum=5),
         allowed_hosts=tuple(h.lower() for h in hosts),
         trusted_networks=networks,
         cookie_secure=_bool(env.get("ST_COOKIE_SECURE"), False),

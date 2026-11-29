@@ -232,10 +232,26 @@ class JobStore:
             "requests": row["requests"],
         }
 
+    # Known cost of priced responses, plus the request estimate wherever the real
+    # cost is unknown: requests with an uncertain outcome (possibly billed) and
+    # responses that came back without usage data.
+    _BUDGET_SPENT_SQL = (
+        "SELECT COALESCE(SUM(CASE WHEN kind = 'response' THEN cost_usd "
+        "WHEN kind IN ('uncertain','response_no_usage') THEN estimated_cost_usd END), 0) "
+        "AS spent FROM usage_events WHERE "
+    )
+
     def spent_for_budget(self, job_id: int) -> float:
-        """Known cost plus the estimate of every request with uncertain outcome."""
-        cost = self.cost(job_id)
-        return cost["cost_usd"] + cost["uncertain_cost_estimate_usd"]
+        """Spend counted against the job's ceiling (conservative where cost is unknown)."""
+        with self.db.connect() as conn:
+            row = conn.execute(self._BUDGET_SPENT_SQL + "job_id = ?", (job_id,)).fetchone()
+        return float(row["spent"])
+
+    def item_spent_for_budget(self, item_id: int) -> float:
+        """The part of ``spent_for_budget`` incurred by one item (e.g. checkpointed batches)."""
+        with self.db.connect() as conn:
+            row = conn.execute(self._BUDGET_SPENT_SQL + "item_id = ?", (item_id,)).fetchone()
+        return float(row["spent"])
 
     # ------------------------------------------------------------ creation
     def create_scan_job(self, *, kind: str, libraries: list[str], reprobe: bool) -> CreatedJob:
@@ -723,7 +739,7 @@ class JobStore:
                     input_tokens,
                     output_tokens,
                     cost,
-                    estimated_cost if outcome == "uncertain" else None,
+                    estimated_cost if outcome in ("uncertain", "response_no_usage") else None,
                     safe_message(note, 500) if note else None,
                 ),
             )

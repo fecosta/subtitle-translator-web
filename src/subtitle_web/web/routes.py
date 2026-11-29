@@ -98,21 +98,20 @@ def login(body: LoginBody, request: Request, response: Response) -> dict[str, An
     svc = services(request)
     _verify_origin(request)
     client = _client_key(request)
-    wait = svc.limiter.retry_after(client)
-    if wait > 0:
+    if not svc.config.auth_configured:
+        raise HTTPException(503, "Administrator password is not configured on the server")
+    wait, stamp = svc.limiter.acquire(client)
+    if stamp is None:
         raise HTTPException(
             429,
             f"Too many failed sign-in attempts; try again in {int(wait) + 1} s",
             headers={"Retry-After": str(int(wait) + 1)},
         )
-    if not svc.config.auth_configured:
-        raise HTTPException(503, "Administrator password is not configured on the server")
     user_ok = hmac.compare_digest(body.username.strip(), svc.config.admin_username)
     password_ok = verify_password(body.password, svc.config.admin_password_hash)
     if not (user_ok and password_ok):
-        svc.limiter.record_failure(client)
-        raise HTTPException(401, "Invalid username or password")
-    svc.limiter.record_success(client)
+        raise HTTPException(401, "Invalid username or password")  # attempt stays counted
+    svc.limiter.release(client, stamp)
     old = request.cookies.get(SESSION_COOKIE)
     if old:
         svc.sessions.delete(old)

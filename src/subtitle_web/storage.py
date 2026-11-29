@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from .config import AppConfig, LibraryRoot
-from .paths import is_within
+from .paths import DIR_FLAGS, PathRejected, is_within, open_dir_nofollow, relative_to_root
 
 log = logging.getLogger(__name__)
 
@@ -207,6 +207,10 @@ class StorageMonitor:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self._lock = threading.Lock()
+        # Serializes uncached checks: run_bounded fails fast when a probe with the
+        # same key is still running, so two overlapping checks (worker + status
+        # polling) would otherwise make one of them report the NAS as down.
+        self._check_lock = threading.Lock()
         self._last: StorageStatus | None = None
         self._last_ok_device: str | None = None
 
@@ -214,19 +218,30 @@ class StorageMonitor:
     def last(self) -> StorageStatus | None:
         return self._last
 
+    def _fresh(self) -> StorageStatus | None:
+        last = self._last
+        if last is not None and time.time() - last.checked_at < self.CACHE_SECONDS:
+            return last
+        return None
+
     def check(self, *, force: bool = False) -> StorageStatus:
+        requested = time.time()
         with self._lock:
-            if (
-                not force
-                and self._last is not None
-                and time.time() - self._last.checked_at < self.CACHE_SECONDS
-            ):
-                return self._last
-        status = self._check_uncached()
-        with self._lock:
-            self._last = status
-            if status.ok:
-                self._last_ok_device = status.device
+            if not force and (cached := self._fresh()) is not None:
+                return cached
+        with self._check_lock:
+            with self._lock:
+                last = self._last
+                # A check that *started* after this call was made is as good as our own.
+                if last is not None and last.checked_at >= requested:
+                    return last
+                if not force and (cached := self._fresh()) is not None:
+                    return cached
+            status = self._check_uncached()
+            with self._lock:
+                self._last = status
+                if status.ok:
+                    self._last_ok_device = status.device
         if not status.ok:
             log.warning("Media storage check failed: %s", status.message)
         return status
@@ -388,26 +403,62 @@ class StorageMonitor:
                 return root
         return None
 
-    def assert_writable_destination(self, destination: Path) -> None:
-        """Re-verify storage right before writing ``destination`` (fail closed)."""
+    def _open_destination_parent(self, destination: Path) -> tuple[int, StorageStatus]:
         root = self.root_for(destination)
         if root is None:
             raise StorageUnavailable("Destination is outside every authorized library root")
         status = self.require_ok()
-        parent = destination.parent
+        rel = relative_to_root(destination.parent, root.path)
         try:
-            st = run_bounded(
-                "dest-parent", lambda: os.lstat(parent), self.config.storage_probe_timeout
+            fd = run_bounded(
+                "dest-open",
+                lambda: open_dir_nofollow(root.path, rel),
+                self.config.storage_probe_timeout,
             )
+        except PathRejected:
+            raise
         except OSError as exc:
-            raise StorageUnavailable(f"Destination directory is unavailable: {exc}") from exc
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            raise StorageUnavailable("Destination directory is not a real directory")
-        if status.device is not None and _device_string(st.st_dev) != status.device:
-            raise StorageUnavailable("Destination directory is not on the verified NAS filesystem")
-        root_status = next((r for r in status.roots if r.key == root.key), None)
-        if root_status is not None and not root_status.writable:
-            raise StorageUnavailable(f"{root.label} is not writable by the application user")
+            raise StorageUnavailable(
+                f"Destination directory is unavailable: {exc.strerror or exc}"
+            ) from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise PathRejected("Destination directory is not a real directory")
+            if status.device is not None and _device_string(st.st_dev) != status.device:
+                raise StorageUnavailable(
+                    "Destination directory is not on the verified NAS filesystem"
+                )
+            root_status = next((r for r in status.roots if r.key == root.key), None)
+            if root_status is not None and not root_status.writable:
+                raise StorageUnavailable(f"{root.label} is not writable by the application user")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd, status
+
+    def open_destination_dir(self, destination: Path) -> int:
+        """Verify storage and open the destination's directory without following symlinks.
+
+        Publishing then happens relative to this descriptor, so the file lands in
+        the directory that was validated inside the library root even if a path
+        component is swapped for a symlink afterwards. The caller closes it.
+        """
+        fd, _status = self._open_destination_parent(destination)
+        return fd
+
+    def verify_destination_dir(self, destination: Path, dir_fd: int) -> None:
+        """Re-verify storage and that ``dir_fd`` is still the directory at that path.
+
+        Called right before the final rename (fail closed).
+        """
+        fresh, _status = self._open_destination_parent(destination)
+        try:
+            now, held = os.fstat(fresh), os.fstat(dir_fd)
+        finally:
+            os.close(fresh)
+        if (now.st_dev, now.st_ino) != (held.st_dev, held.st_ino):
+            raise PathRejected("Destination directory changed while publishing")
 
 
 # ---------------------------------------------------------------------------
@@ -426,13 +477,14 @@ class _Unsupported(Exception):
     pass
 
 
-def _rename_noreplace(src: Path, dst: Path) -> None:
+def _rename_noreplace(src: Path | str, dst: Path | str, dir_fd: int | None = None) -> None:
     if _renameat2 is None:
         raise _Unsupported("renameat2 unavailable")
+    fd = _AT_FDCWD if dir_fd is None else dir_fd
     result = _renameat2(
-        ctypes.c_int(_AT_FDCWD),
+        ctypes.c_int(fd),
         os.fsencode(src),
-        ctypes.c_int(_AT_FDCWD),
+        ctypes.c_int(fd),
         os.fsencode(dst),
         ctypes.c_uint(_RENAME_NOREPLACE),
     )
@@ -446,16 +498,25 @@ def _rename_noreplace(src: Path, dst: Path) -> None:
     raise OSError(err, os.strerror(err), str(dst))
 
 
-def publish_no_clobber(tmp: Path, dest: Path) -> str:
+def publish_no_clobber(tmp: Path, dest: Path, *, dir_fd: int | None = None) -> str:
     """Atomically move ``tmp`` to ``dest`` without ever replacing an existing file.
 
     Strategy (first supported wins): ``renameat2(RENAME_NOREPLACE)``, then a
     hard link, then an ``O_EXCL`` reservation followed by a rename onto the
     placeholder this call created. There is no check-then-write fallback.
-    Returns the method used.
+    With ``dir_fd`` both files are taken to live in that directory and every
+    operation is relative to it (only their names are used). Returns the
+    method used.
     """
+    src, dst = (tmp, dest) if dir_fd is None else (tmp.name, dest.name)
+    at = {"dir_fd": dir_fd}
+    pair = {"src_dir_fd": dir_fd, "dst_dir_fd": dir_fd}
+
+    def lstat_dest() -> os.stat_result:
+        return os.stat(dst, follow_symlinks=False, **at)
+
     try:
-        _rename_noreplace(tmp, dest)
+        _rename_noreplace(src, dst, dir_fd)
         return "renameat2"
     except FileExistsError:
         raise OutputExists(f"Destination already exists: {dest.name}") from None
@@ -463,7 +524,7 @@ def publish_no_clobber(tmp: Path, dest: Path) -> str:
         pass
 
     try:
-        os.link(tmp, dest)
+        os.link(src, dst, follow_symlinks=False, **pair)
     except FileExistsError:
         raise OutputExists(f"Destination already exists: {dest.name}") from None
     except OSError as exc:
@@ -478,30 +539,30 @@ def publish_no_clobber(tmp: Path, dest: Path) -> str:
         ):
             raise
     else:
-        tmp.unlink()
+        os.unlink(src, **at)
         return "link"
 
     try:
-        fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o664)
+        fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o664, **at)
     except FileExistsError:
         raise OutputExists(f"Destination already exists: {dest.name}") from None
     placeholder = os.fstat(fd)
     os.close(fd)
     try:
-        current = os.lstat(dest)
+        current = lstat_dest()
         if (current.st_ino, current.st_dev) != (placeholder.st_ino, placeholder.st_dev) or (
             current.st_size != 0
         ):
             raise OutputExists(f"Destination changed while being reserved: {dest.name}")
-        os.replace(tmp, dest)
+        os.replace(src, dst, **pair)
     except BaseException:
         with contextlib.suppress(OSError):
-            current = os.lstat(dest)
+            current = lstat_dest()
             if (current.st_ino, current.st_dev) == (
                 placeholder.st_ino,
                 placeholder.st_dev,
             ) and current.st_size == 0:
-                os.unlink(dest)
+                os.unlink(dst, **at)
         raise
     return "exclusive-reserve"
 
@@ -527,11 +588,18 @@ class TempJournal:
         with self.db.transaction() as conn:
             conn.execute("DELETE FROM temp_journal WHERE path = ?", (str(path),))
 
-    def cleanup(self, *, allowed: Callable[[Path], bool]) -> list[str]:
-        """Remove leftover journaled temp files. Returns removed paths."""
+    def cleanup(self, *, allowed: Callable[[Path], bool], created_before: float) -> list[str]:
+        """Remove leftover journaled temp files. Returns removed paths.
+
+        Only entries created before ``created_before`` (the process start) are
+        considered, so files of jobs already running in this process are never
+        touched.
+        """
         removed: list[str] = []
         with self.db.connect() as conn:
-            rows = conn.execute("SELECT path FROM temp_journal").fetchall()
+            rows = conn.execute(
+                "SELECT path FROM temp_journal WHERE created_at < ?", (created_before,)
+            ).fetchall()
         for row in rows:
             path = Path(row["path"])
             if not path.name.startswith(".") or ".stweb-" not in path.name:
@@ -558,25 +626,42 @@ def temp_name_for(dest: Path) -> Path:
     return dest.parent / f".{dest.name}.stweb-{uuid.uuid4().hex[:12]}.tmp"
 
 
+def read_back(name: str, dir_fd: int) -> bytes:
+    """Read a regular file in ``dir_fd`` without following a symlink."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read()
+
+
 def publish_bytes(
     data: bytes,
     dest: Path,
     *,
     journal: TempJournal,
     job_id: int | None,
+    dir_fd: int | None = None,
     before_publish: Callable[[Path], None] | None = None,
 ) -> str:
     """Write ``data`` next to ``dest`` in a journaled temp file, verify it, publish.
 
-    ``before_publish`` is called immediately before the final rename (used to
-    re-verify storage identity).
+    Every operation is relative to ``dir_fd``, the already-validated directory
+    of ``dest`` (when omitted, ``dest.parent`` is opened without following a
+    symlink). ``before_publish`` is called immediately before the final rename
+    (used to re-verify storage identity).
     """
+    own_fd = dir_fd is None
+    if own_fd:
+        dir_fd = os.open(dest.parent, DIR_FLAGS)
+    assert dir_fd is not None
     tmp = temp_name_for(dest)
     expected = hashlib.sha256(data).hexdigest()
     journal.add(tmp, job_id)
     try:
         fd = os.open(
-            tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o664
+            tmp.name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o664,
+            dir_fd=dir_fd,
         )
         try:
             view = memoryview(data)
@@ -586,18 +671,17 @@ def publish_bytes(
             os.fsync(fd)
         finally:
             os.close(fd)
-        with tmp.open("rb") as handle:
-            actual = hashlib.sha256(handle.read()).hexdigest()
-        if actual != expected:
+        if hashlib.sha256(read_back(tmp.name, dir_fd)).hexdigest() != expected:
             raise OSError(errno.EIO, "Temporary file content verification failed", str(tmp))
         if before_publish is not None:
             before_publish(dest)
-        return publish_no_clobber(tmp, dest)
+        return publish_no_clobber(tmp, dest, dir_fd=dir_fd)
     finally:
-        with contextlib.suppress(FileNotFoundError, OSError):
-            if os.path.lexists(tmp):
-                os.unlink(tmp)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp.name, dir_fd=dir_fd)
         journal.remove(tmp)
+        if own_fd:
+            os.close(dir_fd)
 
 
 def ensure_app_dirs(config: AppConfig) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -20,6 +21,7 @@ from subtranslate.srt import load_subtitles
 from ..config import AppConfig
 from ..engine import pricing
 from ..engine.decisions import (
+    ExtractionSkipReason,
     ExtractionStatus,
     ScanStatus,
     extraction_decisions,
@@ -40,7 +42,7 @@ from ..engine.translation import (
     translate_entries,
 )
 from ..inventory import Inventory, ScanFailed
-from ..paths import PathRejected, assert_regular_file, is_within
+from ..paths import PathRejected, assert_regular_file, is_within, relative_to_root, safe_join
 from ..sanitize import safe_error
 from ..storage import OutputExists, StorageMonitor, StorageUnavailable, TempJournal
 from . import store as js
@@ -132,6 +134,9 @@ def _finish(
         store.transition(job_id, js.INTERRUPTED, current_item=None, error=reason)
         return
 
+    if error is not None:
+        # The item being worked on when the job failed must not stay "running".
+        store.mark_items(job_id, [js.ITEM_RUNNING], js.ITEM_FAILED, error)
     counts = store.item_counts(job_id)
     done = counts.get(js.ITEM_DONE, 0)
     failed = counts.get(js.ITEM_FAILED, 0)
@@ -258,8 +263,38 @@ def run_scan(ctx: JobContext) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _within_roots(config: AppConfig, path: Path) -> bool:
-    return any(is_within(path, root.path) for root in config.roots)
+def _revalidate(config: AppConfig, path: Path, *, must_exist: bool = True) -> Path:
+    """Re-run the planning-time path checks at execution time.
+
+    Plans are validated with ``safe_join`` when created, but directories can be
+    replaced by symlinks before the job runs. Raises ``PathRejected``.
+    """
+    for root in config.roots:
+        if is_within(path, root.path):
+            rel = relative_to_root(path, root.path)
+            return safe_join(root.path, rel, must_exist=must_exist)
+    raise PathRejected("Path is outside the authorized libraries")
+
+
+def _existing_bytes(path: Path) -> bytes | None:
+    """Content of an existing regular file (never following a symlink), or None."""
+    try:
+        assert_regular_file(path)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except (OSError, PathRejected):
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read()
+
+
+def _library_listing_without(directory: Path, name: str) -> list[str]:
+    """The directory listing ``read_directory`` would use, minus one file."""
+    with os.scandir(directory) as iterator:
+        return [
+            entry.name
+            for entry in iterator
+            if (entry.is_symlink() or entry.is_file(follow_symlinks=False)) and entry.name != name
+        ]
 
 
 def _escalate_if_storage_down(deps: RunnerDeps, exc: BaseException) -> None:
@@ -280,6 +315,9 @@ def run_extraction(ctx: JobContext) -> None:
         video = Path(item["video_path"])
         output = Path(item["output_path"])
         planned = json.loads(item["track_json"]) if item["track_json"] else None
+        # Started before (and not finished): an earlier run may have published the
+        # output and been interrupted before recording success.
+        resumed = item["started_at"] is not None
         deps.store.update_item(item["id"], status=js.ITEM_RUNNING, started_at=time.time())
         ctx.progress(force=True, current_item=item["label"], processed_items=done_before + offset)
 
@@ -289,8 +327,12 @@ def run_extraction(ctx: JobContext) -> None:
             )
             ctx.log("info", f"Skipped {_item['label']}: {reason}")
 
-        if not (_within_roots(deps.config, video) and _within_roots(deps.config, output)):
-            skip("Path is outside the authorized libraries")
+        try:
+            _revalidate(deps.config, video)
+            _revalidate(deps.config, output, must_exist=False)
+        except PathRejected as exc:
+            _escalate_if_storage_down(deps, exc)
+            skip(f"Path rejected: {safe_error(exc)}")
             continue
         try:
             assert_regular_file(video)
@@ -317,19 +359,54 @@ def run_extraction(ctx: JobContext) -> None:
         override = None
         if planned is not None:
             override = {video.name: int(planned["subtitle_stream_index"])}
-        decisions = [
-            d
-            for d in extraction_decisions(
-                state,
-                stem,
-                streams,
-                fresh.error if fresh else "probe failed",
-                track_override=override,
-            )
-            if d.video == video
-        ]
-        decision = decisions[0] if decisions else None
-        if decision is None or decision.status != ExtractionStatus.WOULD_EXTRACT:
+        probe_error = fresh.error if fresh else "probe failed"
+
+        def decide(
+            directory_state: Any,
+            _video=video,
+            _stem=stem,
+            _streams=streams,
+            _override=override,
+            _error=probe_error,
+        ) -> Any:
+            matches = [
+                d
+                for d in extraction_decisions(
+                    directory_state, _stem, _streams, _error, track_override=_override
+                )
+                if d.video == _video
+            ]
+            return matches[0] if matches else None
+
+        decision = decide(state)
+        reconciling = False
+        if (decision is None or decision.status != ExtractionStatus.WOULD_EXTRACT) and (
+            resumed and os.path.lexists(output)
+        ):
+            # Decide as if our own earlier output were absent, then compare.
+            try:
+                without = read_directory(
+                    video.parent, _library_listing_without(video.parent, output.name)
+                )
+            except OSError as exc:
+                _escalate_if_storage_down(deps, exc)
+                without = None
+            retry = decide(without) if without is not None else None
+            # The CLI also checks the output on disk, so "output exists" with the
+            # planned track and destination is the only acceptable remaining reason.
+            if (
+                retry is not None
+                and retry.track is not None
+                and retry.output == output
+                and (
+                    retry.status == ExtractionStatus.WOULD_EXTRACT
+                    or retry.reason == ExtractionSkipReason.OUTPUT_EXISTS
+                )
+            ):
+                decision, reconciling = retry, True
+        if not reconciling and (
+            decision is None or decision.status != ExtractionStatus.WOULD_EXTRACT
+        ):
             skip(f"Plan no longer valid: {decision.reason if decision else 'video changed'}")
             continue
         track = decision.track
@@ -347,14 +424,23 @@ def run_extraction(ctx: JobContext) -> None:
                 video, track, deps.config.tmp_dir, should_stop=ctx.stopped
             )
             data, report = serialize_and_validate(entries, entries, deps.config.tmp_dir)
-            method = publish_to_library(
-                data, output, storage=deps.storage, journal=deps.journal, job_id=ctx.job_id
-            )
+            if reconciling:
+                if _existing_bytes(output) != data:
+                    skip("output exists")
+                    continue
+                method = None
+            else:
+                method = publish_to_library(
+                    data, output, storage=deps.storage, journal=deps.journal, job_id=ctx.job_id
+                )
         except InterruptedError:
             ctx.check_control()
             raise JobStop("shutdown") from None
         except OutputExists:
             skip("output exists")
+            continue
+        except PathRejected as exc:
+            skip(f"Destination rejected: {safe_error(exc)}")
             continue
         except (ExtractionFailedError, SubtitleError) as exc:
             deps.store.update_item(
@@ -365,7 +451,9 @@ def run_extraction(ctx: JobContext) -> None:
         deps.store.update_item(
             item["id"],
             status=js.ITEM_DONE,
-            reason="Extracted",
+            reason="Extracted"
+            if method
+            else "Recovered: the output was already published by this job before an interruption",
             validation=report.to_dict(),
             entries_total=report.entries,
             finished_at=time.time(),
@@ -373,7 +461,11 @@ def run_extraction(ctx: JobContext) -> None:
         ctx.log(
             "info",
             f"Extracted {item['label']} → {output.name} ({report.entries} entries, "
-            f"published via {method})",
+            + (
+                f"published via {method})"
+                if method
+                else "identical to the file already there; reconciled)"
+            ),
         )
         if item["library_key"] and item["item_key"]:
             deps.inventory.refresh_item(item["library_key"], item["item_key"])
@@ -407,6 +499,14 @@ class _JobMeter:
         return self.ctx.deps.store.begin_request(
             self.ctx.job_id, self.item_id, estimate.model, estimate.cost_usd
         )
+
+    def wait(self, seconds: float) -> None:
+        """Back off before an SDK-level retry; pause, cancel and shutdown cut it short."""
+        deadline = time.monotonic() + seconds
+        while (remaining := deadline - time.monotonic()) > 0:
+            if self.ctx.deps.stop_event.wait(min(remaining, 0.25)):
+                raise JobStop("shutdown")
+            self.ctx.check_control()
 
     def after_request(
         self,
@@ -508,11 +608,18 @@ def run_translation(ctx: JobContext) -> None:
                 _item["id"], status=status, reason=reason, finished_at=time.time(), **extra
             )
 
-        # CLI batch budget guard before each file (execute_batch semantics).
+        # CLI batch budget guard before each file (execute_batch semantics). A
+        # resumed file has already paid for its checkpointed batches, which are
+        # in ``spent``; only the rest of its estimate is still to come.
         if budget is not None:
             estimated = item["est_cost_usd"]
             spent = deps.store.spent_for_budget(ctx.job_id)
-            if estimated is None or spent + estimated > budget:
+            remaining = (
+                None
+                if estimated is None
+                else max(0.0, estimated - deps.store.item_spent_for_budget(item["id"]))
+            )
+            if remaining is None or spent + remaining > budget:
                 reason = (
                     "Cannot verify budget: file cost unknown"
                     if estimated is None
@@ -528,11 +635,19 @@ def run_translation(ctx: JobContext) -> None:
         alongside = item["output_mode"] == "alongside"
         if item["source_kind"] == "library" or alongside:
             deps.storage.require_ok()
-        if item["source_kind"] == "library" and not _within_roots(config, source):
-            finish_item(js.ITEM_SKIPPED, "Source is outside the authorized libraries")
+        try:
+            if item["source_kind"] == "library":
+                _revalidate(config, source)
+        except PathRejected as exc:
+            _escalate_if_storage_down(deps, exc)
+            finish_item(js.ITEM_SKIPPED, f"Source rejected: {safe_error(exc)}")
             continue
-        if alongside and not _within_roots(config, output):
-            finish_item(js.ITEM_SKIPPED, "Destination is outside the authorized libraries")
+        try:
+            if alongside:
+                _revalidate(config, output, must_exist=False)
+        except PathRejected as exc:
+            _escalate_if_storage_down(deps, exc)
+            finish_item(js.ITEM_SKIPPED, f"Destination rejected: {safe_error(exc)}")
             continue
         if not alongside and not is_within(output, config.outputs_dir):
             finish_item(js.ITEM_SKIPPED, "Destination is outside the application output directory")
@@ -659,6 +774,14 @@ def run_translation(ctx: JobContext) -> None:
                 "overwritten and the checkpoint was kept",
             )
             continue
+        except PathRejected as exc:
+            finish_item(js.ITEM_SKIPPED, f"Destination rejected: {safe_error(exc)}")
+            ctx.log(
+                "warning",
+                f"{label}: destination is no longer safe ({safe_error(exc)}); nothing was "
+                "written and the checkpoint was kept",
+            )
+            continue
         except (TranslationError, SubtitleError) as exc:
             cause = exc.__cause__
             finish_item(js.ITEM_FAILED, safe_error(exc))
@@ -690,6 +813,13 @@ def run_translation(ctx: JobContext) -> None:
         )
         if alongside and item["library_key"] and item["item_key"]:
             deps.inventory.refresh_item(item["library_key"], item["item_key"])
+        # CLI parity: with a ceiling, a file whose real cost is unknown (a response
+        # without usage data) stops the remaining files.
+        if budget is not None and deps.store.cost(ctx.job_id)["cost_unknown"]:
+            reason = "Cannot verify budget: runtime cost unknown"
+            deps.store.mark_items(ctx.job_id, [js.ITEM_PENDING], js.ITEM_BUDGET, reason)
+            ctx.log("warning", f"Stopping: {reason}")
+            break
     ctx.progress(force=True, current_item=None, processed_items=total)
 
 

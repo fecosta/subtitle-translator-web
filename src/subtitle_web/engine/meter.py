@@ -12,7 +12,10 @@ front of that call so the web job can, for every single HTTP request:
 
 from __future__ import annotations
 
+import email.utils
 import json
+import random
+import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -32,6 +35,10 @@ class RequestEstimate:
 
 class MeterHooks(Protocol):
     def before_request(self, estimate: RequestEstimate) -> int: ...
+
+    def wait(self, seconds: float) -> None:
+        """Sleep before an SDK-level retry; may raise to abandon it (pause, shutdown)."""
+        ...
 
     def after_request(
         self,
@@ -79,12 +86,75 @@ def _is_schema_violation(exc: openai.BadRequestError) -> bool:
     return _is_schema_output_violation(exc)
 
 
+# The CLI builds ``openai.OpenAI(api_key=...)`` with the SDK defaults: up to two
+# automatic retries per call, honouring Retry-After. The web client disables them
+# (``max_retries=0``) so that each HTTP attempt passes through the meter, and the
+# meter re-implements the same policy here (openai/_base_client.py, _constants.py).
+SDK_MAX_RETRIES = 2
+SDK_INITIAL_RETRY_DELAY = 0.5
+SDK_MAX_RETRY_DELAY = 8.0
+SDK_TIMEOUT_SECONDS = 600.0
+SDK_CONNECT_TIMEOUT_SECONDS = 5.0
+
+
+def should_retry(exc: BaseException) -> bool:
+    """The SDK's retry rule: connection errors/timeouts, 408, 409, 429, 5xx, or x-should-retry."""
+    if isinstance(exc, openai.APIConnectionError):
+        return True
+    if not isinstance(exc, openai.APIStatusError):
+        return False
+    header = exc.response.headers.get("x-should-retry")
+    if header in ("true", "false"):
+        return header == "true"
+    return exc.status_code in (408, 409, 429) or exc.status_code >= 500
+
+
+def _retry_after_seconds(exc: BaseException) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    try:
+        return float(headers.get("retry-after-ms")) / 1000
+    except (TypeError, ValueError):
+        pass
+    value = headers.get("retry-after")
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        pass
+    parsed = email.utils.parsedate_tz(value) if value else None
+    return float(email.utils.mktime_tz(parsed) - time.time()) if parsed else None
+
+
+def retry_delay(exc: BaseException, retries_done: int) -> float:
+    """Seconds to wait before SDK retry number ``retries_done + 1``."""
+    after = _retry_after_seconds(exc)
+    if after is not None and 0 < after <= 60:
+        return after
+    delay = min(SDK_INITIAL_RETRY_DELAY * 2.0**retries_done, SDK_MAX_RETRY_DELAY)
+    return max(0.0, delay * (1 - 0.25 * random.random()))  # noqa: S311 - jitter
+
+
 class _MeteredCompletions:
     def __init__(self, inner: Any, hooks: MeterHooks) -> None:
         self._inner = inner
         self._hooks = hooks
 
     def create(self, **kwargs: Any) -> Any:
+        retries = 0
+        while True:
+            try:
+                return self._attempt(kwargs)
+            except openai.APIError as exc:
+                if retries >= SDK_MAX_RETRIES or not should_retry(exc):
+                    raise
+                # Each retry is a new metered attempt: control and budget are
+                # re-checked and it is recorded on its own.
+                self._hooks.wait(retry_delay(exc, retries))
+                retries += 1
+
+    def _attempt(self, kwargs: dict[str, Any]) -> Any:
         estimate = estimate_request(kwargs)
         token = self._hooks.before_request(estimate)
         try:
@@ -129,6 +199,7 @@ class MeteredClient:
 
 
 def make_openai_client(api_key: str, timeout_seconds: float) -> openai.OpenAI:
-    # SDK-level retries are disabled so the CLI's own bounded retry loop is the
-    # only retry layer and every HTTP attempt passes through the meter.
-    return openai.OpenAI(api_key=api_key, timeout=timeout_seconds, max_retries=0)
+    # SDK-level retries are disabled so every HTTP attempt passes through the
+    # meter; the meter applies the SDK's retry policy itself (see above).
+    timeout = openai.Timeout(timeout_seconds, connect=SDK_CONNECT_TIMEOUT_SECONDS)
+    return openai.OpenAI(api_key=api_key, timeout=timeout, max_retries=0)

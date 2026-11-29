@@ -12,7 +12,7 @@ from subtranslate.exceptions import SubtitleError
 from subtranslate.models import SubtitleEntry
 from subtranslate.srt import load_subtitles, save_subtitles
 
-from ..storage import StorageMonitor, TempJournal, publish_bytes
+from ..storage import StorageMonitor, TempJournal, publish_bytes, read_back
 
 
 @dataclass(slots=True)
@@ -88,18 +88,21 @@ def publish_to_library(
     journal: TempJournal,
     job_id: int | None,
 ) -> str:
-    storage.assert_writable_destination(destination)
-    method = publish_bytes(
-        data,
-        destination,
-        journal=journal,
-        job_id=job_id,
-        before_publish=storage.assert_writable_destination,
-    )
-    # Read back what landed on the NAS (read-only check).
-    published = load_subtitles(destination)
-    if not published:
-        raise SubtitleError("Published subtitle could not be re-read")
+    dir_fd = storage.open_destination_dir(destination)
+    try:
+        method = publish_bytes(
+            data,
+            destination,
+            journal=journal,
+            job_id=job_id,
+            dir_fd=dir_fd,
+            before_publish=lambda dest: storage.verify_destination_dir(dest, dir_fd),
+        )
+        # Read back what landed on the NAS through the same directory (read-only).
+        if read_back(destination.name, dir_fd) != data:
+            raise SubtitleError("Published subtitle could not be read back intact")
+    finally:
+        os.close(dir_fd)
     return method
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import shutil
 import threading
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -90,8 +91,19 @@ def build_services(config: AppConfig, openai_factory: OpenAIFactory | None = Non
     )
 
 
-def _cleanup_temp_files(services: Services) -> None:
-    """Remove journaled temp files left by a crash (only when storage is verified)."""
+def _clear_private_tmp(config: AppConfig) -> None:
+    """Empty the private temp directory. Local disk only; runs before the worker starts."""
+    for leftover in config.tmp_dir.glob("*"):
+        if leftover.is_file() and not leftover.is_symlink():
+            leftover.unlink(missing_ok=True)
+
+
+def _cleanup_temp_files(services: Services, started_at: float) -> None:
+    """Remove journaled temp files left by a crash (only when storage is verified).
+
+    Runs in the background because it may wait on the NAS; ``started_at``
+    keeps it away from temp files the worker creates in the meantime.
+    """
     config = services.config
 
     def allowed(path: Path) -> bool:
@@ -102,14 +114,11 @@ def _cleanup_temp_files(services: Services) -> None:
         )
 
     try:
-        removed = services.journal.cleanup(allowed=allowed)
+        removed = services.journal.cleanup(allowed=allowed, created_before=started_at)
         if removed:
             log.info("Removed %d leftover application temp file(s)", len(removed))
     except Exception:  # noqa: BLE001 - best effort, never blocks startup
         log.exception("Temp file cleanup failed")
-    for leftover in config.tmp_dir.glob("*"):
-        if leftover.is_file():
-            leftover.unlink(missing_ok=True)
 
 
 def create_app(
@@ -130,8 +139,13 @@ def create_app(
                 log.warning(
                     "Marked %d abandoned job(s) as interrupted: %s", len(recovered), recovered
                 )
+            started_at = time.time()
+            _clear_private_tmp(config)
             threading.Thread(
-                target=_cleanup_temp_files, args=(services,), name="temp-cleanup", daemon=True
+                target=_cleanup_temp_files,
+                args=(services, started_at),
+                name="temp-cleanup",
+                daemon=True,
             ).start()
             # Probe storage in the background so startup never blocks on the NAS.
             threading.Thread(

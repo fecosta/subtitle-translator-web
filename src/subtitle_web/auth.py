@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import secrets
@@ -175,29 +176,45 @@ class LoginRateLimiter:
         while queue and current - queue[0] > self.window:
             queue.popleft()
 
+    def _wait_locked(self, client: str, current: float) -> float:
+        self._trim(self._global, current)
+        queue = self._clients.get(client)
+        waits = [0.0]
+        if queue is not None:
+            self._trim(queue, current)
+            if len(queue) >= self.per_client:
+                waits.append(self.window - (current - queue[0]))
+        if len(self._global) >= self.global_limit:
+            waits.append(self.window - (current - self._global[0]))
+        return max(waits)
+
     def retry_after(self, client: str) -> float:
         """Seconds until ``client`` may try again; 0 when allowed."""
-        current = time.monotonic()
         with self._lock:
-            self._trim(self._global, current)
-            queue = self._clients.get(client)
-            waits = [0.0]
-            if queue is not None:
-                self._trim(queue, current)
-                if len(queue) >= self.per_client:
-                    waits.append(self.window - (current - queue[0]))
-            if len(self._global) >= self.global_limit:
-                waits.append(self.window - (current - self._global[0]))
-            return max(waits)
+            return self._wait_locked(client, time.monotonic())
 
-    def record_failure(self, client: str) -> None:
+    def acquire(self, client: str) -> tuple[float, float | None]:
+        """Atomically check the limits and reserve one attempt.
+
+        Returns ``(wait, None)`` when refused, or ``(0, stamp)`` with the attempt
+        already counted as a failure, so concurrent requests cannot all pass the
+        check while the password hash is being verified. Call ``release`` with
+        the stamp when the attempt succeeds.
+        """
         current = time.monotonic()
         with self._lock:
-            self._clients.setdefault(client, deque()).append(current)
-            self._global.append(current)
+            wait = self._wait_locked(client, current)
+            if wait > 0:
+                return wait, None
             if len(self._clients) > 10_000:
                 self._clients.clear()
+            self._clients.setdefault(client, deque()).append(current)
+            self._global.append(current)
+            return 0.0, current
 
-    def record_success(self, client: str) -> None:
+    def release(self, client: str, stamp: float) -> None:
+        """A successful attempt: forget the client's failures and its reservation."""
         with self._lock:
             self._clients.pop(client, None)
+            with contextlib.suppress(ValueError):
+                self._global.remove(stamp)
