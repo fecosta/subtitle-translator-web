@@ -5,6 +5,10 @@ tested in isolation (image build on the Mac Mini, a container on disposable
 fixtures, a read-only NAS identity check). Nothing has been started on port
 8095, and Glance, the NAS and the other stacks have not been touched.
 
+Values in angle brackets (`<lan-ip>`, `<tailscale-ip>`, `<host>`, `<tailnet>`,
+`<nas-ip>`, `<share>`, `<user>`, `<wifi-ip>`) stand for this homelab's own
+addresses and names, which are kept outside the public repository.
+
 ## Host facts (verified read-only on 2026-11-28)
 
 | Item | Value |
@@ -44,15 +48,16 @@ ssh <user>@<host>        # or ssh <user>@<lan-ip>
 
 ## 2. Get the code
 
-The implementation branch exists in the local clone (it has not been pushed):
+The implementation branch is on GitHub (pull request against the MVP branch):
 
 ```bash
 cd ~/subtitle-translator-web
+git fetch origin
 git checkout feat/subtitle-translator-web-full
 git log --oneline -1
 ```
 
-Once it is pushed or merged, use `git fetch && git checkout <branch-or-tag>` instead.
+Once it is merged, check out `main` or a release tag instead.
 
 ## 3. Create the stack directory and configuration
 

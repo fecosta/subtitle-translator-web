@@ -1,8 +1,11 @@
 # Implementation report — Subtitle Translator Web
 
-Branch `feat/subtitle-translator-web-full` (local, not pushed), based on
+Branch `feat/subtitle-translator-web-full` (pushed to `origin`, PR against the MVP branch), based on
 `feat/subtitle-translator-web-mvp` (`cce6db7`). Report date: 2026-11-29.
 Facts below are **verified** unless marked *assumption* or *recommendation*.
+Values in angle brackets (`<lan-ip>`, `<tailscale-ip>`, `<host>`, `<tailnet>`,
+`<nas-ip>`, `<share>`, `<user>`, `<wifi-ip>`) stand for this homelab's own
+addresses and names, which are kept outside the public repository.
 
 ## Delivery status
 
@@ -152,9 +155,10 @@ Trade-offs:
 - **Persistence.** `ST_DATA_DIR` (`/app/data`) holds `app.db`, `checkpoints/`,
   `uploads/`, `outputs/` and `tmp/`. Configuration is environment-only
   (`.env.example`); secrets are file-based.
-- **Commits.** 20 commits on the branch, `f72f800` … `20f6acb`; the review
-  remediation is `b00175c`, `f1be81f`, `74ad1ec` and `20f6acb`. This report is
-  committed after them. Nothing has been pushed.
+- **Commits.** 20 commits on the branch, `f72f800` … `105665c`; the review
+  remediation is `6ecb8ff`, `7712f50`, `76ddc21` and `105665c`. This report
+  (`1c30d2b`) and a documentation fix-up follow them. The branch is pushed;
+  nothing is merged.
 - **Final status.** Working tree clean on `feat/subtitle-translator-web-full`.
 
 ## Validation
