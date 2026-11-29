@@ -12,7 +12,7 @@ from subtitle_web.auth import hash_password
 from subtitle_web.config import AppConfig, LibraryRoot, StorageIdentity
 from subtitle_web.web.app import create_app
 
-from .helpers import FakeOpenAI, NoBackoffTime, fake_prober, write_mountinfo
+from .helpers import FakeOpenAI, NoBackoffTime, fake_prober, fake_web_prober, write_mountinfo
 
 PASSWORD = "correct horse battery"
 _HASH = hash_password(PASSWORD)
@@ -31,7 +31,25 @@ def _no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
 def fake_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     import subtranslate.coverage as cli_coverage
 
+    from subtitle_web.engine import library
+
+    # The CLI prober serves the CLI parity references; the web prober is what
+    # the application calls (same parser, plus dispositions).
     monkeypatch.setattr(cli_coverage, "probe_video_subtitles", fake_prober)
+    monkeypatch.setattr(library, "probe_subtitle_streams", fake_web_prober)
+
+
+@pytest.fixture
+def real_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Undo ``fake_probe``: real ffprobe for both the CLI reference and the app."""
+    import subtranslate.coverage as cli_coverage
+
+    from subtitle_web.engine import library
+
+    from .helpers import REAL_CLI_PROBE, REAL_WEB_PROBE
+
+    monkeypatch.setattr(cli_coverage, "probe_video_subtitles", REAL_CLI_PROBE)
+    monkeypatch.setattr(library, "probe_subtitle_streams", REAL_WEB_PROBE)
 
 
 @pytest.fixture

@@ -218,6 +218,24 @@ CREATE TABLE uploads (
 }
 
 
+# Additive columns, applied idempotently after the versioned migrations.
+# They deliberately do not bump SCHEMA_VERSION: the previous release refuses a
+# database whose schema version is newer than its own, while it reads and
+# writes tables with extra (nullable or defaulted) columns without noticing.
+# Rolling back the image therefore needs no database restore.
+_ADDITIVE_COLUMNS: list[tuple[str, str, str]] = [
+    ("media_items", "coverage_status", "TEXT"),
+    ("media_items", "coverage_action", "TEXT"),
+    ("media_items", "ptbr_external", "INTEGER NOT NULL DEFAULT 0"),
+    ("media_items", "ptbr_embedded", "INTEGER NOT NULL DEFAULT 0"),
+    ("media_items", "generic_pt", "INTEGER NOT NULL DEFAULT 0"),
+    ("media_items", "coverage_json", "TEXT"),
+]
+_ADDITIVE_INDEXES = [
+    "CREATE INDEX IF NOT EXISTS media_items_coverage ON media_items(library_key, coverage_status)",
+]
+
+
 class Database:
     """Small helper around sqlite3 with explicit, short-lived transactions."""
 
@@ -266,6 +284,12 @@ class Database:
                 for statement in _split_sql(_MIGRATIONS[version]):
                     conn.execute(statement)
                 conn.execute("INSERT INTO schema_version(version) VALUES (?)", (version,))
+            for table, column, declaration in _ADDITIVE_COLUMNS:
+                existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+            for statement in _ADDITIVE_INDEXES:
+                conn.execute(statement)
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")

@@ -19,13 +19,21 @@ import subtranslate.coverage as cli_coverage
 
 import subtitle_web.jobs.runners as runners
 from subtitle_web.auth import LoginRateLimiter
+from subtitle_web.engine import library as web_library
 from subtitle_web.engine.output import publish_to_library
 from subtitle_web.engine.pricing import calculate_cost
 from subtitle_web.paths import PathRejected
 from subtitle_web.storage import StorageMonitor
 
 from .conftest import Api, make_client, with_config
-from .helpers import FakeOpenAI, fake_video, have_ffmpeg, make_real_video, rate_limit_error
+from .helpers import (
+    REAL_WEB_PROBE,
+    FakeOpenAI,
+    fake_video,
+    have_ffmpeg,
+    make_real_video,
+    rate_limit_error,
+)
 from .library_fixtures import build_movies, build_tv
 from .test_app_workflows import (
     MODEL,
@@ -306,6 +314,7 @@ def test_extraction_interrupted_after_publish_is_reconciled(
     media: Path, config: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(cli_coverage, "probe_video_subtitles", REAL_PROBE)
+    monkeypatch.setattr(web_library, "probe_subtitle_streams", REAL_WEB_PROBE)
     video = media / "movies" / "Real (2019)" / "Real.mkv"
     make_real_video(video, [{"texts": ["Hello.", "Goodbye."], "lang": "eng"}], tmp_path / "w")
     real_publish = runners.publish_to_library

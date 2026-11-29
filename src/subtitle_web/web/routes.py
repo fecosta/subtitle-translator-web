@@ -266,32 +266,6 @@ def _library(svc: Any, key: str) -> Any:
         raise HTTPException(404, "Unknown library") from None
 
 
-def _filters(
-    library: str,
-    q: str | None,
-    category: list[str] | None,
-    missing_ptbr: bool,
-    ambiguous: bool,
-    extractable: bool,
-    translatable: bool,
-    probe_error: bool,
-    show: str | None,
-    season: int | None,
-) -> dict[str, Any]:
-    return {
-        "library": library,
-        "q": (q or "")[:200],
-        "categories": [c for c in (category or []) if c in CATEGORIES],
-        "missing_ptbr": missing_ptbr,
-        "ambiguous": ambiguous,
-        "extractable": extractable,
-        "translatable": translatable,
-        "probe_error": probe_error,
-        "show": show,
-        "season": season,
-    }
-
-
 class FilterParams(BaseModel):
     q: str | None = Field(default=None, max_length=200)
     categories: list[str] | None = None
@@ -300,8 +274,26 @@ class FilterParams(BaseModel):
     extractable: bool = False
     translatable: bool = False
     probe_error: bool = False
+    # Effective PT-BR coverage (external + embedded).
+    ptbr_available: bool = False
+    ptbr_embedded: bool = False
+    ptbr_external: bool = False
+    generic_pt: bool = False
+    needs_review: bool = False
+    not_inspected: bool = False
+    extract_ptbr: bool = False
     show: str | None = Field(default=None, max_length=500)
     season: int | None = None
+
+
+def _filters(library: str, category: list[str] | None, flt: FilterParams) -> dict[str, Any]:
+    data = flt.model_dump()
+    data.update(
+        library=library,
+        q=(flt.q or "")[:200],
+        categories=[c for c in (category or flt.categories or []) if c in CATEGORIES],
+    )
+    return data
 
 
 @api.get("/libraries")
@@ -317,15 +309,8 @@ def libraries(request: Request) -> list[dict[str, Any]]:
 def library_items(
     request: Request,
     library: str,
-    q: str | None = Query(default=None, max_length=200),
+    flt: Annotated[FilterParams, Query()],
     category: list[str] | None = Query(default=None),
-    missing_ptbr: bool = False,
-    ambiguous: bool = False,
-    extractable: bool = False,
-    translatable: bool = False,
-    probe_error: bool = False,
-    show: str | None = Query(default=None, max_length=500),
-    season: int | None = None,
     sort: Literal["title", "name", "category", "path", "updated", "episode"] = "title",
     order: Literal["asc", "desc"] = "asc",
     page: int = Query(default=1, ge=1, le=100_000),
@@ -333,18 +318,7 @@ def library_items(
 ) -> dict[str, Any]:
     svc = services(request)
     _library(svc, library)
-    params = _filters(
-        library,
-        q,
-        category,
-        missing_ptbr,
-        ambiguous,
-        extractable,
-        translatable,
-        probe_error,
-        show,
-        season,
-    )
+    params = _filters(library, category, flt)
     params.update(sort=sort, order=order, page=page, page_size=page_size)
     return svc.inventory.list_items(params)
 
@@ -368,31 +342,13 @@ def library_shows(request: Request, library: str) -> list[dict[str, Any]]:
 def library_export(
     request: Request,
     library: str,
+    flt: Annotated[FilterParams, Query()],
     fmt: Literal["json", "csv"] = Query(default="json", alias="format"),
-    q: str | None = Query(default=None, max_length=200),
     category: list[str] | None = Query(default=None),
-    missing_ptbr: bool = False,
-    ambiguous: bool = False,
-    extractable: bool = False,
-    translatable: bool = False,
-    probe_error: bool = False,
-    show: str | None = Query(default=None, max_length=500),
-    season: int | None = None,
 ) -> Response:
     svc = services(request)
     _library(svc, library)
-    params = _filters(
-        library,
-        q,
-        category,
-        missing_ptbr,
-        ambiguous,
-        extractable,
-        translatable,
-        probe_error,
-        show,
-        season,
-    )
+    params = _filters(library, category, flt)
     content, media_type = svc.inventory.export(params, fmt)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     return Response(
@@ -432,6 +388,8 @@ def library_subtitles(
                     "attributes": sub["attributes"],
                     "is_english": sub["is_english"],
                     "is_specialized_variant": sub["is_specialized_variant"],
+                    "coverage_status": item["coverage_status"],
+                    "coverage_reason": item["coverage_reason"],
                 }
             )
             if len(result) >= limit:
@@ -481,6 +439,8 @@ class SingleTranslationBody(BaseModel):
     batch_size: int = Field(ge=1, le=pricing.MAX_BATCH_SIZE)
     destination: Literal["alongside", "download_only"] = "alongside"
     budget_usd: float | None = Field(default=None, gt=0, le=10_000)
+    # Explicit, per-operation retranslation although target subtitles exist.
+    override_existing: bool = False
 
 
 class SelectionBody(BaseModel):
@@ -498,6 +458,7 @@ class BatchTranslationBody(SelectionBody):
 
 class ExtractionBody(SelectionBody):
     track_overrides: dict[str, dict[str, int]] | None = None
+    language: Literal["en", "pt-BR"] = "en"
 
 
 def _selection(svc: Any, body: SelectionBody) -> list[int] | None:
@@ -528,6 +489,7 @@ def plan_translation(body: SingleTranslationBody, request: Request) -> dict[str,
         batch_size=body.batch_size,
         destination=body.destination,
         budget_usd=body.budget_usd,
+        override_existing=body.override_existing,
     )
     return public_plan(plan)
 
@@ -553,6 +515,7 @@ def plan_extraction(body: ExtractionBody, request: Request) -> dict[str, Any]:
         library=body.library,
         item_ids=_selection(svc, body),
         track_overrides=body.track_overrides,
+        language=body.language,
     )
     return public_plan(plan)
 
@@ -575,6 +538,9 @@ class ConfirmBody(BaseModel):
     plan_hash: str = Field(min_length=64, max_length=64)
     confirm: Literal[True]
     idempotency_key: str = Field(min_length=8, max_length=100)
+    # Required (in addition to ``confirm``) for plans that retranslate despite
+    # existing target-language subtitles.
+    override_confirmed: bool = False
 
 
 @api.post("/jobs", status_code=201)
@@ -597,6 +563,7 @@ def create_job(body: ConfirmBody, request: Request, response: Response) -> dict[
         plan_hash=body.plan_hash,
         idempotency_key=body.idempotency_key,
         openai_configured=svc.config.openai_configured,
+        override_confirmed=body.override_confirmed,
     )
     svc.worker.wake()
     if not created.created:
@@ -682,6 +649,7 @@ def get_job(job_id: int, request: Request) -> dict[str, Any]:
     view = _job_view(job)
     view["items"] = [_item_view(item, job) for item in items]
     view["item_counts"] = svc.store.item_counts(job_id)
+    view["coverage_skips"] = svc.store.coverage_skips(job_id)
     view["events"] = svc.store.events(job_id)
     view["params"] = job["params"]
     return view

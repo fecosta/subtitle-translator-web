@@ -12,12 +12,14 @@ from typing import Any
 import pytest
 import subtranslate.coverage as cli_coverage
 
+from subtitle_web.engine import library as web_library
 from subtitle_web.engine.extraction import ffmpeg_extract_args
 from subtitle_web.paths import PathRejected, safe_join
 from subtitle_web.storage import OutputExists, publish_no_clobber
 
 from .conftest import Api
 from .helpers import (
+    REAL_WEB_PROBE,
     FakeOpenAI,
     fake_video,
     have_ffmpeg,
@@ -226,6 +228,7 @@ def test_extraction_preserves_videos_and_existing_subtitles(
     if not have_ffmpeg():
         pytest.skip("ffmpeg/ffprobe not installed")
     monkeypatch.setattr(cli_coverage, "probe_video_subtitles", REAL_PROBE)
+    monkeypatch.setattr(web_library, "probe_subtitle_streams", REAL_WEB_PROBE)
     # A leading dash must never be parsed as an ffmpeg option.
     video = media / "movies" / "-y (2019)" / "-y.mkv"
     make_real_video(
