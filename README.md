@@ -1,118 +1,221 @@
-# Subtitle Translator
+# Subtitle Translator Web
 
-Self-hosted web application that finds English subtitle sources in your movie/TV library and translates them to Brazilian Portuguese using OpenAI.
+Self-hosted web application for discovering, extracting, translating and
+managing subtitles of a movie and TV library. It runs on the Mac Mini homelab,
+works on the PiNAS media share, and is used from a browser (MacBook) over the
+LAN or Tailscale. Nothing needs to be installed on the client.
 
-Built with **FastAPI**, **Jinja2**, **HTMX**, **SQLite**, and **FFmpeg**.
+Translation, coverage analysis, embedded-track selection and extraction come
+from the [Subtitle Translator CLI](https://github.com/fecosta/subtitle-translator-cli)
+(`subtranslate`), imported as a library and pinned to an exact commit. The web
+application adds what a long-running, unattended service needs: persistent
+jobs, progress, pause/resume/cancel, recovery after restarts, cost accounting,
+NAS identity checks, and a browser UI.
+
+Deployment runbook: [docs/deployment.md](docs/deployment.md).
 
 ## Features
 
-- **Library browsers** for movies and TV shows with search/filter.
-- **Subtitle detection** that classifies each video as complete, translate candidate, no source, unsupported, or error.
-- **Forced-only subtitle handling**: videos with only a forced English track are flagged so they are not treated as full translations.
-- **SQLite-backed job queue** with one FIFO worker, progress reporting, crash recovery, and retry.
-- **CSRF protection** on all state-changing forms.
-- **Path validation** so the web UI can only touch configured media roots.
-- **CLI wrappers** (`scan.py`, `translate_srt.py`, `translate_episode.py`, `batch_translate.py`) remain usable.
-
-## Requirements
-
-- Python 3.10+
-- [uv](https://docs.astral.sh/uv/) (used for dependency management)
-- FFmpeg / FFprobe (required for embedded subtitle extraction)
-- OpenAI API key (only required for translation; browsing works without it)
-
-## Quick start (native)
-
-```bash
-# 1. Install dependencies
-uv sync
-
-# 2. Configure environment
-cp .env.example .env
-# Edit .env and set OPENAI_API_KEY and media paths.
-
-# 3. Run the server (binds to 127.0.0.1:8090 by default)
-uv run uvicorn subtitle_translator.web.app:app --host 127.0.0.1 --port 8090
-```
-
-Open http://127.0.0.1:8090.
-
-## Configuration
-
-Copy `.env.example` to `.env` and adjust values:
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OPENAI_API_KEY` | — | Optional for browsing; required to execute translation jobs. |
-| `HOST` | `127.0.0.1` | Bind address used by the running app for display/links. |
-| `PORT` | `8090` | Port used by the running app for display/links. |
-| `MOVIE_PATH` | `~/media/movies` | Root directory for movie files. |
-| `TV_PATH` | `~/media/tv` | Root directory for TV files. |
-| `DATABASE_URL` | `sqlite:///.../data/subtitle_translator.db` | SQLite database path. Use an absolute path. |
-| `APP_STATE_PATH` | `~/subtitle-translator-state` | Persistent state directory (library cache). |
-| `OPENAI_MODEL` | `gpt-4o-mini` | OpenAI model used for translation. |
-| `CHUNK_SIZE` | `40` | Subtitle entries translated per LLM call. |
-| `SECRET_KEY` | dev secret | Change in production; used to sign CSRF cookies. |
-
-## Development & testing
-
-```bash
-# Run the test suite (no NAS, no real OpenAI calls, no production media)
-uv run pytest -q
-
-# Run a read-only scan from the CLI
-uv run python scan.py ~/media/movies --candidates-only
-```
-
-Tests use synthetic fixtures under `/tmp/opencode/subtitle-translator-test/` and mock `probe_subtitles` where FFmpeg is unavailable.
-
-## Docker
-
-```bash
-# Build and start with localhost-only port binding
-cp .env.example .env
-# Edit .env for container paths, e.g. MOVIE_PATH=/media/movies
-docker compose up -d
-```
-
-The compose file maps port `127.0.0.1:8090:8090`, so the web UI is only reachable from the Docker host itself. Media folders are mounted **read-write** so generated subtitles can be written next to the video files; the state/database folder is mounted separately so the queue and library cache persist.
-
-### Filesystem ownership in Docker
-
-The container runs as root by default. Subtitles are written with the same UID/GID as the container process, which may differ from the host user that owns the media files. Before enabling translations, verify the container can write to your media directories:
-
-```bash
-# Create a test file through the running container
-docker compose exec subtitle-translator touch /media/movies/.write-test && docker compose exec subtitle-translator rm /media/movies/.write-test
-```
-
-If this fails, adjust the host directory ownership or set a `user:` in `docker-compose.yml` that matches your media owner.
-
-To stop:
-
-```bash
-docker compose down
-```
-
-### Single-process topology and graceful shutdown
-
-Only one application process may run against a database at a time. A second process will refuse to start while heartbeats from the first are still fresh. Do not scale the compose service or run multiple Uvicorn workers.
-
-`docker compose down` (or any clean shutdown) waits for the active translation to finish before releasing ownership, so a replacement process can never take over while files are still being written. A crash or `SIGKILL` during translation leaves the job in `INTERRUPTED` state for retry.
-
-## Deployment: Mac Mini with Docker
-
-See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for a step-by-step guide including SSH port forwarding from another machine.
-
-## Security notes
-
-- The default bind address is `127.0.0.1` so the app is not exposed to the network.
-- CSRF tokens are signed with `SECRET_KEY` and validated on every `POST`.
-- Media paths are resolved and checked against the configured `MOVIE_PATH`/`TV_PATH` roots; symlinks that escape the roots are rejected.
-- Existing subtitles are never overwritten automatically. If an output file already exists, the job fails with a conflict error and the operator must resolve it manually.
-- The OpenAI client is not created until translation runs, so the API key is not required to start the app.
-- Keep `.env` out of version control (it is already ignored).
+- **Dashboard** — movie/episode counts, external-subtitle coverage, missing
+  PT-BR, English-only, extractable embedded tracks, ambiguous items, active and
+  recent jobs, recent errors, estimated spending, NAS and application health,
+  last successful scan.
+- **Library** — movies and TV episodes with search, sorting, coverage and
+  quick filters, pagination, multi-select (page or "all matching"), external
+  and embedded subtitle inventories, per-item eligibility and skip reasons,
+  extraction and translation planning, JSON/CSV export.
+- **Translate** — one SRT from the library or an uploaded file; languages,
+  model, batch size and spending ceiling; dry-run preview with subtitle count,
+  batches, token and cost estimates and the output name; explicit
+  confirmation; live progress; validation result; download or save next to the
+  source (never overwriting).
+- **Batch translation and extraction** — read-only plans with the CLI's
+  eligibility rules, then one confirmed background job.
+- **Jobs** — pending, running, paused, interrupted, completed and failed jobs
+  with progress, per-item results, sanitized logs, tokens and estimated cost,
+  and pause / resume / cancel / retry where the state allows it.
+- **Settings** — OpenAI status, default model, languages, batch size and
+  spending ceiling, library selection inside the authorized roots, NAS status
+  and expected identity, theme (system / light / dark).
 
 ## Architecture
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for an overview of the components, data flow, and queue design.
+```
+Browser (MacBook) ──HTTP──► FastAPI app (one process, one port, same origin)
+                              ├─ JSON API + static ES-module frontend
+                              ├─ SQLite (WAL): sessions, inventory, plans, jobs, usage
+                              ├─ one background worker thread (FIFO, single instance lock)
+                              └─ subtranslate (CLI) ── OpenAI API
+                                                   └── ffprobe / ffmpeg
+NAS: /mnt/nas/data (CIFS) ── verified by mount identity before every write
+```
+
+- **CLI integration.** `subtranslate` is a regular dependency pinned to
+  `fecosta/subtitle-translator-cli@18e61a64f468a139c04a34f884b76705509e5737`
+  in `pyproject.toml` and `uv.lock`. The adapter in `src/subtitle_web/engine/`
+  calls the CLI's own batch translator, prompts, SRT parsing, validation,
+  checkpoints, naming, coverage scanner and extraction arguments. It does not
+  copy them. `tests/test_parity_*.py` check that the web paths produce the
+  same requests, files and decisions as the CLI.
+- **Web-specific additions (behavioural differences).** Translation runs
+  through the CLI batch engine with hooks for metering, cooperative
+  pause/cancel and the spending ceiling. Outputs are validated in a temporary
+  file and published with a no-overwrite primitive (`renameat2(RENAME_NOREPLACE)`,
+  then `link`, then an `O_EXCL` placeholder; never check-then-write). TV
+  episodes are associated per video, because the CLI scanner is movie-oriented.
+  Embedded probes are cached by file size and mtime.
+- **OpenAI retries.** The CLI builds its client with the SDK defaults: two
+  automatic retries per call that honour `Retry-After`, and a 600 s timeout.
+  The web app turns the SDK's own retries off so that every HTTP attempt is
+  metered, and applies the same rules itself (retryable errors, `Retry-After`,
+  backoff, two retries). Before each attempt it re-checks pause/cancel and the
+  spending ceiling. The number and content of HTTP requests match the CLI's
+  (checked against the real SDK in `tests/test_parity_translation.py`).
+- **Persistence.** Everything lives in `ST_DATA_DIR` (`/app/data` in the
+  container): `app.db`, `checkpoints/`, `uploads/`, `outputs/` (download-only
+  results), `tmp/`.
+
+## Running locally (development)
+
+```bash
+uv sync --extra dev
+# Disposable fixtures + fake OpenAI; never touches real media or the API:
+uv run python -m tests.devserver /tmp/st-dev 8765   # admin / correct horse battery
+```
+
+A real configuration uses the environment variables below; see
+`.env.example`. `uv run subtitle-web serve` starts the server and
+`uv run subtitle-web hash-password` prints a password hash.
+
+## Configuration
+
+Server-side only; nothing here can be changed from the browser.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ST_DATA_DIR` | `/app/data` | Database, checkpoints, uploads, outputs, temp files. Must not be inside a media root. |
+| `ST_MOVIES_ROOT`, `ST_TV_ROOT` | — | Authorized library roots (absolute, non-overlapping). |
+| `ST_NAS_MOUNT_POINT` | — | Mount point whose identity is verified before NAS work. |
+| `ST_NAS_EXPECTED_SOURCE` | — | Expected mount source, e.g. `//<nas-ip>/<share>`. |
+| `ST_NAS_EXPECTED_FSTYPE` | `cifs` | Expected filesystem type. |
+| `ST_REQUIRE_STORAGE_VERIFICATION` | `true` | With no mount point configured, `true` disables library work; `false` is development mode. |
+| `ST_STORAGE_PROBE_TIMEOUT_SECONDS` | `10` | Bound for every NAS probe (hung CIFS never blocks the app). |
+| `OPENAI_API_KEY_FILE` / `OPENAI_API_KEY` | — | OpenAI key; the `_FILE` form (Docker secret) is preferred. |
+| `ST_ADMIN_USERNAME` | `admin` | Administrator user name. |
+| `ST_ADMIN_PASSWORD_HASH_FILE` / `ST_ADMIN_PASSWORD_HASH` | — | scrypt hash from `subtitle-web hash-password`. |
+| `ST_ALLOWED_HOSTS` | `localhost,127.0.0.1,::1` | Host-header allowlist (`*` disables the check). |
+| `ST_TRUSTED_NETWORKS` | private ranges + `100.64.0.0/10` | Client networks allowed to connect at all. |
+| `ST_COOKIE_SECURE` | `false` | Set `true` only when served over HTTPS. |
+| `ST_SESSION_IDLE_HOURS` / `ST_SESSION_MAX_DAYS` | `12` / `7` | Session lifetime. |
+| `ST_MAX_UPLOAD_MB` | `5` | Upload size limit. |
+| `ST_OPENAI_TIMEOUT_SECONDS` | `600` | Per-request timeout (the OpenAI SDK default the CLI uses). |
+| `ST_PLAN_TTL_MINUTES` | `60` | How long a preview plan can be confirmed. |
+| `ST_EXTRA_MODELS` | — | Extra selectable models (no local pricing → cost unknown). |
+| `ST_PORT` | `8095` | Listening port. |
+
+Compose-only variables (`ST_SOURCE_DIR`, `ST_BIND_ADDRESS`, `ST_UID`, …) are
+documented in `.env.example`.
+
+## Security model
+
+- Private homelab service: a single administrator, no registration.
+- Every API route except `/healthz` (which returns only `{"status":"ok"}`)
+  requires a session; every state-changing route also requires a CSRF token
+  and a same-origin `Origin`/`Sec-Fetch-Site`.
+- Requests are refused unless the client IP is in `ST_TRUSTED_NETWORKS` and
+  the `Host` header is in `ST_ALLOWED_HOSTS`. Strict CSP, `frame-ancestors
+  'none'`, no CORS.
+- Passwords: scrypt. Sessions: server-side, `HttpOnly`, `SameSite=Strict`.
+  Failed logins are rate limited (5 per client and 30 overall per 15 minutes).
+  Each attempt is counted before the password is checked, so parallel requests
+  cannot get around the limit.
+- Request bodies are size-limited; uploads are parsed as SRT and stored only in
+  the app data directory.
+- **Transport:** the app is served over plain HTTP like the rest of the
+  homelab. Traffic over Tailscale is encrypted by WireGuard. On the home LAN it
+  is not, so the password and session cookie are only as private as the LAN.
+  Use it from the LAN only if you trust that network; otherwise use the
+  Tailscale address.
+- The OpenAI key is read from a secret file and never reaches the browser, the
+  logs (registered secrets are redacted), or the image. The browser cannot
+  choose provider endpoints, filesystem roots, or anything outside the
+  authorized library roots.
+- The container runs as uid 1000, read-only root filesystem, all capabilities
+  dropped, `no-new-privileges`, no Docker socket, no privileged mode.
+
+## NAS safety and failure behaviour
+
+- Library roots, item paths and destinations are validated canonically:
+  traversal and symlink escapes are rejected. This happens when a plan is
+  created and again when the job runs. Outputs are written through a handle on
+  the destination directory, opened one component at a time without following
+  symlinks. Just before the final rename the app checks that this is still the
+  directory at that path. A folder swapped for a symlink after planning
+  therefore cannot redirect a write outside the library.
+- Videos and existing subtitles are never modified. Outputs are written to a
+  temporary file, validated (entries, timestamps, order, no empty entries),
+  then published without overwriting. A file that appears after planning is
+  never replaced.
+- Before scans and before every write, the app re-checks that
+  `ST_NAS_MOUNT_POINT` is a mount of the expected type and source and that its
+  device matches the mount table. A plain directory, another share or a stale
+  bind mount fail closed. All probes are time-bounded.
+- If the NAS disappears, NAS operations are disabled with an actionable
+  message, running jobs stop at the next safe point with their checkpoints
+  kept, and the last valid inventory stays visible marked as stale. The UI,
+  job history and settings stay available. Nothing on the host or NAS is ever
+  remounted or reconfigured by the app.
+
+## Jobs, recovery and cost
+
+- Job states: `pending → running → completed | partially_completed | failed |
+  cancelled`, plus `paused` and `interrupted`. One worker runs one job at a
+  time. A second app instance on the same data directory refuses to start.
+- Confirmations carry an idempotency key and a single-use plan, so double
+  clicks, retries and reconnects never create duplicate jobs. Each output path
+  can be reserved by only one active job.
+- Closing the browser does not affect jobs. Reopening the page reattaches to
+  the current progress.
+- On shutdown the worker stops at the next safe point (checkpoint written).
+  After a restart, jobs that were running become `interrupted` and **are never
+  resumed automatically**. Resume is an explicit action, and resuming
+  translation continues from the CLI checkpoint. If an OpenAI request was in
+  flight when the app stopped, its cost is "uncertain" and resuming requires
+  acknowledging that the work may be paid for twice.
+- Costs are **estimates** from the token usage OpenAI reports for each request,
+  multiplied by the local price table (`gpt-4.1-mini`, `gpt-4.1-nano`,
+  `gpt-4.1`, `gpt-4o-mini`). They are not billing data. Models without a local
+  price show "cost unknown". The spending ceiling is checked before each file,
+  each batch and each HTTP attempt using the CLI's estimates, so a request
+  already in flight can exceed it slightly. It is not an OpenAI billing cap.
+  Requests with an uncertain outcome and responses without usage data count at
+  their estimate. As in the CLI, a ceilinged batch stops after a file whose
+  real cost is unknown. A resumed file counts only its remaining part. Files
+  stopped by the ceiling need a new plan with a higher ceiling, which picks up
+  the existing checkpoint.
+
+## Testing
+
+```bash
+uv sync --extra dev --extra e2e
+uv run playwright install chromium     # once, for the browser tests
+uv run ruff check src tests && uv run ruff format --check src tests
+uv run pytest -q                       # unit, API, security, filesystem, parity
+uv run pytest -q -m e2e                # browser end-to-end (Playwright)
+docker compose config --quiet && docker build -t subtitle-translator-web:dev .
+```
+
+Tests use disposable fixtures, a fake OpenAI client and fake mount tables.
+They never touch the NAS, real media or the OpenAI API.
+
+## Known limitations
+
+- Library batch translation follows the CLI scanner: English sources, PT-BR
+  targets. Other language pairs are available for single-file translation.
+- Image-based subtitles (PGS/VobSub) are reported but cannot be extracted;
+  there is no OCR.
+- Cost figures are local estimates (see above).
+- Plain HTTP on the LAN (see Security model).
+- If the CIFS share is remounted on the host while the container is running,
+  the app detects it and stops NAS work; restart the container afterwards
+  (see the runbook).

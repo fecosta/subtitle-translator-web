@@ -1,14 +1,8 @@
-.git
-.venv
-__pycache__
-*.pyc
-.pytest_cache
-.env
-.env.*
-*.db
-*.sqlite
-*.sqlite3
-*.log
-*.tmp
-*.checkpoint.json
-.DS_Store
+# Only pyproject.toml, uv.lock, README.md and src/ are needed by the build.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+src/**/__pycache__
+src/**/*.pyc
