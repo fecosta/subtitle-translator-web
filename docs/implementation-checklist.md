@@ -27,8 +27,10 @@ Status legend: `[x]` done · `[~]` in progress · `[ ]` pending
 Independent reviewer (separate agent, read-only) over file safety, metering and
 budget, duplicate prevention, recovery, auth and CLI parity: no critical or high
 findings. All findings were confirmed (the medium ones by reproduction) and fixed;
-`tests/test_review_regressions.py` and the real-SDK parity test cover them (all but
-the two in-app retry/pause tests fail on the old code):
+`tests/test_review_regressions.py` and the real-SDK parity test cover them. On the
+pre-fix source 15 of these tests fail. Four pass there too: two parity cases that need
+no SDK retries, and the pause-during-backoff and checkpoint-reuse tests, which check
+behaviour the old code already had.
 
 1. Medium: a directory swapped for a symlink after planning redirected writes
    outside the library root. Paths are re-validated at execution, and outputs are
