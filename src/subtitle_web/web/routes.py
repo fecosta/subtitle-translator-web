@@ -281,6 +281,7 @@ class FilterParams(BaseModel):
     generic_pt: bool = False
     needs_review: bool = False
     not_inspected: bool = False
+    discovery_incomplete: bool = False
     extract_ptbr: bool = False
     show: str | None = Field(default=None, max_length=500)
     season: int | None = None

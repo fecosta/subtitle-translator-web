@@ -28,13 +28,15 @@ from typing import Any
 
 # Bump when normalization or policy rules change: stored inventory rows with an
 # older version are re-evaluated from their stored metadata at startup.
-RULES_VERSION = 1
+RULES_VERSION = 2
 
 BRAZILIAN_TARGET_TAGS = frozenset({"pt-br", "pob", "ptbr"})
 
 
 def is_brazilian_target(tag: str | None) -> bool:
-    return (tag or "").strip().lower().replace("_", "-") in BRAZILIAN_TARGET_TAGS
+    """Whether a translation target is Brazilian Portuguese (every PT-BR spelling)."""
+    value = (tag or "").strip().lower().replace("_", "-")
+    return value in BRAZILIAN_TARGET_TAGS or _tag_language(tag) == "pt-BR"
 
 
 class Effective:
@@ -108,22 +110,35 @@ _TITLE_EU = re.compile(
     r"(?<![a-z0-9])(?:pt[-_ .]?pt|por[-_]pt)(?![a-z0-9])"
     rf"|\b{_PORTUGUESE}{_SEP}(?:(?:de|do|of|from)\s+)?"
     r"(?:portugal|europe|european|europeu|europeia)\b"
-    rf"|\b{_PORTUGUESE}{_SEP}pt(?![a-z0-9-])"
+    # "Portuguese (PT)", but not "Portuguese (pt_BR)", "PT BR" or "pt.BR".
+    rf"|\b{_PORTUGUESE}{_SEP}pt(?![a-z0-9_.-]|\s*br\b)"
     rf"|\beurop(?:ean|eu|eia){_SEP}{_PORTUGUESE}\b"
 )
 _TITLE_PT = re.compile(rf"\b{_PORTUGUESE}\b")
 _TITLE_EN = re.compile(r"\benglish\b|\bingles\b")
 
-# Bounded, word-delimited markers. The CLI flags (forced: "forced";
-# SDH: "sdh", "hi", "cc", "hearing", "deaf") are always honoured as well.
-_TITLE_FORCED = re.compile(r"\bforced\b|\bforcad[oa]s?\b")
+# Bounded, word-delimited markers. Where the real dispositions are known they
+# replace the CLI flags, whose title rules ignore negation and flag every "hi";
+# probes cached by older versions keep the CLI flags (see normalize_track).
+_FORCED_WORD = r"(?:forced|forcad[oa]s?)"
+_COMMENTARY_WORD = r"(?:commentar(?:y|ies)|comentarios?)"
+_NEGATOR = r"(?:non|not|no|nao|sem|sin|without)"
+# Explicitly negated markers ("Non-Forced", "Not Forced", "não forçada",
+# "sem comentários") describe a regular track; they are removed before matching.
+_NEGATED_MARKER = re.compile(
+    rf"\b{_NEGATOR}[\s-]*(?:{_FORCED_WORD}|{_COMMENTARY_WORD})\b|\bunforced\b"
+)
+# Wording that contradicts a remaining forced/commentary marker ("Full", "Completa",
+# a negation elsewhere in the title): the variant is unclear and needs review.
+_CONTRARY_WORDING = re.compile(rf"\b(?:{_NEGATOR}|full|complet[ao]s?|integral)\b")
+_TITLE_FORCED = re.compile(rf"\b{_FORCED_WORD}\b")
 # "hi" only as a standalone token, and not a technical release label
 # ("Hi-Res", "Hi Res", "Hi-Fi", "Hi-Def"), which the CLI's own rule flags as SDH.
 _TITLE_SDH = re.compile(
     r"\b(?:sdh|cc)\b|(?<![\w-])hi(?![\w-])(?!\s+(?:res|fi|def)\b)|\bhearing\b|\bdeaf\b"
     r"|\bsurdos?\b|\bclosed[\s-]*captions?\b"
 )
-_TITLE_COMMENTARY = re.compile(r"\bcommentar(?:y|ies)\b|\bcomentarios?\b")
+_TITLE_COMMENTARY = re.compile(rf"\b{_COMMENTARY_WORD}\b")
 
 
 def fold(text: str | None) -> str:
@@ -206,14 +221,27 @@ def normalize_track(track: dict[str, Any]) -> dict[str, Any]:
     known = isinstance(disposition, dict)
     disp = disposition if known else {}
     folded = fold(title)
+    negated = bool(_NEGATED_MARKER.search(folded))
+    remaining = _NEGATED_MARKER.sub(" ", folded)
     markers: list[str] = []
+    unclear: str | None = None
 
-    forced_title = bool(_TITLE_FORCED.search(folded))
-    forced = bool(track.get("is_forced")) or forced_title or bool(disp.get("forced"))
+    forced_title = bool(_TITLE_FORCED.search(remaining))
+    cli_forced = bool(track.get("is_forced"))
+    # Without dispositions (probes cached by older versions) the CLI flag may carry
+    # the forced disposition, or only the CLI's title rule, which ignores negation.
+    forced = forced_title or bool(disp.get("forced")) or (not known and cli_forced and not negated)
+    if not known and cli_forced and negated and not forced_title:
+        unclear = (
+            "the forced flag of an older cached probe cannot be told apart from the "
+            "title's negated wording; run Discover embedded"
+        )
     if disp.get("forced"):
         markers.append("forced (disposition)")
     if forced_title:
         markers.append("forced (title)")
+    if negated:
+        markers.append("negated forced/commentary wording (title)")
 
     sdh_title = bool(_TITLE_SDH.search(folded))
     sdh_disp = bool(disp.get("hearing_impaired")) or bool(disp.get("captions"))
@@ -231,12 +259,18 @@ def normalize_track(track: dict[str, Any]) -> dict[str, Any]:
     if forced and not markers_has(markers, "forced"):
         markers.append("forced (CLI rules)")
 
-    commentary_title = bool(_TITLE_COMMENTARY.search(folded))
+    commentary_title = bool(_TITLE_COMMENTARY.search(remaining))
     commentary = commentary_title or bool(disp.get("comment"))
     if disp.get("comment"):
         markers.append("commentary (disposition)")
     if commentary_title:
         markers.append("commentary (title)")
+    if (forced_title or commentary_title) and _CONTRARY_WORDING.search(remaining):
+        unclear = "the title's forced/commentary wording is contradictory"
+    if unclear is not None and conflict is None:
+        # Never guess: a track whose variant is unclear neither covers PT-BR nor
+        # lets paid translation through; it goes to review like a language conflict.
+        language, basis, conflict = None, None, unclear
 
     if commentary:
         variant = "commentary"
@@ -276,6 +310,12 @@ def specialized_sdh(title: str | None, disposition: dict[str, Any]) -> bool:
         or bool(disposition.get("captions"))
         or bool(_TITLE_SDH.search(fold(title)))
     )
+
+
+def specialized_forced(title: str | None, disposition: dict[str, Any]) -> bool:
+    """Forced from the real disposition and the negation-aware title rule."""
+    remaining = _NEGATED_MARKER.sub(" ", fold(title))
+    return bool(disposition.get("forced")) or bool(_TITLE_FORCED.search(remaining))
 
 
 def markers_has(markers: Iterable[str], word: str) -> bool:

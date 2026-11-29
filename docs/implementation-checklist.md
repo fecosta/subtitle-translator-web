@@ -44,7 +44,13 @@ revalidation used external-only CLI decisions, and a `por` track titled
       previous image reproduced the bug (TRANSLATE), new image on the same DB
       backfilled 24 items → PT_BR/SKIP without rescan, PT-BR extraction validated,
       videos unchanged; previous image ran fine on the upgraded DB (rollback)
-- [ ] Deploy — needs explicit authorization
+- [x] Final independent review: no critical/high findings; fixed negated forced/commentary
+      titles ("Non-Forced" hid a PT-BR track), "pt_BR"/"PT BR" titles flagged as conflicts,
+      blank plan evidence, discovery-incomplete filter, PT-BR split counts, every PT-BR
+      target spelling, per-video probe budget, "Hi-Res" treated as SDH (`RULES_VERSION` 2)
+- [x] Paused, retried and pre-upgrade jobs revalidated (tests); repeatable migration keeps
+      every existing record (test + private production DB copy)
+- [ ] Deploy — authorized in the final review request; see the PR and deployment report
 
 ## Consolidated review (2026-11-28/29)
 

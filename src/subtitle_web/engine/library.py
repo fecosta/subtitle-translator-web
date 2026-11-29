@@ -37,7 +37,7 @@ from subtranslate.coverage import (
 )
 from subtranslate.naming import SubtitleName, parse_subtitle_name
 
-from .coverage import specialized_sdh
+from .coverage import specialized_forced, specialized_sdh
 
 # ---------------------------------------------------------------------------
 # Directory state (CLI coverage association)
@@ -353,24 +353,29 @@ def probe_video(
     streams, error = output[0], output[1]
     dispositions = output[2] if len(output) > 2 else None
     if dispositions is not None:
-        streams = [_refine_sdh(s, dispositions.get(s.subtitle_stream_index, {})) for s in streams]
+        streams = [
+            _refine_specialized(s, dispositions.get(s.subtitle_stream_index, {})) for s in streams
+        ]
     result = ProbeResult(streams=streams, error=error, cached=False, dispositions=dispositions)
     if cache is not None:
         cache.put(video, st, result)
     return result
 
 
-def _refine_sdh(
+def _refine_specialized(
     track: EmbeddedSubtitleInventory, disposition: dict[str, Any]
 ) -> EmbeddedSubtitleInventory:
-    """Re-derive ``is_sdh`` with the web's bounded title rule (see coverage.py).
+    """Re-derive ``is_sdh`` and ``is_forced`` with the web's title rules (coverage.py).
 
-    The CLI flags any title containing the token "hi", so a technical label such
-    as "Hi-Res" would make a regular track look hearing-impaired. Only possible
+    The CLI flags any title containing the token "hi" or the word "forced", so
+    "Hi-Res" looks hearing-impaired and "Non-Forced" looks forced. Only possible
     when the real dispositions are known; the rest of the CLI parse is kept.
     """
     sdh = specialized_sdh(track.title, disposition)
-    return track if sdh == track.is_sdh else dataclasses.replace(track, is_sdh=sdh)
+    forced = specialized_forced(track.title, disposition)
+    if sdh == track.is_sdh and forced == track.is_forced:
+        return track
+    return dataclasses.replace(track, is_sdh=sdh, is_forced=forced)
 
 
 @dataclass(slots=True)
@@ -397,8 +402,13 @@ def probe_item_videos(
     use_cache: bool = True,
     allow_probe: bool = True,
     refresh_legacy: bool = False,
+    max_fresh: int | None = None,
 ) -> VideoProbes:
-    """Probe (or read cached probes for) every video of one media item."""
+    """Probe (or read cached probes for) every video of one media item.
+
+    ``max_fresh`` caps the number of new ffprobe runs; videos beyond it stay
+    "not probed" (planning budget).
+    """
     tracks: list[dict[str, Any]] = []
     states: dict[str, dict[str, Any]] = {}
     streams: list[EmbeddedSubtitleInventory] = []
@@ -411,7 +421,7 @@ def probe_item_videos(
                 video,
                 cache,
                 use_cache=use_cache,
-                allow_probe=allow_probe,
+                allow_probe=allow_probe and (max_fresh is None or fresh < max_fresh),
                 refresh_legacy=refresh_legacy,
             )
         except OSError as exc:

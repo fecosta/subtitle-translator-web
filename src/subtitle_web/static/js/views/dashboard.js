@@ -54,7 +54,7 @@ function libraryCard(lib) {
       <a class="stat link" href="#/library?lib=${lib.key}&needs_review=1"><span>Needs review</span><strong data-stat="needs_review">${fmtInt(s.needs_review)}</strong></a>
       <a class="stat link" href="#/library?lib=${lib.key}&missing=1" title="No PT-BR anywhere (inspected items only)"><span>Missing PT-BR</span><strong>${fmtInt(s.missing_pt_br)}</strong></a>
       <a class="stat link" href="#/library?lib=${lib.key}&extractable=1"><span>English extractable</span><strong>${fmtInt(s.extractable)}</strong></a>
-      <a class="stat link" href="#/library?lib=${lib.key}&not_inspected=1" title="Embedded subtitles not inspected or inspection failed">
+      <a class="stat link" href="#/library?lib=${lib.key}&discovery_incomplete=1" title="Embedded subtitles not inspected or inspection failed">
         <span>Discovery incomplete</span><strong data-stat="discovery_incomplete">${fmtInt(s.discovery_incomplete)}</strong></a>
     </div>
     <details class="external-categories"><summary class="small">External subtitle files (CLI categories)</summary>

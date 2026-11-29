@@ -287,6 +287,27 @@ export function planSummary(plan) {
       Plans are read-only previews; nothing has been changed yet.</p>`;
 }
 
+const VARIANT_TEXT = { sdh: "SDH", forced: "forced", commentary: "commentary" };
+
+/** One line of coverage evidence (fields from engine/coverage.py ``evaluate_item``). */
+export function evidenceText(ev) {
+  const language = ev.language || "conflicting language metadata";
+  const variant = VARIANT_TEXT[ev.variant] ? `, ${VARIANT_TEXT[ev.variant]}` : "";
+  if (ev.kind === "external") return `External file ${ev.file}: ${language}${variant}`;
+  if (ev.kind === "embedded") {
+    const title = ev.title ? ` “${ev.title}”` : "";
+    const tag = ev.raw_language_tag ? `tag ${ev.raw_language_tag}, ` : "";
+    const conflict = ev.conflict ? ` (${ev.conflict})` : "";
+    return `Embedded in ${ev.video}, stream #${ev.stream_index}${title}: ${language}${variant} `
+      + `[${tag}${ev.codec || "unknown codec"}]${conflict}`;
+  }
+  if (ev.kind === "probe") {
+    const what = ev.state === "error" ? "failed" : "not run yet";
+    return `Embedded subtitle discovery ${what} for ${ev.video}${ev.error ? `: ${ev.error}` : ""}`;
+  }
+  return String(ev.kind || "");
+}
+
 /** Existing subtitles found for a single-item translation plan. */
 function coverageDetails(plan) {
   if (plan.kind !== "translate") return "";
@@ -297,7 +318,7 @@ function coverageDetails(plan) {
   return html`<div class="coverage-summary" data-plan-coverage>
     <p><strong>Existing subtitle coverage:</strong> ${coverageBadge(coverage.status, coverage.reason)}
       <span class="small">${coverage.reason}</span></p>
-    ${evidence.length ? html`<ul class="small evidence-list">${evidence.map((ev) => html`<li>${ev.description}</li>`)}</ul>` : ""}
+    ${evidence.length ? html`<ul class="small evidence-list">${evidence.map((ev) => html`<li>${evidenceText(ev)}</li>`)}</ul>` : ""}
     ${(coverage.notes || []).map((n) => html`<p class="muted small">${n}</p>`)}
   </div>`;
 }

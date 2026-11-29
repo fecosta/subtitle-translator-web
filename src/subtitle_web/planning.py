@@ -521,6 +521,7 @@ class Planner:
                     state.videos[stem],
                     self.probe_cache,
                     allow_probe=probe_budget > 0 and cli.status == ScanStatus.TRANSLATE,
+                    max_fresh=probe_budget,
                 )
                 probe_budget -= probes.fresh
                 coverage = item_coverage(state, stem, probes)

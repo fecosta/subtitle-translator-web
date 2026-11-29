@@ -44,16 +44,20 @@ Matching ignores case and accents, and title markers must be whole words.
 | Evidence | Result |
 |---|---|
 | Tag `pt-BR`, `pt_BR`, `pob`, `ptbr` | PT-BR |
-| Title "Português (Brasil)", "Português Brasileiro", "Brazilian Portuguese", "Portuguese (Brazil)", "Portuguese (Brazilian)", "PT-BR", "pt_BR" | PT-BR |
+| Title "Português (Brasil)", "Português Brasileiro", "Brazilian Portuguese", "Portuguese (Brazil)", "Portuguese (Brazilian)", "PT-BR", "pt_BR", "PT BR", "pt.BR" | PT-BR |
 | Tag `por`/`pt` + a PT-BR title | PT-BR (the title refines the generic tag) |
 | Tag `por`/`pt`, title empty or just "Português" | Generic Portuguese |
-| Tag `pt-PT`, or a title naming Portugal / European Portuguese | European Portuguese (never PT-BR) |
+| Tag `pt-PT`, or a title naming Portugal / European Portuguese ("Português (PT)", but not "Português (pt_BR)") | European Portuguese (never PT-BR) |
 | Tag and title disagree (for example `eng` + "Português (Brasil)", or a title naming both variants) | Conflict: needs review |
 | "Brazil" alone in a title | Not evidence |
 
 **Variant** comes from the dispositions plus a bounded title match:
 
 - Forced: the `forced` disposition, or a title containing "Forced" or "Forçadas".
+  An explicitly negated marker ("Non-Forced", "Not Forced", "Unforced", "não
+  forçada") describes a regular track; the CLI's own rule ignores the
+  negation, so the web app re-derives the flag whenever the real dispositions
+  are known.
 - SDH: the `hearing_impaired` or `captions` disposition, or a title containing
   "SDH", "HI", "CC", "Hearing", "Deaf", "Surdos" or "Closed Captions" as a
   separate word. A track titled "SDH" counts even when `hearing_impaired=0`.
@@ -66,7 +70,16 @@ Matching ignores case and accents, and title markers must be whole words.
   conservative: a track may be treated as SDH, which never authorizes paid
   translation.
 - Commentary: the `comment` disposition, or a title containing "Commentary" or
-  "Comentários".
+  "Comentários" ("sem comentários" / "no commentary" is a regular track).
+- Unclear wording needs review. Examples:
+  - A forced or commentary word next to contradicting wording, such as
+    "Full (Forced)" or "Forced - not SDH".
+  - A probe cached by an earlier version whose CLI "forced" flag may come from
+    a negated title. **Discover embedded** resolves it.
+
+  The track is then treated like a language conflict: it is neither PT-BR
+  coverage nor a reason to translate, so the item is shown as *Needs review*
+  and paid translation is never authorized by a guess.
 
 Forced and commentary tracks never count as dialogue coverage. SDH tracks stay
 visible but need an explicit decision.
@@ -128,7 +141,7 @@ override.
 ### Batch translation
 
 Every selected item is evaluated with the cached probes. Items without a valid
-cached probe are probed during planning, up to `PLAN_PROBE_LIMIT` (25) per plan,
+cached probe are probed during planning, up to `PLAN_PROBE_LIMIT` (25) videos per plan,
 so a plan stays quick on large selections. Items beyond that limit are skipped
 as "discovery incomplete" with a warning to run **Discover embedded**. Skipped
 items carry their reason, add nothing to the estimate, and are counted in the
@@ -225,4 +238,5 @@ no-overwrite publication as English extraction, and makes no OpenAI calls.
 - Image-based PT-BR counts as coverage for playback but cannot be converted to
   SRT (no OCR).
 - Library batches still use the CLI pair (English → PT-BR). Coverage checks
-  apply to every PT-BR target (`pt-BR`, `pob`, `ptbr`).
+  apply to every PT-BR target spelling (`pt-BR`, `pt_BR`, `pob`, `ptbr`,
+  `por-BR`, `porbr`).

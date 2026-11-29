@@ -557,6 +557,11 @@ class Inventory:
         if params.get("not_inspected"):
             clauses.append("coverage_status = ?")
             args.append(Effective.NOT_INSPECTED)
+        if params.get("discovery_incomplete"):
+            # Not inspected or inspection failed: the dashboard's "Discovery incomplete".
+            pending = sorted(DISCOVERY_STATUSES)
+            clauses.append(f"coverage_status IN ({','.join('?' * len(pending))})")
+            args += pending
         if params.get("extract_ptbr"):
             clauses.append("coverage_action = ?")
             args.append(Action.EXTRACT_PT_BR)
@@ -661,13 +666,22 @@ class Inventory:
                 "AS ambiguous, "
                 "COALESCE(SUM(probe_status = 'error'), 0) AS probe_errors, "
                 "COALESCE(SUM(probe_status = 'not_probed'), 0) AS not_probed, "
-                "COALESCE(SUM(ptbr_external = 1), 0) AS ptbr_external, "
-                "COALESCE(SUM(ptbr_embedded = 1), 0) AS ptbr_embedded, "
-                "COALESCE(SUM(ptbr_external = 1 AND ptbr_embedded = 1), 0) AS ptbr_both, "
+                # The external/embedded split of "PT-BR available" (partial items,
+                # PT-BR in only some videos, are not available and not split).
+                "COALESCE(SUM(ptbr_external = 1 AND coverage_status = ?), 0) AS ptbr_external, "
+                "COALESCE(SUM(ptbr_embedded = 1 AND coverage_status = ?), 0) AS ptbr_embedded, "
+                "COALESCE(SUM(ptbr_external = 1 AND ptbr_embedded = 1 AND coverage_status = ?), 0) "
+                "AS ptbr_both, "
                 "COALESCE(SUM(generic_pt = 1), 0) AS generic_pt, "
                 "COALESCE(SUM(coverage_action = ?), 0) AS extract_ptbr "
                 "FROM media_items WHERE library_key = ?",
-                (Action.EXTRACT_PT_BR, library_key),
+                (
+                    Effective.PT_BR,
+                    Effective.PT_BR,
+                    Effective.PT_BR,
+                    Action.EXTRACT_PT_BR,
+                    library_key,
+                ),
             ).fetchone()
             effective_rows = conn.execute(
                 "SELECT coverage_status, COUNT(*) AS n FROM media_items WHERE library_key = ? "

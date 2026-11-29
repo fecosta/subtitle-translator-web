@@ -122,6 +122,10 @@ def test_full_workflow_in_the_browser(browser, tmp_path: Path) -> None:
         page.locator("[data-pick]").first.click()
         page.click("[data-preview]")
         expect(page.locator("[data-plan-coverage]")).to_contain_text("PT-BR available")
+        # The evidence lists the existing tracks and files (never blank lines).
+        evidence = page.locator("[data-plan-coverage] .evidence-list li")
+        expect(evidence.filter(has_text="Português (Brasil)")).to_contain_text("stream #")
+        assert all(text.strip() for text in evidence.all_inner_texts())
         expect(page.locator("[data-go]")).to_have_count(0)
         page.click("[data-override]")
         expect(page.locator("[data-go] input[name=override_ack]")).to_be_visible()

@@ -19,7 +19,7 @@ const QUICK_FILTERS = [
   ["translatable", "translatable", "Ready to translate", "English source and nothing Portuguese"],
   ["extract_ptbr", "extract_ptbr", "PT-BR extractable", "Embedded Brazilian Portuguese text track without an external file"],
   ["extractable", "extractable", "English extractable", "Embedded English text track eligible for extraction"],
-  ["not_inspected", "not_inspected", "Not inspected", "Embedded subtitles not inspected yet"],
+  ["discovery_incomplete", "discovery_incomplete", "Discovery incomplete", "Embedded subtitles not inspected yet, or inspection failed"],
   ["ambiguous", "ambiguous", "Ambiguous", "External subtitles match more than one video"],
   ["probe_error", "probe_error", "Probe errors", "Embedded subtitle inspection failed"],
 ];

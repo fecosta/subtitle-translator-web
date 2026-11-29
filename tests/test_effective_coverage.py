@@ -20,9 +20,14 @@ import pytest
 from subtranslate.coverage import _parse_embedded_stream
 
 import subtitle_web.planning as planning
-from subtitle_web.engine.coverage import normalize_track, override_allows, title_language
+from subtitle_web.engine.coverage import (
+    is_brazilian_target,
+    normalize_track,
+    override_allows,
+    title_language,
+)
 from subtitle_web.engine.decisions import PtBrSkipReason
-from subtitle_web.engine.library import disposition_of, embedded_to_dict
+from subtitle_web.engine.library import disposition_of, embedded_to_dict, probe_item_videos
 
 from .conftest import Api, make_client
 from .helpers import (
@@ -266,6 +271,129 @@ def test_legacy_probes_keep_the_cli_flag_until_rediscovery() -> None:
     # into disposition and title, so it is kept (blocks rather than allows).
     legacy = normalize_track(track("eng", "Hi-Res", dispositions=False))
     assert legacy["sdh"] and legacy["markers"] == ["SDH/HI/CC (CLI rules)"]
+
+
+NEGATED_BR_TITLES = [
+    "Português (Brasil) (Non-Forced)",
+    "Português (Brasil) Full / Not Forced",
+    "Português (Brasil) completa (não forçada)",
+    "Português (Brasil) - sem comentários",
+    "Portuguese (Brazil) Unforced",
+]
+
+
+@pytest.mark.parametrize("title", NEGATED_BR_TITLES)
+def test_negated_forced_or_commentary_titles_are_regular_tracks(title: str) -> None:
+    normalized = normalize_track(track("por", title))
+    assert normalized["language"] == "pt-BR" and normalized["conflict"] is None, title
+    assert normalized["variant"] == "standard", (title, normalized["markers"])
+    english = normalize_track(track("eng", "English (Non-Forced)"))
+    assert english["variant"] == "standard" and english["language"] == "en"
+
+
+@pytest.mark.parametrize(
+    "title", ["Portuguese (Brazil) [Forced]", "Português (Brasil) Forçadas", "Forced"]
+)
+def test_genuinely_forced_titles_stay_forced(title: str) -> None:
+    normalized = normalize_track(track("por", title))
+    assert normalized["variant"] == "forced" and normalized["conflict"] is None, title
+
+
+@pytest.mark.parametrize(
+    "title", ["Português (Brasil) Full (Forced)", "Português (Brasil) Forced - not SDH"]
+)
+def test_contradictory_specialized_wording_requires_review(title: str) -> None:
+    normalized = normalize_track(track("por", title))
+    assert normalized["language"] is None and normalized["conflict_involves_portuguese"], title
+
+
+def test_legacy_negated_forced_flag_requires_review() -> None:
+    # Cached before dispositions were recorded: the CLI's "forced" flag may be its
+    # title rule (which ignores negation) or the real disposition; never guess.
+    legacy = normalize_track(track("por", "Português (Brasil) Non-Forced", dispositions=False))
+    assert legacy["language"] is None and legacy["conflict_involves_portuguese"]
+    # A plain title with the CLI flag set came from the disposition.
+    flagged = normalize_track(track("por", BR_TITLE, forced=True, dispositions=False))
+    assert flagged["variant"] == "forced" and flagged["conflict"] is None
+
+
+def test_negated_titles_never_authorize_paid_translation(
+    media: Path, api: Api, fake_openai: FakeOpenAI
+) -> None:
+    for number, title in enumerate(NEGATED_BR_TITLES):
+        movie(
+            media, f"Negated{number}", [stream(2, "subrip", "por", title=title)], subs=(".en.srt",)
+        )
+    movie(
+        media,
+        "Unclear",
+        [stream(2, "subrip", "por", title="Português (Brasil) Full (Forced)")],
+        subs=(".en.srt",),
+    )
+    scan_all(api)
+    for number in range(len(NEGATED_BR_TITLES)):
+        item = find(api, f"Negated{number}")
+        assert item["coverage_status"] == "PT_BR" and item["translate_status"] == "SKIP", item
+    unclear = find(api, "Unclear")
+    assert unclear["coverage_status"] == "AMBIGUOUS" and unclear["translate_status"] == "SKIP"
+    batch = plan_batch(api)
+    assert batch["totals"]["eligible"] == 0 and batch["totals"]["est_cost_usd"] == 0
+    single = plan_single(api, library_source(subtitle(api, "Negated0")))
+    assert not single["executable"] and single["override_available"]
+    assert fake_openai.calls == []
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Português (pt_BR)",
+        "Portuguese (PT BR)",
+        "Portuguese PT.BR",
+        "Português (PT_BR) SDH",
+        "Português pt br",
+    ],
+)
+def test_separated_pt_br_titles_are_brazilian_not_conflicting(title: str) -> None:
+    assert title_language(title) == ("pt-BR", None), title
+    for tag in ("por", "pob", "pt-BR"):
+        assert normalize_track(track(tag, title))["language"] == "pt-BR", (tag, title)
+
+
+@pytest.mark.parametrize(
+    "title", ["Português (PT)", "Portuguese - PT", "Português (Portugal)", "Portuguese pt-PT"]
+)
+def test_european_titles_stay_european(title: str) -> None:
+    assert title_language(title) == ("pt-PT", None), title
+
+
+def test_every_brazilian_target_spelling_gets_the_coverage_policy(media: Path, api: Api) -> None:
+    for tag in ("pt-BR", "pt_BR", "PT-BR", "pob", "ptbr", "por-BR", "porbr"):
+        assert is_brazilian_target(tag), tag
+    for tag in ("pt", "por", "pt-PT", "en", "es", "", None):
+        assert not is_brazilian_target(tag), tag
+    movie(media, "Target", [stream(2, "subrip", "por", title=BR_TITLE)], subs=(".en.srt",))
+    scan_all(api)
+    plan = plan_single(api, library_source(subtitle(api, "Target")), target_lang="por-BR")
+    assert not plan["executable"]
+    assert plan["entries"][0]["coverage"]["status"] == "PT_BR"
+
+
+def test_probe_budget_is_enforced_per_video(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from subtitle_web.engine import library
+
+    calls: list[str] = []
+
+    def prober(video: Path) -> tuple[list, None, dict]:
+        calls.append(video.name)
+        return [], None, {}
+
+    monkeypatch.setattr(library, "probe_subtitle_streams", prober)
+    videos = [fake_video(tmp_path / f"Video{n}.mkv") for n in range(3)]
+    probes = probe_item_videos(videos, None, max_fresh=1)
+    assert calls == ["Video0.mkv"] and probes.fresh == 1 and probes.not_probed
+    assert [probes.states[v.name]["state"] for v in videos] == ["ok", "not_probed", "not_probed"]
 
 
 def test_forced_and_commentary_from_dispositions_and_titles() -> None:
@@ -547,6 +675,9 @@ def test_failed_ffprobe_never_authorizes_paid_translation(
     scan_all(api)
     item = find(api, "Broken")
     assert item["coverage_status"] == "PROBE_FAILED" and item["coverage_action"] == "refresh"
+    # The dashboard's "Discovery incomplete" count and its link agree.
+    assert summary(api)["discovery_incomplete"] == 1
+    assert names(listing(api, discovery_incomplete=True)) == {"Broken"}
     assert item["translate_status"] == "SKIP"
     batch = plan_batch(api)
     assert batch["totals"]["eligible"] == 0 and batch["totals"]["discovery"] == 1
@@ -572,6 +703,7 @@ def test_unprobed_media_requires_discovery(
     assert no_source["translate_reason"] == "No recognized English subtitle"
     assert names(listing(api, not_inspected=True)) == {"Unprobed", "NoSource"}
     assert summary(api)["discovery_incomplete"] == 2
+    assert names(listing(api, discovery_incomplete=True)) == {"Unprobed", "NoSource"}
 
     # Beyond the per-plan probe budget, items are skipped instead of probed in-request.
     monkeypatch.setattr(planning, "PLAN_PROBE_LIMIT", 0)
@@ -645,6 +777,9 @@ def test_multiple_videos_are_evaluated_individually(media: Path, api: Api) -> No
     videos = {v["video"]: v for v in detail(api, item)["coverage"]["videos"]}
     assert videos["Multi.mkv"]["pt_br"] == "embedded" and videos["Multi.mp4"]["pt_br"] is None
     assert find(api, "MultiFull")["coverage_status"] == "PT_BR"
+    counts = summary(api)
+    assert counts["ptbr_effective"] == 1 and counts["ptbr_embedded"] == 1
+    assert counts["ptbr_external"] == 0 and counts["ptbr_both"] == 0
 
 
 def test_contradictory_metadata_requires_review_and_blocks_english_extraction(
