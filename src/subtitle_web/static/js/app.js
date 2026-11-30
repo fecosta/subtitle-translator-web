@@ -201,11 +201,21 @@ function showShell() {
     if (ev.key === "Escape" && $(".shell.nav-open") && !document.querySelector("dialog[open]")) setDrawer(false);
   };
   document.addEventListener("keydown", onKey);
+  // Widening past the drawer breakpoint hides the drawer's controls: close it.
+  const wide = window.matchMedia("(min-width: 901px)");
+  const onWide = (ev) => {
+    if (ev.matches && $(".shell.nav-open")) setDrawer(false);
+  };
+  wide.addEventListener("change", onWide);
   shellOffs = [
     () => document.removeEventListener("keydown", onKey),
+    () => wide.removeEventListener("change", onWide),
     on(app, "click", "[data-theme-choice]", (_ev, el) => {
+      const hadFocus = el === document.activeElement;
       applyTheme(el.dataset.themeChoice);
       setHTML($("[data-theme-slot]"), themeMenu());
+      // The re-render replaced the focused item: keep keyboard focus on the new trigger.
+      if (hadFocus) $("[data-theme-slot] [data-menu-trigger]")?.focus();
     }),
     on(app, "click", "[data-logout]", async () => {
       try {

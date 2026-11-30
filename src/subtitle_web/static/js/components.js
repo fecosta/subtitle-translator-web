@@ -492,8 +492,14 @@ export function initMenus() {
 
 // ======================================================================= toasts
 
+/** Toasts show in the topmost open dialog (dialogs sit in the top layer), else on the page. */
+function toastRegion() {
+  const dialogs = document.querySelectorAll("dialog[open]");
+  return dialogs[dialogs.length - 1]?.querySelector(":scope > [data-toasts]") || $("#toasts");
+}
+
 export function toast(message, tone = "info") {
-  const region = $("#toasts");
+  const region = toastRegion();
   const node = document.createElement("div");
   node.className = `toast toast-${tone}`;
   node.setAttribute("role", tone === "danger" ? "alert" : "status");
@@ -526,7 +532,8 @@ export function openModal({ title, subtitle = "", body, wide = false, tabs = "",
       <button type="button" class="btn btn-ghost btn-icon btn-sm" data-close aria-label="Close ${label || "dialog"}">${icon("x")}</button></header>
       ${tabs ? html`<div class="modal-tabs">${tabs}</div>` : ""}
       <div class="modal-body"></div>
-      ${footer ? html`<footer class="modal-footer">${footer}</footer>` : ""}`);
+      ${footer ? html`<footer class="modal-footer">${footer}</footer>` : ""}
+      <div class="toasts" data-toasts aria-live="polite"></div>`);
   const content = dialog.querySelector(".modal-body");
   if (body) setHTML(content, body);
   document.body.appendChild(dialog);
@@ -534,7 +541,10 @@ export function openModal({ title, subtitle = "", body, wide = false, tabs = "",
     if (dialog.open) dialog.close();
   };
   dialog.addEventListener("close", () => {
+    // Toasts still showing move to the dialog below, or to the page.
+    const pending = [...dialog.querySelectorAll(":scope > [data-toasts] > .toast")];
     dialog.remove();
+    if (pending.length) toastRegion().append(...pending);
     if (onClose) onClose();
     // Focus goes back to the opener (a no-op if it sits under another open dialog).
     if (opener && opener.isConnected && typeof opener.focus === "function") opener.focus({ preventScroll: true });

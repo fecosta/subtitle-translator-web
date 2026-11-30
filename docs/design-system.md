@@ -121,6 +121,9 @@ controls live in the sidebar footer menu and in Settings → General.
   allowance shows it before confirmation, using `PLAN_COST` badges (*No cost*,
   *Uses OpenSubtitles allowance*, *Paid · OpenAI*). Estimates are always
   labelled as estimates, and an unknown or stale allowance is shown as such.
+- **Toasts** appear in the topmost open dialog (dialogs sit in the browser's top
+  layer); toasts still showing when a dialog closes move to the dialog below or
+  to the page.
 - **States**: loading (`loadingState`, or `.is-loading` dimming on refresh),
   empty (`emptyState` with a next step), and error (`errorBox` with a *Retry*
   where it helps). Provider errors map to distinct titles (authentication,
@@ -141,8 +144,8 @@ controls live in the sidebar footer menu and in Settings → General.
 
 | Width | Change |
 |---|---|
-| ≤1180px | Translate becomes a single column; the dashboard activity and services row stacks |
-| ≤900px | The sidebar becomes a drawer; the rail state is ignored |
+| ≤1180px | Translate becomes a single column; the dashboard activity and services row stacks; with the full sidebar, the library hides its Subtitles column (with the rail, only up to 1000px) |
+| ≤900px | The sidebar becomes a drawer; the rail state is ignored; the library still hides its Subtitles column down to 641px (the row menu and details dialog carry the same information) |
 | ≤640px | Dialogs go full screen; `.table-cards` tables become cards; KPIs show 2×2; page actions wrap |
 
 ## Visual checks

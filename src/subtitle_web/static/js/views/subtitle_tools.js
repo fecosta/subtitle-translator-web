@@ -246,7 +246,9 @@ export async function findSubtitlesDialog(item, { language, onStarted } = {}) {
 
 /** Pick one candidate for an item (used to revise a batch download plan). */
 async function chooseCandidate(item, language) {
+  const page = pageToken();
   const data = await api.get("/api/provider/search", { item_id: item, language });
+  if (page.stale()) return null; // navigated away while loading: open nothing
   return new Promise((resolve) => {
     let chosen = null;
     const modal = openModal({

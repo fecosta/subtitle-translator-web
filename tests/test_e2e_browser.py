@@ -401,11 +401,16 @@ def test_v1_2_shell_themes_settings_and_mobile_navigation(browser, tmp_path: Pat
             )
             expect(page.locator("main h1")).to_have_text(label)
 
-        # Collapsing the sidebar is remembered across reloads.
+        # Collapsing the sidebar is remembered across reloads. Only the control for the
+        # current state shows; the drawer's close button never shows on desktop.
+        expect(page.locator(".sidebar-expand")).to_be_hidden()
+        expect(page.locator("button.sidebar-close")).to_be_hidden()
         page.click(".sidebar-collapse")
         expect(page.locator(".shell")).to_have_class(re.compile("is-collapsed"))
         page.reload()
         expect(page.locator(".shell")).to_have_class(re.compile("is-collapsed"))
+        expect(page.locator(".sidebar-collapse")).to_be_hidden()
+        expect(page.locator("button.sidebar-close")).to_be_hidden()
         page.click(".sidebar-expand")
         expect(page.locator(".shell")).not_to_have_class(re.compile("is-collapsed"))
 

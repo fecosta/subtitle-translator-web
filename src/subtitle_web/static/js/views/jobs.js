@@ -324,7 +324,8 @@ async function detailView(root, jobId, ctx) {
       await api.post(`/api/jobs/${jobId}/${action}`, body);
       toast(`${action[0].toUpperCase() + action.slice(1)} requested`, "success");
     } catch (error) {
-      if (error.status === 409 && /acknowledg/i.test(error.message)) {
+      // After leaving the job page the acknowledgement dialog is not opened; the error shows as a toast.
+      if (error.status === 409 && /acknowledg/i.test(error.message) && !stopped) {
         ackDialog(action);
         return;
       }

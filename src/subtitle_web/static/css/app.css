@@ -230,14 +230,15 @@ details > summary { cursor: pointer; }
 .shell.is-collapsed .sidebar-head { padding: 0; justify-content: center; flex-direction: column; gap: 0; }
 .shell.is-collapsed .sidebar-head .brand { flex: 0; }
 .shell.is-collapsed .sidebar-collapse { display: none; }
-.shell.is-collapsed .nav { padding: var(--sp-3) 10px; }
+/* visible overflow so the rail's tooltips are not clipped at the sidebar edge */
+.shell.is-collapsed .nav { padding: var(--sp-3) 10px; overflow: visible; }
 .shell.is-collapsed .nav-link { justify-content: center; padding: 0; }
 .shell.is-collapsed .nav-count { position: absolute; top: 2px; right: 2px; min-width: 16px; height: 16px; padding: 0 4px; font-size: 10px; }
 .shell.is-collapsed .sys-status { justify-content: center; padding: 8px 0; }
 .shell.is-collapsed .user-row { flex-direction: column; }
 .shell.is-collapsed .sidebar-foot { padding: var(--sp-3) 10px; }
-.sidebar-expand { display: none; }
-.sidebar-close { display: none; }
+/* .sidebar raises specificity above the later .btn { display: inline-flex } */
+.sidebar .sidebar-expand, .sidebar .sidebar-close { display: none; }
 .shell.is-collapsed .sidebar-expand { display: inline-flex; }
 
 /* CSS tooltips for icon-only controls (the accessible name stays in the markup) */
@@ -886,7 +887,8 @@ dialog.modal[open] ~ dialog.modal[open]::backdrop { background: rgb(0 0 0 / 22%)
   .shell.is-collapsed .nav-count { position: static; }
   .shell.is-collapsed .sys-status { justify-content: flex-start; padding: 6px 10px; }
   .shell .nav-link[data-tip]::after, .shell .sys-status[data-tip]::after { display: none; }
-  .sidebar-collapse, .shell.is-collapsed .sidebar-expand { display: none !important; }
+  .shell.is-collapsed .nav { overflow-y: auto; }
+  .sidebar-collapse, .sidebar-expand { display: none !important; }
   .sidebar-close { display: inline-flex !important; }
   .topbar { padding: 0 var(--sp-4); gap: var(--sp-2); }
   .topbar .menu-btn { display: inline-flex; }
@@ -904,6 +906,16 @@ dialog.modal[open] ~ dialog.modal[open]::backdrop { background: rgb(0 0 0 / 22%)
 @media (min-width: 641px) and (max-width: 900px) {
   .library-table th:nth-child(4), .library-table td:nth-child(4) { display: none; }
   .library-table td:nth-child(2) { min-width: 270px; }
+}
+/* The same while a sidebar narrows the content: up to 1180px with the full sidebar,
+   up to 1000px with the rail. */
+@media (min-width: 901px) and (max-width: 1180px) {
+  .shell:not(.is-collapsed) .library-table th:nth-child(4), .shell:not(.is-collapsed) .library-table td:nth-child(4) { display: none; }
+  .shell:not(.is-collapsed) .library-table td:nth-child(2) { min-width: 150px; }
+  .shell:not(.is-collapsed) .library-table td:nth-child(3) { min-width: 140px; }
+}
+@media (min-width: 901px) and (max-width: 1000px) {
+  .shell.is-collapsed .library-table th:nth-child(4), .shell.is-collapsed .library-table td:nth-child(4) { display: none; }
 }
 
 @media (max-width: 640px) {
