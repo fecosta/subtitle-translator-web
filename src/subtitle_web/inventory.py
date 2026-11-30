@@ -543,7 +543,7 @@ class Inventory:
         item, _ = self._build_item(root, state, stem, probe=probe, reprobe=reprobe)
         with self.db.transaction() as conn:
             row = conn.execute(
-                "SELECT scan_id FROM media_items WHERE library_key = ? AND item_key = ?",
+                "SELECT id, scan_id FROM media_items WHERE library_key = ? AND item_key = ?",
                 (library_key, item_key),
             ).fetchone()
             if row is None:
@@ -552,7 +552,8 @@ class Inventory:
                 "DELETE FROM media_items WHERE library_key = ? AND item_key = ?",
                 (library_key, item_key),
             )
-            _insert_item(conn, library_key, item, row["scan_id"], time.time())
+            # Same row id: open detail views and selections stay valid after a refresh.
+            _insert_item(conn, library_key, item, row["scan_id"], time.time(), item_id=row["id"])
         return True
 
     def item_by_key(self, library_key: str, item_key: str) -> dict[str, Any] | None:
@@ -942,16 +943,23 @@ def _coverage_columns(coverage: dict[str, Any]) -> tuple[Any, ...]:
 
 
 def _insert_item(
-    conn: Any, library_key: str, item: dict[str, Any], scan_id: int, now: float
+    conn: Any,
+    library_key: str,
+    item: dict[str, Any],
+    scan_id: int,
+    now: float,
+    *,
+    item_id: int | None = None,
 ) -> None:
     conn.execute(
-        "INSERT INTO media_items(library_key, item_key, kind, rel_dir, display_name, title, "
+        "INSERT INTO media_items(id, library_key, item_key, kind, rel_dir, display_name, title, "
         "show_name, season, episode, episode_code, video_files_json, category, ambiguous_json, "
         "external_json, embedded_json, probe_status, probe_error, probed_at, eligible_tracks, "
         "translate_status, translate_reason, extract_status, extract_reason, scan_id, "
         "updated_at, coverage_status, coverage_action, ptbr_external, ptbr_embedded, generic_pt, "
-        "coverage_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "coverage_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
+            item_id,
             library_key,
             item["item_key"],
             item["kind"],

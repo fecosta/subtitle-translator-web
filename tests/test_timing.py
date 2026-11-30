@@ -337,3 +337,20 @@ def test_data_backup_archive_includes_subtitle_backups(
         names = tar.getnames()
     assert "app.db" in names
     assert f"subtitle-backups/{backup['backup_id']}.srt" in names
+
+
+def test_item_id_is_stable_after_the_inventory_refresh(
+    api: Any, subtitle: Path, media: Path
+) -> None:
+    # More items after the adjusted one: a re-inserted row would get a new id.
+    for name in ("Later (2021)", "Last (2022)"):
+        fake_video(media / "movies" / name / f"{name.split()[0]}.mkv")
+    api.scan("library")
+    items = api.get("/api/library/items", params={"library": "movies", "sort": "path"}).json()
+    item = next(i for i in items["items"] if i["title"].startswith("Clip"))
+    assert item["id"] < max(i["id"] for i in items["items"])
+    api.confirm(_timing_plan(api, item["id"], 1000))
+    api.run_jobs()
+    history = api.get(f"/api/library/items/{item['id']}/subtitle-history")
+    assert history.status_code == 200 and len(history.json()["backups"]) == 1
+    assert api.get(f"/api/library/items/{item['id']}").json()["item_key"] == item["item_key"]
