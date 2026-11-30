@@ -67,10 +67,35 @@ export function on(root, event, selector, handler) {
 
 export function debounce(fn, wait = 250) {
   let timer = null;
-  return (...args) => {
+  const debounced = (...args) => {
     clearTimeout(timer);
     timer = setTimeout(() => fn(...args), wait);
   };
+  debounced.cancel = () => clearTimeout(timer);
+  return debounced;
+}
+
+/**
+ * Re-render `root` (polling refreshes) without losing keyboard focus: the element
+ * that had focus is found again by id, or by all of its data-* attributes and href.
+ * Focus is restored only when exactly one element matches, never to a look-alike.
+ */
+export function rerender(root, markup) {
+  const active = document.activeElement;
+  let selector = null;
+  if (active && active !== document.body && root.contains(active)) {
+    if (active.id) selector = `#${CSS.escape(active.id)}`;
+    else {
+      const keys = [...active.attributes].filter((a) => a.name.startsWith("data-") || a.name === "href");
+      if (keys.length) {
+        selector = active.tagName.toLowerCase() + keys.map((a) => `[${a.name}="${CSS.escape(a.value)}"]`).join("");
+      }
+    }
+  }
+  setHTML(root, markup);
+  if (!selector) return;
+  const matches = root.querySelectorAll(selector);
+  if (matches.length === 1) matches[0].focus({ preventScroll: true });
 }
 
 export function randomKey() {

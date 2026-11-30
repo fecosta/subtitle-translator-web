@@ -276,6 +276,35 @@ Then in the browser (MacBook):
     separate authorization.
 16. Rollback: step 18.
 
+## 14c. Update to v1.2 (interface redesign)
+
+v1.2 changes the frontend only, plus one display field in the stored
+OpenSubtitles search view. There are no database changes, no new settings,
+secrets or environment variables, and no compose changes. Follow steps 1–5
+and 7–10 of 14b (backup, `:previous` tag, rebuild, health). Skip step 6.
+
+Static files are served with `Cache-Control: no-cache`, so an ordinary reload
+picks up the new interface. If a tab still shows the old layout, do a hard
+reload (⌘⇧R). Theme and sidebar preferences are stored per browser, so the
+first visit uses the system theme.
+
+Then in the browser:
+
+1. **Navigation**: the sidebar shows Workspace / Management. Collapse it to
+   the rail, reload, and it stays collapsed. Switch Light / Dark / System
+   from the sidebar footer.
+2. **Dashboard**: the effective PT-BR count and percentage match v1.1. The
+   recommended-action links open the library with that filter.
+3. **Library**: TV → show → season. The URL keeps `show` and `season`.
+   Active filter chips can be removed. Select two rows, then change a
+   filter: the selection is cleared.
+4. **Media details**: a known item with embedded PT-BR shows *PT-BR
+   available*, with generic Portuguese listed separately. *Find subtitles*
+   says "not searched yet" and does not search on its own.
+5. **Settings**: opening any tab makes no provider request. *Test
+   connection* is only on the OpenSubtitles tab.
+6. Rollback: step 18 (`:previous`). Nothing in the data needs restoring.
+
 ## 15. Back up application data
 
 `subtitle-web backup` takes a consistent online snapshot: it uses the SQLite

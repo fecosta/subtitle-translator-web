@@ -88,6 +88,8 @@ def test_full_workflow_in_the_browser(browser, tmp_path: Path) -> None:
 
         # Inspect coverage with a filter.
         page.goto(f"{url}/#/library?lib=movies")
+        # External-file categories live in the advanced Filters panel (v1.2).
+        page.click("[data-filters-toggle]")
         page.click("[data-cat=HAS_EN_ONLY]")
         expect(page.locator("table.table tbody tr")).to_have_count(4)
         page.click("[data-cat=HAS_EN_ONLY]")
@@ -158,6 +160,7 @@ def test_full_workflow_in_the_browser(browser, tmp_path: Path) -> None:
         # Inspect embedded tracks, preview and run an extraction.
         page.goto(f"{url}/#/library?lib=movies")
         page.get_by_role("button", name=re.compile("Real Embedded")).click()
+        page.click("dialog [data-detail-tab=embedded]")
         expect(page.locator("dialog").get_by_text("selected", exact=True)).to_be_visible()
         page.click("dialog [data-plan-extract]")
         page.check("dialog [data-confirm] input[name=ack]")
@@ -335,6 +338,7 @@ def test_v1_1_season_scope_provider_and_timing(browser, tmp_path: Path) -> None:
         original = downloaded.read_bytes()
         page.goto(f"{url}/#/library?lib=tv&show=Parks%20and%20Recreation&season=5")
         page.get_by_role("button", name=re.compile("S05E02")).click()
+        page.click("dialog [data-detail-tab=external]")
         page.click(f"dialog [data-timing-file='{downloaded.name}']")
         page.click("dialog [data-step='1000']")
         page.click("dialog [data-step='500']")
@@ -350,7 +354,7 @@ def test_v1_1_season_scope_provider_and_timing(browser, tmp_path: Path) -> None:
 
         page.goto(f"{url}/#/library?lib=tv&show=Parks%20and%20Recreation&season=5")
         page.get_by_role("button", name=re.compile("S05E02")).click()
-        page.click("dialog [data-history]")
+        page.click("dialog [data-detail-tab=history]")
         page.locator("dialog [data-restore]").first.click()
         _confirm(page)
         assert downloaded.read_bytes() == original
@@ -358,12 +362,116 @@ def test_v1_1_season_scope_provider_and_timing(browser, tmp_path: Path) -> None:
         # Jobs can be filtered by category; settings never expose credentials.
         page.goto(f"{url}/#/jobs?filter=all&category=local_write")
         expect(page.locator(".job-row")).to_have_count(2)
-        page.goto(f"{url}/#/settings")
+        page.goto(f"{url}/#/settings?tab=opensubtitles")
         page.click("[data-provider-test]")
         expect(page.locator("[data-allowance]")).to_contain_text("17")
         content = page.content()
         for secret in (FAKE_KEY, FAKE_PASSWORD, FAKE_TOKEN):
             assert secret not in content
+        assert errors == []
+    finally:
+        server.stop()
+
+
+def test_v1_2_shell_themes_settings_and_mobile_navigation(browser, tmp_path: Path) -> None:
+    """Grouped navigation, sidebar rail, theme preference, settings tabs and the mobile drawer."""
+    config = with_fake_provider(build_environment(tmp_path, real_video=False))
+    provider = FakeOpenSubtitles(results=parks_results())
+    server = ServerThread(config, slow_fake(0.0), _free_port(), provider).start()
+    errors: list[str] = []
+    try:
+        context = browser.new_context(viewport={"width": 1280, "height": 900})
+        page = context.new_page()
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        url = server.url
+        _sign_in(page, url)
+
+        # Every primary page is reachable from the grouped sidebar.
+        for label, route in (
+            ("Library", "library"),
+            ("Translate", "translate"),
+            ("Jobs", "jobs"),
+            ("Settings", "settings"),
+            ("Dashboard", ""),
+        ):
+            page.click(f".sidebar .nav-link:has-text('{label}')")
+            page.wait_for_url(re.compile(rf"#/{route}"))
+            expect(page.locator(f".nav-link[data-route={route or 'dashboard'}]")).to_have_attribute(
+                "aria-current", "page"
+            )
+            expect(page.locator("main h1")).to_have_text(label)
+
+        # Collapsing the sidebar is remembered across reloads. Only the control for the
+        # current state shows; the drawer's close button never shows on desktop.
+        expect(page.locator(".sidebar-expand")).to_be_hidden()
+        expect(page.locator("button.sidebar-close")).to_be_hidden()
+        page.click(".sidebar-collapse")
+        expect(page.locator(".shell")).to_have_class(re.compile("is-collapsed"))
+        page.reload()
+        expect(page.locator(".shell")).to_have_class(re.compile("is-collapsed"))
+        expect(page.locator(".sidebar-collapse")).to_be_hidden()
+        expect(page.locator("button.sidebar-close")).to_be_hidden()
+        page.click(".sidebar-expand")
+        expect(page.locator(".shell")).not_to_have_class(re.compile("is-collapsed"))
+
+        # Theme: Dark and Light are explicit and remembered; System follows the OS.
+        html_root = page.locator("html")
+        for choice in ("dark", "light", "system"):
+            page.click("[data-theme-menu]")
+            page.click(f"[data-theme-choice={choice}]")
+            if choice == "system":
+                expect(html_root).not_to_have_attribute("data-theme", re.compile("."))
+            else:
+                expect(html_root).to_have_attribute("data-theme", choice)
+        page.click("[data-theme-menu]")
+        page.click("[data-theme-choice=dark]")
+        page.reload()
+        expect(html_root).to_have_attribute("data-theme", "dark")
+
+        # Settings: tabs deep-link, unsaved changes are flagged and saves persist.
+        page.goto(f"{url}/#/settings")
+        expect(page.locator("[role=tab]")).to_have_count(5)
+        page.click("#settings-tab-translation")
+        page.wait_for_url(re.compile(r"tab=translation"))
+        page.fill("#s-batch", "25")
+        expect(page.locator("[data-defaults] [data-unsaved]")).to_be_visible()
+        expect(page.locator("#settings-tab-translation")).to_have_class(re.compile("has-unsaved"))
+        page.click("[data-defaults] button[type=reset]")
+        expect(page.locator("[data-defaults] [data-unsaved]")).to_be_hidden()
+        page.click("#settings-tab-general")
+        page.fill("#s-page", "25")
+        page.click("[data-general] button[type=submit]")
+        expect(page.locator(".toast").first).to_be_visible()
+        page.reload()
+        expect(page.locator("#s-page")).to_have_value("25")
+        page.goto(f"{url}/#/settings?tab=opensubtitles")
+        expect(page.locator("#settings-panel-opensubtitles")).to_be_visible()
+
+        # Jobs: summary tiles and category filters are URL state.
+        page.goto(f"{url}/#/jobs")
+        expect(page.locator("[data-count=all]")).to_have_text(re.compile(r"\d+"))
+        page.select_option("[data-job-category]", "read_only")
+        page.wait_for_url(re.compile(r"category=read_only"))
+
+        # Opening the dashboard, settings and jobs never contacts OpenSubtitles.
+        assert provider.calls == []
+
+        # Mobile: the drawer opens, closes with Escape and on navigation.
+        mobile = browser.new_context(viewport={"width": 390, "height": 844}).new_page()
+        mobile.on("pageerror", lambda e: errors.append(str(e)))
+        _sign_in(mobile, url)
+        expect(mobile.locator(".sidebar")).not_to_be_in_viewport()
+        mobile.click("[data-nav-open]")
+        expect(mobile.locator(".sidebar")).to_be_in_viewport()
+        expect(mobile.locator("[data-nav-open]")).to_have_attribute("aria-expanded", "true")
+        mobile.keyboard.press("Escape")
+        expect(mobile.locator(".sidebar")).not_to_be_in_viewport()
+        expect(mobile.locator("[data-nav-open]")).to_be_focused()
+        mobile.click("[data-nav-open]")
+        mobile.click(".sidebar .nav-link:has-text('Jobs')")
+        mobile.wait_for_url(re.compile(r"#/jobs"))
+        expect(mobile.locator(".sidebar")).not_to_be_in_viewport()
+        expect(mobile.locator("[data-nav-open]")).to_have_attribute("aria-expanded", "false")
         assert errors == []
     finally:
         server.stop()

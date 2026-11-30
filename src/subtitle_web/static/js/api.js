@@ -49,7 +49,15 @@ export async function request(path, { method = "GET", body, form, params, signal
     throw new ApiError(0, "The server could not be reached. Check the network or Tailscale connection.");
   }
   const type = response.headers.get("content-type") || "";
-  const data = type.includes("application/json") ? await response.json().catch(() => null) : await response.text();
+  // A request cancelled while its body is read must reject as aborted, never resolve
+  // to null: callers treat a resolved value as the current, complete response.
+  const data = type.includes("application/json")
+    ? await response.json().catch((error) => {
+      if (error.name === "AbortError" || signal?.aborted) throw error;
+      return null;
+    })
+    : await response.text();
+  if (signal?.aborted) throw new DOMException("The request was aborted.", "AbortError");
   if (response.status === 401 && !path.endsWith("/login")) {
     unauthorizedHandler();
   }

@@ -7,10 +7,13 @@ extraction and provider downloads still never overwrite anything.
 
 ## Using it
 
-1. Library → open an item → **External subtitles** → **Adjust timing…** (shown
-   for `.srt` files associated with the video).
+1. Library → open an item → **External subtitles** tab → **Adjust timing…**
+   (shown for `.srt` files associated with the video). The row menu (⋯) in the
+   library table opens the same tabs directly.
 2. Enter an offset in milliseconds or use the quick buttons (−1 s, −500 ms,
-   −100 ms, +100 ms, +500 ms, +1 s). **Reset** returns to zero.
+   −100 ms, +100 ms, +500 ms, +1 s). **Reset** returns to zero. The line under
+   the input states the direction in words: positive = subtitles appear
+   *later* (use when they show before the speech), negative = *earlier*.
 3. The preview is read-only. It shows the first entries and every boundary case
    side by side (original and adjusted), with warnings. Nothing is written.
 4. Optional: **Download adjusted copy** returns the shifted file to the browser
@@ -118,8 +121,8 @@ works, because it never touches the library.
 
 ## Restore
 
-Library → item → **backup(s) and timing history…** lists operations and
-backups. Each backup can be downloaded or restored:
+Library → item → **History** tab (or **History** from the external subtitle
+row, or the row menu) lists backups and operations. Each backup can be downloaded or restored:
 
 - **Restore…** builds a plan. It checks the backup's stored hash, reads the
   current subtitle (or notes that it is missing) and refuses when the content

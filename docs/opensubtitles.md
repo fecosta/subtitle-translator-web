@@ -127,14 +127,26 @@ if needed.
 
 ## Individual workflow
 
-Library → item → **Find subtitles…**: choose the language, optionally refine
-(title, year, season/episode, moviehash on or off), then search. Searching
-never downloads and uses no allowance. Results are stored for the configured
-TTL.
+Library → item → **Find subtitles** tab (or *Find subtitles* in the row menu):
+choose the language, optionally open *Refine search* (title, year,
+season/episode, moviehash on or off), then search. Opening the tab never
+searches; it shows the stored result or *Not searched yet*. Searching never
+downloads and uses no allowance. Results are stored for the configured TTL.
 
-- **Download…** plans a download next to the video. The plan shows the output
-  name and the allowance, then needs confirmation.
-- **Save copy…** keeps the file in application storage for a browser download
+The tab distinguishes *not configured*, *not searched*, *searching*, a
+recommended match, several close candidates, *no results*, and failures. A
+failed search keeps its reason (authentication, rate limit, quota,
+unavailable) so it is shown after a reload as well. Results are a table with
+the match class, the evidence (✓ / ⚠ lines), flags, downloads and upload
+date. The recommended candidate is highlighted, and ineligible results are
+collapsed under *N result(s) not eligible*. The allowance is shown with its
+age ("reported 3 h ago") or as *unknown* when the provider has not reported
+it yet.
+
+- **Download…** plans a download next to the video. The plan (step 1) shows the
+  output name, the allowance remaining and the downloads it will use, then
+  needs an explicit confirmation (step 2).
+- **Save copy…** (in the result's ⋯ menu) keeps the file in application storage for a browser download
   (job page) instead of writing to the library. Use it when the destination
   already exists or as an alternative to existing subtitles.
 

@@ -18,14 +18,25 @@ How existing subtitles (external and embedded) decide what gets translated:
 v1.1 guides: [season filter, scope and recommendations](docs/season-scope-and-recommendations.md),
 [timing adjustment and backups](docs/subtitle-timing.md),
 [OpenSubtitles.com](docs/opensubtitles.md).
+v1.2 interface: [design system](docs/design-system.md).
 
 ## Features
 
+- **Interface (v1.2)** — an admin layout modelled on Django Unfold (not
+  installed; native JS and one stylesheet): a grouped sidebar that collapses
+  to an icon rail, a mobile drawer, breadcrumbs, light / dark / system
+  themes, tabs, row menus and compact tables. It meets WCAG 2.2 AA contrast,
+  works with the keyboard and respects reduced motion. Routes, deep links
+  and URL filter state are unchanged. See
+  [docs/design-system.md](docs/design-system.md).
 - **Dashboard** — movie/episode counts, effective PT-BR coverage (external
   files and embedded tracks, each item counted once), PT-BR extractable,
   generic Portuguese, needs translation / review, discovery incomplete,
   external-subtitle categories, active and recent jobs, recent errors,
   estimated spending, NAS and application health, last successful scan.
+  Since v1.2: KPIs, a movies / TV split with the source split (external file
+  only, embedded only, both), and recommended actions with counts that link
+  to the matching library filter. Opening it never contacts a provider.
 - **Library** — movies and TV episodes with search, sorting, effective
   coverage and external-category filters, pagination, multi-select (page or
   "all matching"), external and embedded subtitle inventories with raw and
@@ -34,7 +45,11 @@ v1.1 guides: [season filter, scope and recommendations](docs/season-scope-and-re
   export. Since v1.1: a season filter (Specials and unknown season included,
   kept in the URL), explicit operation scope with counts (selection, all
   matching, entire season) enforced by the server, scoped embedded discovery,
-  and an advisory **recommended action** per item.
+  and an advisory **recommended action** per item. Since v1.2: a compact
+  toolbar with a collapsible filter panel, removable active-filter chips, a
+  row actions menu, a batch toolbar that always names its scope, and a tabbed
+  media details dialog (Overview, External subtitles, Embedded tracks, Find
+  subtitles, History).
 - **Timing adjustment (v1.1)** — shift an external SRT by a constant offset
   with a read-only preview and boundary rules. Confirmed replacements make a
   verified backup in application storage first, and earlier versions can be
@@ -57,7 +72,8 @@ v1.1 guides: [season filter, scope and recommendations](docs/season-scope-and-re
   and pause / resume / cancel / retry where the state allows it. Each job has a
   category (read-only, local files, OpenSubtitles quota, paid OpenAI) that can
   be filtered.
-- **Settings** — OpenAI status, default model, languages, batch size and
+- **Settings** — tabs (General, Translation, OpenSubtitles, Libraries &
+  storage, System) with an unsaved-changes marker; OpenAI status, default model, languages, batch size and
   spending ceiling, library selection inside the authorized roots, NAS status
   and expected identity, OpenSubtitles status / connection test / default
   language, subtitle backup usage, theme (system / light / dark).
@@ -244,6 +260,7 @@ uv run playwright install chromium     # once, for the browser tests
 uv run ruff check src tests && uv run ruff format --check src tests
 uv run pytest -q                       # unit, API, security, filesystem, parity
 uv run pytest -q -m e2e                # browser end-to-end (Playwright)
+uv run python -m tests.screenshots /tmp/st-shots   # visual check, all viewports, light and dark
 docker compose config --quiet && docker build -t subtitle-translator-web:dev .
 ```
 

@@ -194,9 +194,13 @@ no-overwrite publication as English extraction, and makes no OpenAI calls.
   PT-BR available, embedded PT-BR, external PT-BR, generic PT, needs review,
   ready to translate, PT-BR extractable, English extractable, not inspected,
   ambiguous, probe errors and missing PT-BR, plus the external category chips.
-  The item details show raw and normalized metadata for each track, its
-  dispositions and type, per-video coverage, and English or PT-BR extraction
-  actions. Translation is disabled with the reason.
+  The item details (v1.2: a tabbed dialog) show an **Overview** that answers
+  "is there PT-BR?" with each source on its own line (external PT-BR file,
+  embedded PT-BR track, generic Portuguese kept separate, English source),
+  plus the evidence. The **Embedded tracks** tab lists raw and normalized
+  metadata for each track, its dispositions and type, and the English or PT-BR
+  extraction actions. Extracting embedded PT-BR is labelled *optional* when
+  the item is already covered. Translation is disabled with the reason.
 - **Plans**: a coverage column, the *already covered / needs review / extract
   first / discovery incomplete* counts, exclusion notes and the override
   confirmation.

@@ -423,6 +423,8 @@ class ProviderService:
             "status": row["status"],
             "outcome": row["outcome"],
             "error": row["error"],
+            # Failure class of an errored search (auth_failed, rate_limited, ...), for display.
+            "error_kind": results.get("error_kind"),
             "recommended_file_id": row["recommended_file_id"],
             "searched_at": row["searched_at"],
             "expires_at": row["expires_at"],

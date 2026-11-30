@@ -1,15 +1,18 @@
 import { api } from "../api.js";
 import {
-  CATEGORY, CATEGORY_ORDER, PROVIDER_STATE, actionBadge, badge, callout, categoryBadge, confirmPlan,
-  coverageBadge, decisionBadge, emptyState, errorBox, freshnessBadge, modelOptions, modelPriceHint,
-  openModal, recommendationBadge, scopeText, toast, trackVariantBadges,
+  CATEGORY, CATEGORY_ORDER, COVERAGE, PROVIDER_STATE, actionBadge, badge, pageToken, bindTabs, callout, categoryBadge, confirmDialog,
+  confirmPlan, coverageBadge, decisionBadge, emptyState, errorBox, evidenceText, freshnessBadge, menuButton, modelOptions,
+  modelPriceHint, openModal, pageHeader, pager, recommendationBadge, scopeText, selectTab, skeletonRows, tabList, tabPanel,
+  toast, trackVariantBadges,
 } from "../components.js";
 import { $, $all, debounce, fmtDate, fmtInt, html, navigate, on, setHTML } from "../dom.js";
 import { icon } from "../icons.js";
-import { findSubtitlesDialog, historyDialog, providerBatchDialog, timingDialog } from "./subtitle_tools.js";
+import { readPref, writePref } from "../theme.js";
+import { mountFindSubtitles, mountHistory, providerBatchDialog, timingDialog } from "./subtitle_tools.js";
 
 // Filters survive navigation to job and plan pages within the browser session.
 const STORAGE_KEY = "library.filters";
+const PANEL_PREF = "st-library-filters";
 
 function savedQuery() {
   try {
@@ -27,39 +30,47 @@ function saveQuery(query) {
   }
 }
 
-// [URL/state key, API filter, label, hint]. Coverage filters use effective coverage
-// (external subtitles and embedded tracks); "External" chips use the CLI categories.
+// [URL/state key, API filter, label, hint, group]. Coverage filters use effective
+// coverage (external subtitles and embedded tracks); "External files" use CLI categories.
+// "primary" filters are always visible; the others live in the Filters panel.
 const QUICK_FILTERS = [
-  ["missing", "missing_ptbr", "Missing PT-BR", "No standard Brazilian Portuguese, external or embedded (inspected items only)"],
-  ["ptbr_available", "ptbr_available", "PT-BR available", "Standard Brazilian Portuguese for every video, external or embedded"],
-  ["ptbr_embedded", "ptbr_embedded", "Embedded PT-BR", "A standard Brazilian Portuguese track inside the video"],
-  ["ptbr_external", "ptbr_external", "External PT-BR", "A standard .pt-BR subtitle file next to the video"],
-  ["generic_pt", "generic_pt", "Generic PT", "Portuguese not confirmed as Brazilian (external or embedded)"],
-  ["needs_review", "needs_review", "Needs review", "Generic, partial or SDH-only Portuguese, or conflicting metadata"],
-  ["translatable", "translatable", "Ready to translate", "English source and nothing Portuguese"],
-  ["extract_ptbr", "extract_ptbr", "PT-BR extractable", "Embedded Brazilian Portuguese text track without an external file"],
-  ["extractable", "extractable", "English extractable", "Embedded English text track eligible for extraction"],
-  ["discovery_incomplete", "discovery_incomplete", "Discovery incomplete", "Embedded subtitles not inspected yet, or inspection failed"],
-  ["ambiguous", "ambiguous", "Ambiguous", "External subtitles match more than one video"],
-  ["probe_error", "probe_error", "Probe errors", "Embedded subtitle inspection failed"],
-  ["provider_match", "provider_match", "OpenSubtitles match", "A recommended OpenSubtitles PT-BR result is known (searched, not expired)"],
+  ["missing", "missing_ptbr", "Missing PT-BR", "No standard Brazilian Portuguese, external or embedded (inspected items only)", "primary"],
+  ["ptbr_available", "ptbr_available", "PT-BR available", "Standard Brazilian Portuguese for every video, external or embedded", "primary"],
+  ["ptbr_embedded", "ptbr_embedded", "Embedded PT-BR", "A standard Brazilian Portuguese track inside the video", "primary"],
+  ["needs_review", "needs_review", "Needs review", "Generic, partial or SDH-only Portuguese, or conflicting metadata", "primary"],
+  ["translatable", "translatable", "Ready to translate", "English source and nothing Portuguese", "primary"],
+  ["discovery_incomplete", "discovery_incomplete", "Discovery incomplete", "Embedded subtitles not inspected yet, or inspection failed", "primary"],
+  ["ptbr_external", "ptbr_external", "External PT-BR", "A standard .pt-BR subtitle file next to the video", "source"],
+  ["generic_pt", "generic_pt", "Generic PT", "Portuguese not confirmed as Brazilian (external or embedded)", "source"],
+  ["extract_ptbr", "extract_ptbr", "PT-BR extractable", "Embedded Brazilian Portuguese text track without an external file", "actions"],
+  ["extractable", "extractable", "English extractable", "Embedded English text track eligible for extraction", "actions"],
+  ["provider_match", "provider_match", "OpenSubtitles match", "A recommended OpenSubtitles PT-BR result is known (searched, not expired)", "actions"],
+  ["ambiguous", "ambiguous", "Ambiguous", "External subtitles match more than one video", "problems"],
+  ["probe_error", "probe_error", "Probe errors", "Embedded subtitle inspection failed", "problems"],
 ];
+const FILTER_GROUPS = [
+  ["source", "PT-BR source"],
+  ["actions", "Available actions"],
+  ["problems", "Problems"],
+];
+const SORTS = [["title", "Title"], ["episode", "Show / episode"], ["name", "File name"], ["category", "Coverage"], ["path", "Folder"], ["updated", "Recently updated"]];
 
 function stateFromParams(params, libraries, settings) {
-  const lib = params.get("lib") || libraries[0]?.key;
+  const lib = libraries.some((l) => l.key === params.get("lib")) ? params.get("lib") : libraries[0]?.key;
   return {
     lib,
     q: params.get("q") || "",
-    categories: params.getAll("cat"),
+    categories: params.getAll("cat").filter((c) => CATEGORY[c]),
     ...Object.fromEntries(QUICK_FILTERS.map(([key]) => [key, params.get(key) === "1"])),
     show: params.get("show") || "",
     season: params.get("season") || "",
     sort: params.get("sort") || (libraries.find((l) => l.key === lib)?.kind === "tv" ? "episode" : "title"),
-    order: params.get("order") || "asc",
-    page: Number(params.get("page") || 1),
+    order: params.get("order") === "desc" ? "desc" : "asc",
+    page: Math.max(1, Number(params.get("page") || 1)),
     page_size: settings?.preferences?.page_size || 50,
     selected: new Set(),
     allMatching: false,
+    wholeSeason: false,
   };
 }
 
@@ -109,37 +120,66 @@ function seasonName(key) {
   return `Season ${key}`;
 }
 
-function itemName(item) {
-  if (item.kind === "episode") {
-    return html`<div class="cell-title">${item.episode_code ? html`<span class="ep">${item.episode_code}</span>` : ""}
-      ${item.display_name}</div><div class="muted small">${item.show_name} · ${item.season === null ? "Unknown season" : item.season === 0 ? "Specials" : `Season ${item.season}`}</div>`;
-  }
-  return html`<div class="cell-title">${item.title}</div>
-    <div class="muted small truncate" title="${item.rel_path}">${item.display_name}</div>`;
+function itemSeason(item) {
+  return item.season === null ? "Unknown season" : item.season === 0 ? "Specials" : `Season ${item.season}`;
 }
 
-function embeddedLanguages(item) {
-  if (item.embedded_count === null) return html`<span class="muted" title="Run Discover embedded">not inspected</span>`;
-  if (!item.embedded_count) return html`<span class="muted">none</span>`;
-  return html`${item.embedded_languages.map((l) => html`<code class="tag ${l === "pt-BR" ? "tag-strong" : ""}">${l}</code>`)}
-    <span class="muted"> · ${fmtInt(item.embedded_count)} track${item.embedded_count === 1 ? "" : "s"}</span>`;
+function itemName(item) {
+  if (item.kind === "episode") {
+    return html`<span class="cell-title">${item.episode_code ? html`<span class="ep">${item.episode_code}</span>` : ""}${item.display_name}</span>
+      <span class="cell-sub">${item.show_name} · ${itemSeason(item)}</span>`;
+  }
+  return html`<span class="cell-title">${item.title}</span><span class="cell-sub truncate" title="${item.rel_path}">${item.display_name}</span>`;
+}
+
+function langTag(value, strong = false) {
+  return html`<code class="tag ${strong ? "tag-strong" : ""}">${value}</code>`;
+}
+
+/** External files and embedded tracks of a row, labelled in text (never color only). */
+function subtitleSources(item) {
+  const external = item.external_tags.length ? item.external_tags.map((t) => langTag(t, t === "pt-BR")) : html`<span class="muted">none</span>`;
+  let embedded;
+  if (item.embedded_count === null) embedded = html`<span class="muted" title="Run Discover embedded">not inspected</span>`;
+  else if (!item.embedded_count) embedded = html`<span class="muted">none</span>`;
+  else embedded = item.embedded_languages.map((l) => langTag(l, l === "pt-BR"));
+  return html`<div class="src-line" title="External subtitle files next to the video"><span class="src-label">External</span><span>${external}</span></div>
+    <div class="src-line" title="Subtitle tracks inside the video"><span class="src-label">Embedded</span><span>${embedded}
+      ${item.probe_status === "error" ? badge("Probe error", "danger") : ""}</span></div>`;
+}
+
+function rowMenu(item) {
+  return menuButton({
+    label: "More actions",
+    attrsMap: { "aria-describedby": `item-${item.id}-title` },
+    items: [
+      { label: "Open details", icon: "eye", attrs: { "data-row-tab": "overview", "data-id": item.id } },
+      { label: "Find subtitles", icon: "globe", attrs: { "data-row-tab": "find", "data-id": item.id } },
+      { label: "External subtitles", icon: "file", hint: fmtInt(item.external_count), attrs: { "data-row-tab": "external", "data-id": item.id } },
+      { label: "Embedded tracks", icon: "layers", hint: item.embedded_count === null ? "?" : fmtInt(item.embedded_count), attrs: { "data-row-tab": "embedded", "data-id": item.id } },
+      { label: "Subtitle history", icon: "history", attrs: { "data-row-tab": "history", "data-id": item.id } },
+      { sep: true },
+      { label: "Extract English…", icon: "extract", disabled: item.extract_status !== "ELIGIBLE", title: item.extract_reason || "", attrs: { "data-row-extract": item.id } },
+      { label: "Plan translation…", icon: "translate", disabled: item.translate_status !== "TRANSLATE", title: item.translate_reason || "", attrs: { "data-row-translate": item.id } },
+    ],
+  });
 }
 
 function rows(items, state) {
-  return items.map((item) => html`<tr data-id="${item.id}" class="${state.selected.has(item.id) ? "selected" : ""}">
+  return items.map((item) => {
+    const checked = state.selected.has(item.id) || state.allMatching || state.wholeSeason;
+    return html`<tr data-id="${item.id}" class="${checked ? "selected" : ""}">
     <td class="col-check"><input type="checkbox" data-select="${item.id}" aria-label="Select ${item.display_name}"
-      ${state.selected.has(item.id) || state.allMatching ? "checked" : ""} ${state.allMatching ? "disabled" : ""}></td>
-    <td><button class="link-button" data-open="${item.id}">${itemName(item)}</button></td>
-    <td data-label="Coverage" data-coverage="${item.coverage_status || ""}">${coverageBadge(item.coverage_status, item.coverage_reason)}
-      <div class="muted small reason">${item.coverage_reason || ""}</div></td>
-    <td class="small" data-label="External">${categoryBadge(item.category)}
-      <div>${item.external_tags.length ? item.external_tags.map((t) => html`<code class="tag">${t}</code>`) : ""}</div></td>
-    <td class="small" data-label="Embedded">${embeddedLanguages(item)}
-      ${item.probe_status === "error" ? badge("probe error", "danger") : ""}</td>
-    <td data-label="Recommended" data-recommendation="${item.recommendation?.code || ""}">${recommendationBadge(item.recommendation, { short: true })}
-      ${item.recommendation?.code === "none" ? "" : html`<div class="small muted">${actionBadge(item.coverage_action)}</div>`}</td>
-    <td data-label="Translation">${decisionBadge(item.translate_status)}</td>
-  </tr>`);
+      ${checked ? "checked" : ""} ${state.allMatching || state.wholeSeason ? "disabled" : ""}></td>
+    <td><button type="button" class="link-button" data-open="${item.id}" id="item-${item.id}-title">${itemName(item)}</button></td>
+    <td data-label="PT-BR coverage" data-coverage="${item.coverage_status || ""}">${coverageBadge(item.coverage_status, item.coverage_reason)}
+      <div class="cell-sub cell-clamp reason">${item.coverage_reason || ""}</div></td>
+    <td data-label="Subtitles" class="small">${subtitleSources(item)}</td>
+    <td data-label="Recommendation" data-recommendation="${item.recommendation?.code || ""}"><div class="rec-cell">${recommendationBadge(item.recommendation, { short: true })}
+      ${item.recommendation?.code === "none" ? "" : html`<span class="rec-next">Next: ${actionBadge(item.coverage_action)}</span>`}</div></td>
+    <td class="col-actions col-menu">${rowMenu(item)}</td>
+  </tr>`;
+  });
 }
 
 function exportHref(state, fmt) {
@@ -153,27 +193,29 @@ function exportHref(state, fmt) {
   return `/api/library/export?${q}`;
 }
 
+// ======================================================================= media details
+
 const LANGUAGE_LABEL = { "pt-BR": "PT-BR", "pt-PT": "European PT", pt: "Generic PT", en: "English", other: "Other" };
 
 function normalizedLanguage(t) {
   const n = t.normalized;
   if (!n) return html`<span class="muted">—</span>`;
-  if (n.conflict) return html`${badge("Conflict", "danger", n.conflict)}`;
-  const label = LANGUAGE_LABEL[n.language] || (n.language ? n.language : "unknown");
+  if (n.conflict) return badge("Conflict", "danger", n.conflict);
+  const label = LANGUAGE_LABEL[n.language] || (n.language ? n.language : "Unknown");
   const tone = n.language === "pt-BR" ? "success" : n.language === "pt" || n.language === "pt-PT" ? "teal" : n.language === "en" ? "info" : "muted";
-  return html`${badge(label, tone, `From the ${n.language_basis || "metadata"}${n.refined_by_title ? " (title refines the tag)" : ""}`)}`;
+  return badge(label, tone, `From the ${n.language_basis || "metadata"}${n.refined_by_title ? " (title refines the tag)" : ""}`);
 }
 
 function dispositionText(t) {
-  if (!t.disposition) return html`<span class="muted small" title="Probed before dispositions were recorded; refresh discovery">not recorded</span>`;
+  if (!t.disposition) return html`<span class="muted" title="Probed before dispositions were recorded; refresh discovery">not recorded</span>`;
   const set = Object.entries(t.disposition).filter(([, v]) => v).map(([k]) => k);
-  return html`<span class="small">${set.length ? set.join(", ") : "none"}</span>`;
+  return set.length ? set.join(", ") : html`<span class="muted">none</span>`;
 }
 
 function englishCell(t) {
   if (t.eligible) {
-    return html`${t.selected ? badge("selected", "success", "CLI default choice") : badge("eligible", "info")}
-      <button class="btn btn-xs" data-extract-track="${t.subtitle_stream_index}" data-video="${t.video_file}">Extract EN</button>`;
+    return html`${t.selected ? badge("selected", "success", "CLI default choice for English extraction") : badge("eligible", "info")}
+      <button type="button" class="btn btn-xs" data-extract-track="${t.subtitle_stream_index}" data-video="${t.video_file}">${icon("extract", { size: 14 })} Extract EN</button>`;
   }
   if (t.normalized && t.normalized.language === "en") return html`<span class="muted small">${t.ineligible_reason || "not eligible"}</span>`;
   return "";
@@ -182,34 +224,36 @@ function englishCell(t) {
 function ptbrCell(t) {
   if (!t.ptbr_eligible) return "";
   return html`${t.ptbr_selected ? badge("default", "success", "Chosen when extracting PT-BR without picking a track") : ""}
-    <button class="btn btn-xs" data-extract-ptbr-track="${t.subtitle_stream_index}" data-video="${t.video_file}">Extract PT-BR</button>`;
+    <button type="button" class="btn btn-xs" data-extract-ptbr-track="${t.subtitle_stream_index}" data-video="${t.video_file}">${icon("extract", { size: 14 })} Extract PT-BR</button>`;
 }
 
 function trackTable(item) {
   if (item.embedded === null) {
-    return html`<p class="muted">Embedded tracks have not been inspected yet. Run <strong>Discover embedded</strong>.</p>`;
+    return emptyState("Not inspected yet", html`Embedded tracks are unknown until <strong>Discover embedded</strong> runs for this item.`, "", "search");
   }
-  if (!item.embedded.length) return html`<p class="muted">No embedded subtitle streams.</p>`;
-  return html`<div class="table-wrap"><table class="table compact track-table">
-    <thead><tr><th>Video</th><th>Stream</th><th>Raw tag</th><th>Title</th><th>Codec</th><th>Dispositions</th>
-      <th>Normalized</th><th>Type</th><th>Extraction</th></tr></thead>
+  if (!item.embedded.length) return emptyState("No embedded subtitles", "The video files contain no subtitle streams.", "", "layers");
+  const multiVideo = new Set(item.embedded.map((t) => t.video_file)).size > 1;
+  return html`<div class="table-wrap"><table class="table compact table-cards track-table">
+    <thead><tr><th>Track</th><th>Language</th><th>Title</th><th>Format</th><th>Flags</th><th class="col-actions">Extraction</th></tr></thead>
     <tbody>${item.embedded.map((t) => html`<tr data-stream="${t.stream_index}">
-      <td class="small"><span class="truncate" title="${t.video_file}">${t.video_file}</span></td>
-      <td>#${t.stream_index}<div class="muted small">sub ${t.subtitle_stream_index}</div></td>
-      <td>${t.raw_language_tag ? html`<code>${t.raw_language_tag}</code>` : html`<span class="muted">none</span>`}</td>
-      <td class="small wrap">${t.title || "—"}</td>
-      <td><code>${t.codec || "?"}</code> ${badge(t.codec_kind, t.codec_kind === "text" ? "info" : t.codec_kind === "image" ? "warning" : "muted",
-        t.codec_kind === "image" ? "Plays in the video player; cannot be extracted to SRT without OCR" : "")}</td>
-      <td>${dispositionText(t)}</td>
-      <td data-normalized>${normalizedLanguage(t)}</td>
-      <td>${t.normalized && t.normalized.variant !== "standard" ? trackVariantBadges(t.normalized) : html`<span class="small">standard</span>`}</td>
-      <td class="track-actions">${englishCell(t)}${ptbrCell(t)}</td>
+      <td class="top"><strong class="nums">#${t.stream_index}</strong><div class="cell-sub">subtitle ${t.subtitle_stream_index}</div>
+        ${multiVideo ? html`<div class="cell-sub truncate" title="${t.video_file}">${t.video_file}</div>` : ""}</td>
+      <td class="top" data-label="Language"><span data-normalized>${normalizedLanguage(t)}</span>
+        <div class="cell-sub">tag ${t.raw_language_tag ? html`<code>${t.raw_language_tag}</code>` : "none"}</div></td>
+      <td class="top wrap" data-label="Title">${t.title || html`<span class="muted">—</span>`}</td>
+      <td class="top" data-label="Format"><code>${t.codec || "?"}</code>
+        <div class="cell-sub">${badge(t.codec_kind, t.codec_kind === "text" ? "info" : t.codec_kind === "image" ? "warning" : "muted",
+          t.codec_kind === "image" ? "Plays in the video player; cannot be extracted to SRT without OCR" : "")}</div></td>
+      <td class="top small" data-label="Flags">${t.normalized && t.normalized.variant !== "standard"
+        ? html`<div class="track-flags">${trackVariantBadges(t.normalized)}</div>` : html`<span>standard</span>`}
+        <div class="cell-sub">${dispositionText(t)}</div></td>
+      <td class="col-actions top" data-label="Extraction"><div class="track-actions">${englishCell(t)}${ptbrCell(t)}</div></td>
     </tr>`)}</tbody></table></div>`;
 }
 
 const ACTION_HINT = {
   none: "Subtitles are available; no translation is needed.",
-  extract_pt_br: "Optional: write the embedded PT-BR track as an external .pt-BR.srt (no OpenAI calls).",
+  extract_pt_br: "Optional: write the embedded PT-BR track as an external .pt-BR.srt (no OpenAI calls, no cost).",
   extract_en: "Extract the embedded English track first; translation then uses the extracted file.",
   translate: "An English source exists and no Portuguese subtitle was found.",
   review: "Check the existing Portuguese subtitles before deciding to translate.",
@@ -217,96 +261,129 @@ const ACTION_HINT = {
   refresh: "Embedded discovery failed; refresh it before deciding.",
 };
 
-function coverageSection(item) {
+function yesNo(value, yes = "Yes", no = "No") {
+  return value ? html`<span class="yes">${icon("check", { size: 14 })}${yes}</span>` : html`<span class="no">${icon("minus", { size: 14 })}${no}</span>`;
+}
+
+function coveragePanel(item) {
   const c = item.coverage;
-  if (!c) return "";
+  if (!c) return html`<section class="detail-panel" data-item-coverage>${emptyState("Coverage not evaluated", "Run a scan to evaluate this item.")}</section>`;
+  const meta = COVERAGE[c.status] || { tone: "muted", label: c.status };
   const videos = c.videos || [];
-  return html`<section class="coverage-summary" data-item-coverage>
-    <dl class="kv">
-      <dt>Effective PT-BR</dt><dd>${coverageBadge(c.status, c.reason)} ${c.reason}</dd>
-      <dt>Next action</dt><dd>${actionBadge(c.action)} <span class="muted small">${ACTION_HINT[c.action] || ""}</span></dd>
-      <dt>Sources</dt><dd class="small">External PT-BR: ${c.pt_br_external ? "yes" : "no"} · Embedded PT-BR: ${c.pt_br_embedded ? "yes" : "no"}
-        · Generic PT: ${c.generic_pt ? "yes" : "no"} · English: ${c.en_external ? "external" : c.en_embedded ? "embedded only" : "none"}</dd>
-      ${videos.length > 1 ? html`<dt>Per video</dt><dd>${videos.map((v) => html`<div class="small"><code>${v.video}</code>:
-        ${v.pt_br ? badge("PT-BR", "success") : badge("no PT-BR", "muted")} ${v.probe !== "ok" ? badge(v.probe === "error" ? "probe failed" : "not inspected", "orange") : ""}</div>`)}</dd>` : ""}
-    </dl>
+  const evidence = c.evidence || [];
+  return html`<section class="detail-panel" data-item-coverage>
+    <h3>${icon("captions", { size: 16 })} Effective PT-BR coverage</h3>
+    <div class="answer tone-${meta.tone}"><span class="answer-icon">${icon(meta.tone === "success" ? "checkCircle" : meta.tone === "danger" || meta.tone === "warning" ? "alert" : "info")}</span>
+      <div><h4>${coverageBadge(c.status, c.reason)}</h4><p>${c.reason}</p></div></div>
+    <ul class="source-list">
+      <li><span>External PT-BR file</span>${yesNo(c.pt_br_external)}</li>
+      <li><span>Embedded PT-BR track</span>${yesNo(c.pt_br_embedded)}</li>
+      <li title="Portuguese without a Brazil tag is never counted as PT-BR"><span>Generic Portuguese <span class="muted xsmall">(kept separate)</span></span>${yesNo(c.generic_pt, "Present", "None")}</li>
+      <li><span>English source</span>${c.en_external ? yesNo(true, "External file") : c.en_embedded ? yesNo(true, "Embedded only") : yesNo(false, "", "None")}</li>
+    </ul>
+    ${videos.length > 1 ? html`<h4 class="subhead">Per video</h4><ul class="source-list">${videos.map((v) => html`<li><span class="file-name">${v.video}</span>
+      <span>${v.pt_br ? badge("PT-BR", "success") : badge("No PT-BR", "muted")} ${v.probe !== "ok" ? badge(v.probe === "error" ? "Probe failed" : "Not inspected", "orange") : ""}</span></li>`)}</ul>` : ""}
+    ${evidence.length ? html`<details class="refine" open><summary>Evidence (${fmtInt(evidence.length)})</summary>
+      <ul class="evidence-list">${evidence.map((ev) => html`<li>${evidenceText(ev)}</li>`)}</ul></details>` : ""}
     ${(c.notes || []).map((n) => html`<p class="muted small">${n}</p>`)}
   </section>`;
 }
 
-function detailBody(item) {
-  const ptbrTracks = (item.embedded || []).filter((t) => t.ptbr_eligible);
-  const defaultPtbr = ptbrTracks.some((t) => t.ptbr_selected);
-  const blocked = item.coverage && item.coverage.status && item.translate_status === "SKIP" && item.coverage.action !== "translate";
-  return html`<div class="detail">
-    <div class="detail-head">${coverageBadge(item.coverage_status, item.coverage_reason)}
-      <span class="muted small">External: ${categoryBadge(item.category)}</span>
-      <span class="muted small">Updated ${fmtDate(item.updated_at)}</span></div>
-    ${coverageSection(item)}
-    ${item.recommendation ? html`<section class="recommendation" data-item-recommendation>
-      <p><strong>Recommended:</strong> ${recommendationBadge(item.recommendation)} <span class="small">${item.recommendation.detail}</span></p>
-      <p class="muted small">${PROVIDER_STATE[item.recommendation.provider] || ""}. Recommendations are advisory: nothing runs
-        until you review and confirm a plan.</p></section>` : ""}
+function recommendationPanel(item) {
+  const rec = item.recommendation;
+  const c = item.coverage || {};
+  return html`<section class="detail-panel" data-item-recommendation>
+    <h3>${icon("bulb", { size: 16 })} Recommended action</h3>
+    ${rec ? html`<p>${recommendationBadge(rec)}</p><p class="small">${rec.detail}</p>
+      ${PROVIDER_STATE[rec.provider] ? html`<p class="muted small">${icon("globe", { size: 14 })} ${PROVIDER_STATE[rec.provider]}.</p>` : ""}`
+      : html`<p class="muted">No recommendation yet.</p>`}
     <dl class="kv">
-      <dt>Folder</dt><dd><code>${item.rel_dir || "(library root)"}</code></dd>
-      <dt>Video files</dt><dd>${item.video_files.map((v) => html`<code class="block">${v}</code>`)}</dd>
-      ${item.kind === "episode" ? html`<dt>Episode</dt><dd>${item.show_name} · ${item.season_label || ""} · ${item.episode_code || "no episode code"}</dd>` : ""}
-      <dt>Translation</dt><dd>${decisionBadge(item.translate_status)} ${item.translate_reason}</dd>
-      <dt>Extraction</dt><dd>${decisionBadge(item.extract_status)} ${item.extract_reason}</dd>
+      <dt>Next step</dt><dd>${actionBadge(c.action)} <div class="cell-sub">${ACTION_HINT[c.action] || ""}</div></dd>
+      <dt>Translation</dt><dd>${decisionBadge(item.translate_status)} <div class="cell-sub">${item.translate_reason}</div></dd>
+      <dt>Extraction</dt><dd>${decisionBadge(item.extract_status)} <div class="cell-sub">${item.extract_reason}</div></dd>
     </dl>
+    <p class="muted xsmall">Recommendations are advisory: nothing runs until you review and confirm a plan.</p>
+  </section>`;
+}
+
+function overviewPanel(item) {
+  const blocked = item.coverage && item.coverage.status && item.translate_status === "SKIP" && item.coverage.action !== "translate";
+  return html`<div class="stack">
     ${item.ambiguous.length ? callout("danger", html`<strong>Ambiguous association.</strong> ${item.ambiguous.join("; ")}`) : ""}
     ${item.probe_error ? callout("warning", html`<strong>Probe error:</strong> ${item.probe_error}`) : ""}
-    <h3 class="subhead">External subtitles</h3>
-    ${item.external.length ? html`<div class="table-wrap"><table class="table compact">
-      <thead><tr><th>File</th><th>Language</th><th>Attributes</th><th>Classification</th><th></th></tr></thead>
-      <tbody>${item.external.map((s) => html`<tr>
-        <td class="small wrap"><code>${s.filename}</code></td>
-        <td>${s.language_tag || html`<span class="muted">unlabeled</span>`}</td>
-        <td>${s.attributes.length ? s.attributes.map((a) => badge(a, "warning")) : "—"}</td>
-        <td class="small">${s.is_brazilian_portuguese ? "PT-BR" : s.is_generic_portuguese ? "Generic PT" : s.is_english ? "English" : s.is_unlabeled ? "Unlabeled" : "Other"}
-          ${s.is_specialized_variant ? html` <span class="muted">(specialized, not full coverage)</span>` : ""}</td>
-        <td class="actions-cell"><button class="btn btn-xs" data-translate-file="${s.filename}">Translate…</button>
-          ${s.filename.toLowerCase().endsWith(".srt") ? html`<button class="btn btn-xs" data-timing-file="${s.filename}" title="Shift every timestamp by a constant offset (preview first)">${icon("clock", { size: 14 })} Adjust timing…</button>` : ""}</td>
-      </tr>`)}</tbody></table></div>` : html`<p class="muted">No external subtitles are associated with this video.</p>`}
-    ${item.backups ? html`<p class="small"><button class="link-button link-inline" data-history>${fmtInt(item.backups)} backup(s) and timing history…</button></p>` : ""}
-    <h3 class="subhead">Embedded subtitles</h3>
-    ${trackTable(item)}
+    <div class="detail-grid">${coveragePanel(item)}${recommendationPanel(item)}</div>
     ${blocked && item.coverage.blocker ? callout("info", html`Translation is not offered: ${item.coverage.blocker.reason}.
-      To retranslate anyway, use <strong>Translate…</strong> on an English subtitle and confirm the override explicitly.`) : ""}
-    <div class="form-actions">
-      <button class="btn" data-find-subtitles title="Search OpenSubtitles (free) and choose a subtitle to download">${icon("search")} Find subtitles…</button>
-      <button class="btn" data-plan-extract-ptbr ${defaultPtbr ? "" : "disabled"}
-        title="${defaultPtbr ? "Write the embedded Brazilian Portuguese track as a .pt-BR.srt file (no OpenAI calls)" : "No standard embedded PT-BR text track to extract by default; pick a track above"}">${icon("extract")} Extract PT-BR</button>
-      <button class="btn" data-plan-extract ${item.extract_status === "ELIGIBLE" ? "" : "disabled"}>${icon("extract")} Extract English</button>
-      <button class="btn btn-primary" data-plan-translate ${item.translate_status === "TRANSLATE" ? "" : "disabled"}
-        title="${item.translate_status === "TRANSLATE" ? "" : item.translate_reason}">${icon("translate")} Plan translation</button>
-    </div></div>`;
+      To retranslate anyway, use <strong>Translate…</strong> on an English subtitle in External subtitles and confirm the override explicitly.`) : ""}
+    <section class="detail-panel"><h3>${icon("folder", { size: 16 })} Files</h3><dl class="kv">
+      <dt>Folder</dt><dd><code>${item.rel_dir || "(library root)"}</code></dd>
+      <dt>Video files</dt><dd>${item.video_files.map((v) => html`<code class="block">${v}</code>`)}</dd>
+      ${item.kind === "episode" ? html`<dt>Episode</dt><dd>${item.show_name} · ${item.season_label || itemSeason(item)} · ${item.episode_code || "no episode code"}</dd>` : ""}
+      <dt>Inventory updated</dt><dd>${fmtDate(item.updated_at)}</dd>
+      <dt>Embedded inspected</dt><dd>${item.probed_at ? fmtDate(item.probed_at) : "not yet"}</dd>
+    </dl></section>
+  </div>`;
+}
+
+function classification(s) {
+  if (s.is_brazilian_portuguese) return badge("PT-BR", "success");
+  if (s.is_generic_portuguese) return badge("Generic PT", "teal", "Portuguese without a Brazil tag: not counted as PT-BR");
+  if (s.is_english) return badge("English", "info");
+  if (s.is_unlabeled) return badge("Unlabeled", "violet");
+  return badge("Other", "muted");
+}
+
+function externalPanel(item) {
+  if (!item.external.length) {
+    return emptyState("No external subtitles", "No subtitle files next to this video are associated with it.", "", "file");
+  }
+  return html`<div class="table-wrap"><table class="table compact table-cards">
+      <thead><tr><th>File</th><th>Language</th><th>Classification</th><th class="col-actions">Actions</th></tr></thead>
+      <tbody>${item.external.map((s) => html`<tr>
+        <td class="top"><span class="file-name">${s.filename}</span></td>
+        <td class="top" data-label="Language">${s.language_tag ? html`<code class="tag">${s.language_tag}</code>` : html`<span class="muted">unlabeled</span>`}</td>
+        <td class="top" data-label="Classification">${classification(s)}
+          ${s.attributes.length ? html`<div class="track-flags cell-sub">${s.attributes.map((a) => badge(a, "warning"))}</div>` : ""}
+          ${s.is_specialized_variant ? html`<div class="cell-sub">Specialized variant: not full coverage</div>` : ""}</td>
+        <td class="col-actions top"><div class="track-actions">
+          <button type="button" class="btn btn-xs" data-translate-file="${s.filename}" title="Open in Translate with this file as the source">${icon("translate", { size: 14 })} Translate…</button>
+          ${s.filename.toLowerCase().endsWith(".srt") ? html`<button type="button" class="btn btn-xs" data-timing-file="${s.filename}"
+            title="Shift every timestamp by a constant offset (read-only preview first)">${icon("clock", { size: 14 })} Adjust timing…</button>` : ""}</div></td>
+      </tr>`)}</tbody></table></div>
+    ${item.backups ? html`<p class="small">${icon("archive", { size: 14 })} ${fmtInt(item.backups)} verified backup(s).
+      <button type="button" class="link-button link-inline" data-goto-tab="history">Open subtitle history</button></p>` : ""}`;
+}
+
+function detailTitle(item) {
+  return item.kind === "episode" ? `${item.show_name} ${item.episode_code || ""}`.trim() : item.title;
 }
 
 export function batchTranslateDialog({ library, selection, settings, onStarted }) {
   const d = settings.defaults;
   const modal = openModal({
-    title: "Plan batch translation",
+    title: "Plan translation",
+    subtitle: badge("Paid · OpenAI (estimate)", "warning"),
     body: html`<form class="form-grid" data-batch>
-      <p class="muted span-2">${selection.label}. The plan is a read-only preview: eligibility, skip reasons,
-        output names and cost are computed now and must be confirmed before anything runs.</p>
+      <div class="callout callout-info span-2">${icon("layers")}<div><strong>Scope:</strong> ${selection.label}
+        <div class="small">The plan is a read-only preview: eligibility, skip reasons, output names and estimated cost are
+        computed now and must be confirmed before anything runs.</div></div></div>
       <div class="field"><label for="b-model">Model</label><select id="b-model" name="model" data-model-select>
         ${modelOptions(settings.models, d.model)}</select>
         ${modelPriceHint(settings.models, d.model)}</div>
       <div class="field"><label for="b-size">Batch size</label>
-        <input id="b-size" name="batch_size" type="number" min="1" max="${settings.max_batch_size}" value="${d.batch_size}" required></div>
+        <input id="b-size" name="batch_size" type="number" min="1" max="${settings.max_batch_size}" value="${d.batch_size}" required>
+        <small>Subtitle entries per OpenAI request.</small></div>
       <div class="field"><label for="b-budget">Estimated spending ceiling (USD)</label>
         <input id="b-budget" name="budget" type="number" min="0.01" step="0.01" value="${d.budget_usd ?? ""}" placeholder="No ceiling">
-        <small class="muted">Local estimate checked before each file and batch; not an OpenAI billing cap.</small></div>
-      <div class="field"><label>Languages</label><div class="static">English → Brazilian Portuguese (pt-BR)</div>
-        <small class="muted">Library batches follow the CLI scanner, which recognizes English sources and Portuguese targets.</small></div>
+        <small>Local estimate checked before each file and batch; not an OpenAI billing cap.</small></div>
+      <div class="field"><span class="field-label">Languages</span><div class="static">English → Brazilian Portuguese (pt-BR)</div>
+        <small>Library batches follow the CLI scanner, which recognizes English sources and Portuguese targets.</small></div>
       <p class="muted small span-2">Items that already have Brazilian Portuguese subtitles (external files or
         embedded tracks), only generic/SDH Portuguese, conflicting metadata, or uninspected embedded
         subtitles are excluded automatically, with the reason shown in the plan. Batches have no override.</p>
       <label class="check span-2"><input type="checkbox" name="include_variants">
         <span>Include forced/SDH/HI/CC English variants as sources (CLI <code>--include-variants</code>)</span></label>
       <div class="form-actions span-2"><button type="button" class="btn btn-ghost" data-close>Cancel</button>
-        <button class="btn btn-primary" type="submit">Preview plan</button></div>
+        <button class="btn btn-primary" type="submit">${icon("eye", { size: 16 })} Preview plan</button></div>
     </form>`,
   });
   const form = $("[data-batch]", modal.content);
@@ -315,6 +392,7 @@ export function batchTranslateDialog({ library, selection, settings, onStarted }
     const button = $("button[type=submit]", form);
     button.disabled = true;
     button.textContent = "Building plan…";
+    const page = pageToken();
     try {
       const plan = await api.post("/api/plans/batch-translation", {
         library,
@@ -325,7 +403,7 @@ export function batchTranslateDialog({ library, selection, settings, onStarted }
         budget_usd: form.budget.value ? Number(form.budget.value) : null,
       });
       modal.close();
-      confirmPlan(plan, { onStarted });
+      if (!page.stale()) confirmPlan(plan, { onStarted });
     } catch (error) {
       button.disabled = false;
       button.textContent = "Preview plan";
@@ -335,19 +413,24 @@ export function batchTranslateDialog({ library, selection, settings, onStarted }
 }
 
 export async function planExtraction(library, body, onStarted) {
+  const page = pageToken();
   try {
     toast(`Building ${body.language === "pt-BR" ? "PT-BR" : "English"} extraction plan (probing changed videos)…`);
     const plan = await api.post("/api/plans/extraction", { library, ...body });
-    confirmPlan(plan, { onStarted });
+    if (!page.stale()) confirmPlan(plan, { onStarted });
   } catch (error) {
     toast(error.message, "danger");
   }
 }
 
+// ======================================================================= library view
+
 export async function libraryView(root, params, ctx) {
   const [libraries, settings] = await Promise.all([api.get("/api/libraries"), ctx.settings()]);
+  ctx.setCrumbs([{ label: "Library" }]);
   if (!libraries.length) {
-    setHTML(root, emptyState("No libraries configured", "Set ST_MOVIES_ROOT / ST_TV_ROOT on the server."));
+    setHTML(root, html`${pageHeader({ title: "Library" })}<section class="card">${emptyState("No libraries configured",
+      html`Set <code>ST_MOVIES_ROOT</code> / <code>ST_TV_ROOT</code> on the server.`, "", "library")}</section>`);
     return () => {};
   }
   // Coming back to the library (from a job or plan) restores the last filters.
@@ -367,57 +450,90 @@ export async function libraryView(root, params, ctx) {
   const keysFor = (ids) => Object.fromEntries(ids.map((id) => [id, keyOf.get(id) || ""]));
   let listing = null;
   let controller = null;
+  let stopped = false;
+  let panelOpen = readPref(PANEL_PREF, "closed") === "open";
   const library = () => libraries.find((l) => l.key === state.lib) || libraries[0];
+  const isTv = () => library().kind === "tv";
+  ctx.setCrumbs([{ label: "Library", href: "#/library" }, { label: library().label }]);
 
-  setHTML(root, html`<div class="page-header"><div><h1>Library</h1>
-      <p class="muted">External and embedded subtitle inventory. PT-BR coverage counts external files and
-        embedded tracks; analysis is read-only.</p></div>
-      <div class="actions">
-        <button class="btn" data-scan="library">${icon("refresh")} Scan</button>
-        <button class="btn" data-scan="coverage">${icon("search")} Discover embedded</button>
-        <div class="menu"><a class="btn btn-ghost" data-export="json" download>${icon("download")} JSON</a>
-          <a class="btn btn-ghost" data-export="csv" download>${icon("download")} CSV</a></div>
-      </div></div>
-    <nav class="tabs" role="tablist">${libraries.map((l) => html`<button role="tab" class="tab" data-lib="${l.key}"
-      aria-selected="${String(l.key === state.lib)}">${icon(l.kind === "tv" ? "tv" : "film")} ${l.label}
-      <span class="count">${fmtInt(l.items)}</span></button>`)}</nav>
-    <div data-banner></div>
-    <div class="toolbar card">
-      <div class="search">${icon("search")}<input type="search" placeholder="Search title, file or folder" aria-label="Search"
-        value="${state.q}" data-search></div>
-      <select data-sort aria-label="Sort">
-        ${[["title", "Title"], ["episode", "Show / episode"], ["name", "File name"], ["category", "Coverage"], ["path", "Folder"], ["updated", "Recently updated"]]
-          .map(([v, l]) => html`<option value="${v}" ${state.sort === v ? "selected" : ""}>${l}</option>`)}
-      </select>
-      <button class="btn btn-ghost btn-icon" data-order aria-label="Toggle sort order" title="Toggle sort order">${state.order === "asc" ? "↑" : "↓"}</button>
-      <select data-show aria-label="Show" ${library().kind === "tv" ? "" : "hidden"}><option value="">All shows</option></select>
-      <select data-season aria-label="Season" ${library().kind === "tv" ? "" : "hidden"}><option value="">All seasons</option></select>
-      <div class="chips" role="group" aria-label="Quick filters">${QUICK_FILTERS.map(([k, , l, hint]) => html`<button class="chip"
-        data-quick="${k}" title="${hint}" aria-pressed="${String(state[k])}">${l}</button>`)}</div>
-      <div class="chips" role="group" aria-label="External subtitle category filter"><span class="muted small chip-label">External files:</span>
-        ${CATEGORY_ORDER.map((c) => html`<button class="chip tone-${CATEGORY[c].tone}"
-        data-cat="${c}" title="${CATEGORY[c].hint}" aria-pressed="${String(state.categories.includes(c))}">${CATEGORY[c].label}</button>`)}</div>
+  const chip = ([key, , label, hint]) => html`<button type="button" class="chip" data-quick="${key}" title="${hint}"
+    aria-pressed="${String(state[key])}">${label}</button>`;
+
+  setHTML(root, html`${pageHeader({
+      title: "Library",
+      description: "External subtitle files and embedded tracks for every video. PT-BR coverage counts both; browsing is read-only.",
+      actions: html`<button type="button" class="btn" data-scan="library" title="Re-read the folder structure and external subtitle files">${icon("refresh", { size: 16 })} Scan</button>
+        <button type="button" class="btn" data-scan="coverage" title="Inspect embedded subtitle tracks with ffprobe (read-only)">${icon("search", { size: 16 })} Discover embedded</button>
+        ${menuButton({
+          label: "Export the filtered list", text: "Export", iconName: "download", btnClass: "btn",
+          items: [{ heading: "Current filters" },
+            { label: "Export JSON", icon: "file", href: "#", download: true, attrs: { "data-export": "json" } },
+            { label: "Export CSV", icon: "file", href: "#", download: true, attrs: { "data-export": "csv" } }],
+        })}`,
+    })}
+    <div class="library-head">
+      <nav class="tabs" aria-label="Libraries">${libraries.map((l) => html`<a class="tab" href="#/library?lib=${l.key}" data-lib="${l.key}"
+        ${l.key === state.lib ? html`aria-current="page"` : ""}>${icon(l.kind === "tv" ? "tv" : "film", { size: 16 })}${l.label}
+        <span class="count">${fmtInt(l.items)}</span></a>`)}</nav>
+      <span class="freshness" data-freshness></span>
     </div>
-    <div class="selection-bar" data-selection hidden></div>
-    <div class="card table-card"><div data-table aria-live="polite"></div></div>
-    <div class="pagination" data-pages></div>`);
+    <div data-banner></div>
+    <section class="card" aria-label="${library().label} items">
+      <div class="toolbar" role="search">
+        <label class="search">${icon("search", { size: 16 })}<span class="visually-hidden">Search</span><input type="search" placeholder="Search title, file or folder"
+          value="${state.q}" data-search aria-keyshortcuts="/"></label>
+        <select data-show aria-label="Show" ${isTv() ? "" : "hidden"}><option value="">All shows</option></select>
+        <select data-season aria-label="Season" ${isTv() ? "" : "hidden"}><option value="">All seasons</option></select>
+        <span class="sort-control"><select data-sort aria-label="Sort by">
+          ${SORTS.map(([v, l]) => html`<option value="${v}" ${state.sort === v ? "selected" : ""}>${l}</option>`)}</select>
+          <button type="button" class="btn btn-icon" data-order></button></span>
+        <button type="button" class="btn" data-filters-toggle aria-controls="library-filters" aria-expanded="${String(panelOpen)}">
+          ${icon("filter", { size: 16 })} Filters <span class="filter-count" data-filter-count hidden></span></button>
+      </div>
+      <div class="toolbar"><div class="chips" role="group" aria-label="Quick filters">${QUICK_FILTERS.filter((f) => f[4] === "primary").map(chip)}</div></div>
+      <div class="filter-panel" id="library-filters" data-filter-panel ${panelOpen ? "" : "hidden"}>
+        ${FILTER_GROUPS.map(([group, title]) => html`<div class="filter-group" role="group" aria-labelledby="fg-${group}">
+          <span class="filter-group-title" id="fg-${group}">${title}</span>
+          <div class="chips">${QUICK_FILTERS.filter((f) => f[4] === group).map(chip)}</div></div>`)}
+        <div class="filter-group" role="group" aria-labelledby="fg-external">
+          <span class="filter-group-title" id="fg-external">External subtitle files (CLI category)</span>
+          <div class="chips">${CATEGORY_ORDER.map((c) => html`<button type="button" class="chip" data-cat="${c}" title="${CATEGORY[c].hint}"
+            aria-pressed="${String(state.categories.includes(c))}"><span class="dot tone-${CATEGORY[c].tone}"></span>${CATEGORY[c].label}</button>`)}</div></div>
+      </div>
+      <div class="active-filters" data-active-filters hidden></div>
+      <div class="bulk-bar" data-selection hidden></div>
+      <div data-table></div>
+      <div data-pages></div>
+      <p class="visually-hidden" role="status" data-status></p>
+    </section>`);
 
   const banner = $("[data-banner]", root);
   const table = $("[data-table]", root);
   const pages = $("[data-pages]", root);
   const selectionBar = $("[data-selection]", root);
+  const activeBox = $("[data-active-filters]", root);
+  const statusLine = $("[data-status]", root);
+  const searchInput = $("[data-search]", root);
+
+  const renderOrder = () => {
+    const button = $("[data-order]", root);
+    const asc = state.order === "asc";
+    button.setAttribute("aria-label", `Sort order: ${asc ? "ascending" : "descending"}. Toggle`);
+    button.title = asc ? "Ascending" : "Descending";
+    setHTML(button, icon(asc ? "arrowUp" : "arrowDown", { size: 16 }));
+  };
 
   const renderBanner = () => {
     const lib = library();
+    const scan = lib.last_successful_scan;
+    setHTML($("[data-freshness]", root), html`${freshnessBadge(lib)}${scan ? html`<span>· ${fmtInt(scan.items)} items · ${fmtInt(scan.directories)} folders</span>` : ""}`);
     const notes = [];
     if (lib.freshness === "unavailable") notes.push(callout("info", "This library has not been scanned yet. Run a scan to build the inventory."));
     if (lib.freshness === "stale") notes.push(callout("warning", html`Showing the last valid inventory
-      (${lib.last_successful_scan ? fmtDate(lib.last_successful_scan.finished_at) : "unknown"}). It may be out of date
-      because the last scan failed or the NAS is unavailable.`));
+      (${scan ? fmtDate(scan.finished_at) : "unknown"}). It may be out of date because the last scan failed or the NAS is unavailable.`));
     if (lib.freshness === "partial") notes.push(callout("warning", html`The last scan completed with
-      ${lib.last_successful_scan.errors.length} problem(s); some folders may be missing.`));
-    setHTML(banner, html`<div class="banner-row"><span>${freshnessBadge(lib)}</span>
-      <span class="muted small">${lib.last_successful_scan ? `${fmtInt(lib.last_successful_scan.items)} items · ${fmtInt(lib.last_successful_scan.directories)} folders` : ""}</span></div>${notes}`);
+      ${scan.errors.length} problem(s); some folders may be missing.`));
+    setHTML(banner, notes);
     for (const a of $all("[data-export]", root)) a.href = exportHref(state, a.dataset.export);
   };
 
@@ -426,26 +542,64 @@ export async function libraryView(root, params, ctx) {
   // "season" = the whole show/season regardless of other filters.
   const scopeKind = () => (state.wholeSeason ? "season" : state.allMatching ? "all_matching" : "selection");
 
+  const renderFilters = () => {
+    for (const el of $all("[data-quick]", root)) el.setAttribute("aria-pressed", String(state[el.dataset.quick]));
+    for (const el of $all("[data-cat]", root)) el.setAttribute("aria-pressed", String(state.categories.includes(el.dataset.cat)));
+    if (searchInput.value.trim() !== state.q) searchInput.value = state.q;
+    const hidden = QUICK_FILTERS.filter(([k, , , , g]) => g !== "primary" && state[k]).length + state.categories.length;
+    const count = $("[data-filter-count]", root);
+    count.hidden = !hidden;
+    count.textContent = String(hidden);
+    $("[data-filters-toggle]", root).setAttribute("aria-label", `Filters${hidden ? ` (${hidden} active in the panel)` : ""}`);
+    const active = [];
+    if (state.q) active.push(["q", `Search: “${state.q}”`]);
+    if (state.show) active.push(["show", `Show: ${state.show}`]);
+    if (state.season) active.push(["season", seasonName(state.season)]);
+    for (const [key, , label] of QUICK_FILTERS) if (state[key]) active.push([`quick:${key}`, label]);
+    for (const c of state.categories) active.push([`cat:${c}`, `External: ${CATEGORY[c].label}`]);
+    activeBox.hidden = !active.length;
+    setHTML(activeBox, active.length ? html`<span class="chip-label">Active filters</span>${active.map(([key, label]) => html`<span class="filter-chip">${label}
+        <button type="button" data-remove-filter="${key}" aria-label="Remove filter: ${label}" title="Remove filter">${icon("x", { size: 12 })}</button></span>`)}
+      <button type="button" class="btn btn-ghost btn-xs" data-clear-filters>Clear all</button>` : "");
+  };
+
+  const SCOPE_BADGE = {
+    selection: ["Selected items", "muted"], all_matching: ["All matching filters", "info"],
+    season: ["Entire season", "violet"], library: ["Entire library", "warning"],
+  };
+
   const renderSelection = () => {
     const season = seasonInfo();
     const count = state.wholeSeason ? season?.episodes || 0 : state.allMatching ? listing?.total || 0 : state.selected.size;
     selectionBar.hidden = count === 0 && !(listing && listing.total);
+    selectionBar.classList.toggle("has-selection", count > 0);
     const where = [state.show, state.season ? seasonName(state.season) : ""].filter(Boolean).join(" · ");
+    const kind = state.wholeSeason ? "season" : state.allMatching ? (filtersActive() || where ? "all_matching" : "library") : "selection";
     const what = state.wholeSeason ? "in the entire season" : state.allMatching
       ? (filtersActive() || where ? "matching the filters" : "in the entire library")
       : "selected";
-    setHTML(selectionBar, html`<span data-scope-summary><strong>${fmtInt(count)}</strong> ${count === 1 ? "item" : "items"} ${what}${where ? html` · <strong>${where}</strong>` : ""}</span>
-      ${listing && listing.total ? html`<button class="btn btn-xs btn-ghost" data-select-all>${state.allMatching ? "Select individual items" : `Select all ${fmtInt(listing.total)} matching`}</button>` : ""}
-      ${state.show && state.season && season ? html`<button class="btn btn-xs btn-ghost" data-whole-season aria-pressed="${String(state.wholeSeason)}"
-        title="Every episode of this season, ignoring the other filters">${state.wholeSeason ? "Use filters again" : `Entire ${seasonName(state.season)} (${fmtInt(season.episodes)})`}</button>` : ""}
-      ${count ? html`<button class="btn btn-xs btn-ghost" data-clear>Clear</button>
-        <span class="spacer"></span>
-        <button class="btn btn-sm" data-bulk-find title="Search OpenSubtitles (no downloads, no allowance used)">${icon("search")} Find subtitles</button>
-        <button class="btn btn-sm" data-bulk-download title="Plan downloads from stored search results (uses allowance after confirmation)">${icon("download")} Download subtitles</button>
-        <button class="btn btn-sm" data-bulk-discover title="Inspect embedded subtitles of this scope only">${icon("search")} Discover embedded</button>
-        <button class="btn btn-sm" data-bulk-extract-ptbr title="Extract embedded Brazilian Portuguese tracks (no OpenAI calls)">${icon("extract")} Extract PT-BR</button>
-        <button class="btn btn-sm" data-bulk-extract>${icon("extract")} Extract English</button>
-        <button class="btn btn-sm btn-primary" data-bulk-translate>${icon("translate")} Plan translation</button>` : ""}`);
+    setHTML(selectionBar, html`<div class="bulk-summary">${count ? badge(...SCOPE_BADGE[kind], "Batch actions apply to exactly this scope; the server verifies it again")
+        : icon("layers", { size: 16 })}
+        <span data-scope-summary><strong>${fmtInt(count)}</strong> ${count === 1 ? "item" : "items"} ${what}${where ? html` · <strong>${where}</strong>` : ""}</span></div>
+      <div class="btn-group selection-bar">
+        ${listing && listing.total ? html`<button type="button" class="btn btn-xs btn-ghost" data-select-all aria-pressed="${String(state.allMatching)}">${state.allMatching
+          ? "Select individual items" : `Select all ${fmtInt(listing.total)} matching`}</button>` : ""}
+        ${state.show && state.season && season ? html`<button type="button" class="btn btn-xs btn-ghost" data-whole-season aria-pressed="${String(state.wholeSeason)}"
+          title="Every episode of this season, ignoring the other filters">${state.wholeSeason ? "Use filters again" : `Entire ${seasonName(state.season)} (${fmtInt(season.episodes)})`}</button>` : ""}
+        ${count ? html`<button type="button" class="btn btn-xs btn-ghost" data-clear>${icon("x", { size: 14 })} Clear</button>` : ""}
+      </div>
+      ${count ? html`<div class="bulk-actions">
+        <button type="button" class="btn btn-sm" data-bulk-find title="Search OpenSubtitles (no downloads, no allowance used)">${icon("search", { size: 16 })} Find subtitles</button>
+        <button type="button" class="btn btn-sm" data-bulk-download title="Plan downloads from stored search results (uses allowance only after confirmation)">${icon("download", { size: 16 })} Download subtitles</button>
+        <button type="button" class="btn btn-sm btn-primary" data-bulk-translate title="Plan a paid OpenAI translation (estimate shown before confirming)">${icon("translate", { size: 16 })} Plan translation</button>
+        ${menuButton({
+          label: "More batch actions", text: "More", iconName: "more", btnClass: "btn btn-sm",
+          items: [
+            { label: "Discover embedded", icon: "search", attrs: { "data-bulk-discover": "" }, title: "Inspect embedded subtitles of this scope only (read-only)" },
+            { label: "Extract PT-BR…", icon: "extract", attrs: { "data-bulk-extract-ptbr": "" }, title: "Extract embedded Brazilian Portuguese tracks (no OpenAI calls)" },
+            { label: "Extract English…", icon: "extract", attrs: { "data-bulk-extract": "" }, title: "Extract embedded English tracks (no OpenAI calls)" },
+          ],
+        })}</div>` : html`<span class="muted xsmall bulk-hint">Select rows, or select all matching items, to run a batch action.</span>`}`);
   };
 
   // Any filter change invalidates the selection: ids chosen under other filters
@@ -456,41 +610,60 @@ export async function libraryView(root, params, ctx) {
     state.wholeSeason = false;
   };
 
+  const tableMarkup = () => html`<div class="table-wrap"><table class="table table-cards library-table">
+    <thead><tr><th class="col-check"><input type="checkbox" data-select-page aria-label="Select all items on this page"
+        ${state.allMatching || state.wholeSeason ? "checked disabled" : ""}></th>
+      <th>${isTv() ? "Episode" : "Movie"}</th><th>PT-BR coverage</th><th>Subtitles</th><th>Recommendation</th>
+      <th class="col-actions"><span class="visually-hidden">Actions</span></th></tr></thead>
+    <tbody>${rows(listing.items, state)}</tbody></table></div>`;
+
+  const setBusy = (busy) => {
+    // Rows from the previous filters stay visible but cannot be selected or acted on.
+    table.classList.toggle("is-loading", busy);
+    table.inert = busy;
+    if (busy) table.setAttribute("aria-busy", "true");
+    else table.removeAttribute("aria-busy");
+  };
+
   const load = async () => {
+    if (stopped) return; // a late debounce or season load after leaving the page
     syncUrl(state);
     renderBanner();
+    renderFilters();
     if (controller) controller.abort();
     controller = new AbortController();
-    setHTML(table, html`<div class="loading">Loading…</div>`);
+    if (table.firstElementChild && listing) setBusy(true);
+    else setHTML(table, skeletonRows(8));
     try {
       listing = await api.get("/api/library/items", {
         ...apiFilters(state), sort: state.sort, order: state.order, page: state.page, page_size: state.page_size,
       }, controller.signal);
     } catch (error) {
-      if (error.name === "AbortError") return;
-      setHTML(table, errorBox(error.message));
+      if (error.name === "AbortError" || stopped) return;
+      setBusy(false);
+      setHTML(table, html`<div class="card-body">${errorBox(error.message)}<button type="button" class="btn btn-sm" data-retry>${icon("refresh", { size: 14 })} Retry</button></div>`);
       return;
     }
+    if (stopped) return;
+    setBusy(false);
     for (const it of listing.items) keyOf.set(it.id, it.item_key);
     if (!listing.items.length) {
-      setHTML(table, emptyState("Nothing matches", library().items ? "Adjust the filters or search." : "Scan the library to populate the inventory."));
+      setHTML(table, !library().items
+        ? emptyState("Library not scanned yet", "Scan the library to build the inventory of videos and subtitles.",
+          html`<button type="button" class="btn btn-primary" data-scan-empty="library">${icon("refresh", { size: 16 })} Scan now</button>`, "library")
+        : emptyState("No items match", "Adjust the search or the filters.",
+          filtersActive() || state.show || state.season ? html`<button type="button" class="btn" data-clear-filters>Clear all filters</button>` : "", "filter"));
     } else {
-      setHTML(table, html`<div class="table-wrap"><table class="table stack">
-        <thead><tr><th class="col-check"><input type="checkbox" data-select-page aria-label="Select page"></th>
-          <th>${library().kind === "tv" ? "Episode" : "Movie"}</th><th>PT-BR coverage</th><th>External</th><th>Embedded</th>
-          <th>Recommended</th><th>Translation</th></tr></thead>
-        <tbody>${rows(listing.items, state)}</tbody></table></div>`);
+      setHTML(table, tableMarkup());
     }
-    setHTML(pages, listing.pages > 1 ? html`<button class="btn btn-sm" data-page="${state.page - 1}" ${state.page <= 1 ? "disabled" : ""}>Previous</button>
-      <span class="muted">Page ${state.page} of ${listing.pages} · ${fmtInt(listing.total)} items</span>
-      <button class="btn btn-sm" data-page="${state.page + 1}" ${state.page >= listing.pages ? "disabled" : ""}>Next</button>`
-      : html`<span class="muted">${fmtInt(listing.total)} items</span>`);
+    setHTML(pages, listing.total ? pager({ page: state.page, pages: listing.pages, total: listing.total, pageSize: state.page_size, noun: isTv() ? "episodes" : "movies" }) : "");
+    statusLine.textContent = `${fmtInt(listing.total)} ${listing.total === 1 ? "item" : "items"} found`;
     renderSelection();
   };
 
   const loadShows = async () => {
     const select = $("[data-show]", root);
-    if (library().kind !== "tv") {
+    if (!isTv()) {
       select.hidden = true;
       return;
     }
@@ -504,7 +677,7 @@ export async function libraryView(root, params, ctx) {
   // Season options come from the inventory of the selected show (or of all shows).
   const loadSeasons = async () => {
     const select = $("[data-season]", root);
-    if (library().kind !== "tv") {
+    if (!isTv()) {
       select.hidden = true;
       state.season = "";
       return;
@@ -541,30 +714,82 @@ export async function libraryView(root, params, ctx) {
 
   const started = (job) => navigate(`/jobs/${job.id}`);
 
-  const openDetail = async (id) => {
+  const openDetail = async (id, initialTab = "overview") => {
+    const page = pageToken();
     let item;
     try {
       item = await api.get(`/api/library/items/${id}`);
     } catch (error) {
-      toast(error.message, "danger");
+      if (!page.stale()) toast(error.message, "danger");
       return;
     }
+    if (page.stale()) return;
     const one = { [item.id]: item.item_key };
-    const modal = openModal({ title: item.kind === "episode" ? `${item.show_name} · ${item.display_name}` : item.title, wide: true, body: detailBody(item) });
-    on(modal.content, "click", "[data-translate-file]", (_ev, el) => {
-      modal.close();
+    const tabsId = `detail-${item.id}`;
+    const ptbrTracks = (item.embedded || []).filter((t) => t.ptbr_eligible);
+    const defaultPtbr = ptbrTracks.some((t) => t.ptbr_selected);
+    const optional = defaultPtbr && item.coverage?.status === "PT_BR";
+    const tabs = [
+      { key: "overview", label: "Overview", icon: "dashboard" },
+      { key: "external", label: "External subtitles", icon: "file", count: item.external.length },
+      { key: "embedded", label: "Embedded tracks", icon: "layers", count: item.embedded === null ? null : item.embedded.length },
+      { key: "find", label: "Find subtitles", icon: "globe" },
+      { key: "history", label: "History", icon: "history", count: item.backups || null },
+    ];
+    const modal = openModal({
+      title: detailTitle(item),
+      label: "media details",
+      subtitle: html`${item.kind === "episode" ? html`<span>${item.season_label || itemSeason(item)}</span><span aria-hidden="true">·</span>` : ""}
+        ${coverageBadge(item.coverage_status, item.coverage_reason)}${recommendationBadge(item.recommendation, { short: true })}
+        <span class="file-name truncate" title="${item.rel_path}">${item.display_name}</span>`,
+      wide: true,
+      tabs: tabList({ id: tabsId, tabs, active: initialTab, label: "Media details sections", attr: "data-detail-tab" }),
+      body: html`${tabPanel(tabsId, "overview", initialTab, overviewPanel(item))}
+        ${tabPanel(tabsId, "external", initialTab, externalPanel(item))}
+        ${tabPanel(tabsId, "embedded", initialTab, trackTable(item))}
+        ${tabPanel(tabsId, "find", initialTab, "")}
+        ${tabPanel(tabsId, "history", initialTab, "")}`,
+      footer: html`<p class="footer-note">Nothing runs until you review and confirm a plan.</p>
+        <button type="button" class="btn" data-find-subtitles title="Search OpenSubtitles (free) and choose a subtitle to download">${icon("globe", { size: 16 })} Find subtitles</button>
+        <button type="button" class="btn" data-plan-extract-ptbr ${defaultPtbr ? "" : "disabled"}
+          title="${defaultPtbr ? `Write the embedded Brazilian Portuguese track as a .pt-BR.srt file (no OpenAI calls)${optional ? "; optional, PT-BR is already available" : ""}`
+            : "No standard embedded PT-BR text track to extract by default; pick a track in Embedded tracks"}">${icon("extract", { size: 16 })} Extract PT-BR${optional ? " (optional)" : ""}</button>
+        <button type="button" class="btn" data-plan-extract ${item.extract_status === "ELIGIBLE" ? "" : "disabled"}
+          title="${item.extract_status === "ELIGIBLE" ? "Write the embedded English track as an .en.srt file (no OpenAI calls)" : item.extract_reason}">${icon("extract", { size: 16 })} Extract English</button>
+        <button type="button" class="btn ${item.translate_status === "TRANSLATE" ? "btn-primary" : ""}" data-plan-translate ${item.translate_status === "TRANSLATE" ? "" : "disabled"}
+          title="${item.translate_status === "TRANSLATE" ? "Plan a paid OpenAI translation (estimate first)" : item.translate_reason}">${icon("translate", { size: 16 })} Plan translation</button>`,
+    });
+    const dialog = modal.dialog;
+    const mounted = {};
+    const offs = [];
+    const mount = async (key) => {
+      if (mounted[key] || (key !== "find" && key !== "history")) return;
+      mounted[key] = true;
+      const panel = document.getElementById(`${tabsId}-panel-${key}`);
+      const off = key === "find"
+        ? await mountFindSubtitles(panel, item, { onStarted: started })
+        : await mountHistory(panel, item, { onStarted: started });
+      offs.push(off);
+    };
+    const showTab = (key) => {
+      const tab = document.getElementById(`${tabsId}-tab-${key}`);
+      if (tab) selectTab(tab, { focus: true });
+    };
+    offs.push(bindTabs(dialog, (key) => mount(key)));
+    dialog.addEventListener("close", () => offs.forEach((off) => off && off()));
+    mount(initialTab);
+    // Plans and tools open on top of the details; cancelling returns here.
+    on(dialog, "click", "[data-translate-file]", (_ev, el) => {
       navigate(`/translate?lib=${encodeURIComponent(item.library)}&item=${item.id}&file=${encodeURIComponent(el.dataset.translateFile)}`);
     });
-    on(modal.content, "click", "[data-extract-track]", (_ev, el) => {
-      modal.close();
+    on(dialog, "click", "[data-extract-track]", (_ev, el) => {
       planExtraction(item.library, {
         item_ids: [item.id],
         item_keys: one,
         track_overrides: { [String(item.id)]: { [el.dataset.video]: Number(el.dataset.extractTrack) } },
       }, started);
     });
-    on(modal.content, "click", "[data-extract-ptbr-track]", (_ev, el) => {
-      modal.close();
+    on(dialog, "click", "[data-extract-ptbr-track]", (_ev, el) => {
       planExtraction(item.library, {
         item_ids: [item.id],
         item_keys: one,
@@ -572,30 +797,16 @@ export async function libraryView(root, params, ctx) {
         track_overrides: { [String(item.id)]: { [el.dataset.video]: Number(el.dataset.extractPtbrTrack) } },
       }, started);
     });
-    on(modal.content, "click", "[data-plan-extract]", () => {
-      modal.close();
-      planExtraction(item.library, { item_ids: [item.id], item_keys: one }, started);
-    });
-    on(modal.content, "click", "[data-plan-extract-ptbr]", () => {
-      modal.close();
+    on(dialog, "click", "[data-plan-extract]", () => planExtraction(item.library, { item_ids: [item.id], item_keys: one }, started));
+    on(dialog, "click", "[data-plan-extract-ptbr]", () => {
       planExtraction(item.library, { item_ids: [item.id], item_keys: one, language: "pt-BR" }, started);
     });
-    on(modal.content, "click", "[data-plan-translate]", () => {
-      modal.close();
-      batchTranslateDialog({ library: item.library, selection: { label: "1 item", body: { item_ids: [item.id], item_keys: one } }, settings, onStarted: started });
+    on(dialog, "click", "[data-plan-translate]", () => {
+      batchTranslateDialog({ library: item.library, selection: { label: `1 item — ${detailTitle(item)}`, body: { item_ids: [item.id], item_keys: one } }, settings, onStarted: started });
     });
-    on(modal.content, "click", "[data-find-subtitles]", () => {
-      modal.close();
-      findSubtitlesDialog(item, { onStarted: started });
-    });
-    on(modal.content, "click", "[data-timing-file]", (_ev, el) => {
-      modal.close();
-      timingDialog(item, el.dataset.timingFile, { onStarted: started });
-    });
-    on(modal.content, "click", "[data-history]", () => {
-      modal.close();
-      historyDialog(item, { onStarted: started });
-    });
+    on(dialog, "click", "[data-find-subtitles]", () => showTab("find"));
+    on(dialog, "click", "[data-goto-tab]", (_ev, el) => showTab(el.dataset.gotoTab));
+    on(dialog, "click", "[data-timing-file]", (_ev, el) => timingDialog(item, el.dataset.timingFile, { onStarted: started }));
   };
 
   const reload = debounce(() => {
@@ -603,7 +814,35 @@ export async function libraryView(root, params, ctx) {
     load();
   }, 300);
 
+  const changeFilters = () => {
+    state.page = 1;
+    resetSelection();
+    load();
+  };
+
+  const scan = async (el, kind) => {
+    el.disabled = true;
+    try {
+      const result = await api.post("/api/scans", { libraries: [state.lib], kind });
+      toast(result.created ? `Scan job #${result.job_id} queued` : `A scan is already running (job #${result.job_id})`, "success");
+      navigate(`/jobs/${result.job_id}`);
+    } catch (error) {
+      toast(error.message, "danger");
+    } finally {
+      el.disabled = false;
+    }
+  };
+
+  const onSlash = (ev) => {
+    if (ev.key !== "/" || ev.ctrlKey || ev.metaKey || ev.altKey || document.querySelector("dialog[open]")) return;
+    if (ev.target.closest("input, select, textarea, [contenteditable]")) return;
+    ev.preventDefault();
+    searchInput.focus();
+  };
+  document.addEventListener("keydown", onSlash);
+
   const offs = [
+    () => document.removeEventListener("keydown", onSlash),
     on(root, "input", "[data-search]", (_ev, el) => {
       state.q = el.value.trim();
       resetSelection();
@@ -622,38 +861,63 @@ export async function libraryView(root, params, ctx) {
     }),
     on(root, "change", "[data-season]", (_ev, el) => {
       state.season = el.value;
-      state.page = 1;
-      resetSelection();
+      changeFilters();
+    }),
+    on(root, "click", "[data-order]", () => {
+      state.order = state.order === "asc" ? "desc" : "asc";
+      renderOrder();
       load();
     }),
-    on(root, "click", "[data-order]", (_ev, el) => {
-      state.order = state.order === "asc" ? "desc" : "asc";
-      el.textContent = state.order === "asc" ? "↑" : "↓";
-      load();
+    on(root, "click", "[data-filters-toggle]", (_ev, el) => {
+      panelOpen = !panelOpen;
+      $("[data-filter-panel]", root).hidden = !panelOpen;
+      el.setAttribute("aria-expanded", String(panelOpen));
+      writePref(PANEL_PREF, panelOpen ? "open" : "closed");
     }),
     on(root, "click", "[data-cat]", (_ev, el) => {
       const c = el.dataset.cat;
       state.categories = state.categories.includes(c) ? state.categories.filter((x) => x !== c) : [...state.categories, c];
-      el.setAttribute("aria-pressed", state.categories.includes(c));
-      state.page = 1;
-      resetSelection();
-      load();
+      changeFilters();
     }),
     on(root, "click", "[data-quick]", (_ev, el) => {
       const key = el.dataset.quick;
       state[key] = !state[key];
-      el.setAttribute("aria-pressed", state[key]);
-      state.page = 1;
-      resetSelection();
-      load();
+      changeFilters();
     }),
-    on(root, "click", "[data-lib]", (_ev, el) => {
-      navigate(`/library?lib=${el.dataset.lib}`);
+    on(root, "click", "[data-remove-filter]", async (_ev, el) => {
+      const [kind, value] = el.dataset.removeFilter.split(":");
+      if (kind === "q") state.q = "";
+      else if (kind === "quick") state[value] = false;
+      else if (kind === "cat") state.categories = state.categories.filter((c) => c !== value);
+      else if (kind === "season") {
+        state.season = "";
+        $("[data-season]", root).value = "";
+      } else if (kind === "show") {
+        state.show = "";
+        $("[data-show]", root).value = "";
+        await loadSeasons().catch(() => {});
+      }
+      changeFilters();
+      $("[data-search]", root).focus({ preventScroll: true });
+    }),
+    on(root, "click", "[data-clear-filters]", async () => {
+      state.q = "";
+      state.categories = [];
+      for (const [key] of QUICK_FILTERS) state[key] = false;
+      const hadShow = Boolean(state.show);
+      state.show = "";
+      state.season = "";
+      $("[data-show]", root).value = "";
+      if (hadShow) await loadSeasons().catch(() => {});
+      $("[data-season]", root).value = "";
+      changeFilters();
+      searchInput.focus({ preventScroll: true });
     }),
     on(root, "click", "[data-page]", (_ev, el) => {
       state.page = Number(el.dataset.page);
       load();
-      root.scrollIntoView({ behavior: "smooth", block: "start" });
+      root.scrollIntoView?.({ block: "start" });
+      window.scrollTo({ top: 0 });
     }),
     on(root, "change", "[data-select]", (_ev, el) => {
       const id = Number(el.dataset.select);
@@ -676,6 +940,7 @@ export async function libraryView(root, params, ctx) {
     on(root, "click", "[data-select-all]", () => {
       state.allMatching = !state.allMatching;
       state.wholeSeason = false;
+      state.selected.clear();
       load();
     }),
     on(root, "click", "[data-whole-season]", () => {
@@ -688,7 +953,18 @@ export async function libraryView(root, params, ctx) {
       resetSelection();
       load();
     }),
+    on(root, "click", "[data-retry]", () => load()),
     on(root, "click", "[data-open]", (_ev, el) => openDetail(Number(el.dataset.open))),
+    on(root, "click", "[data-row-tab]", (_ev, el) => openDetail(Number(el.dataset.id), el.dataset.rowTab)),
+    on(root, "click", "[data-row-extract]", (_ev, el) => {
+      const id = Number(el.dataset.rowExtract);
+      planExtraction(state.lib, { item_ids: [id], item_keys: keysFor([id]) }, started);
+    }),
+    on(root, "click", "[data-row-translate]", (_ev, el) => {
+      const id = Number(el.dataset.rowTranslate);
+      const item = listing.items.find((it) => it.id === id);
+      batchTranslateDialog({ library: state.lib, selection: { label: `1 item — ${item ? item.display_name : `#${id}`}`, body: { item_ids: [id], item_keys: keysFor([id]) } }, settings, onStarted: started });
+    }),
     on(root, "click", "[data-bulk-translate]", () => {
       batchTranslateDialog({ library: state.lib, selection: selectionPayload(), settings, onStarted: started });
     }),
@@ -704,10 +980,15 @@ export async function libraryView(root, params, ctx) {
     on(root, "click", "[data-bulk-download]", () => {
       providerBatchDialog({ library: state.lib, selection: selectionPayload(), mode: "download", onStarted: started });
     }),
-    on(root, "click", "[data-bulk-discover]", async (_ev, el) => {
+    on(root, "click", "[data-bulk-discover]", async () => {
       const selection = selectionPayload();
-      if (!confirm(`Inspect embedded subtitles for: ${selection.label}? This reads the videos (read-only).`)) return;
-      el.disabled = true;
+      const ok = await confirmDialog({
+        title: "Discover embedded subtitles?",
+        body: html`<p><strong>Scope:</strong> ${selection.label}</p>
+          <p class="small">ffprobe reads the videos of this scope only (read-only). Nothing is written and no provider or OpenAI request is made.</p>`,
+        confirmLabel: "Start discovery", iconName: "search",
+      });
+      if (!ok) return;
       try {
         const body = { kind: "coverage", libraries: [state.lib], scope: selection.body.scope };
         if (selection.body.item_ids) {
@@ -720,28 +1001,19 @@ export async function libraryView(root, params, ctx) {
         navigate(`/jobs/${result.job_id}`);
       } catch (error) {
         toast(error.message, "danger");
-      } finally {
-        el.disabled = false;
       }
     }),
-    on(root, "click", "[data-scan]", async (_ev, el) => {
-      el.disabled = true;
-      try {
-        const result = await api.post("/api/scans", { libraries: [state.lib], kind: el.dataset.scan });
-        toast(result.created ? `Scan job #${result.job_id} queued` : `A scan is already running (job #${result.job_id})`, "success");
-        navigate(`/jobs/${result.job_id}`);
-      } catch (error) {
-        toast(error.message, "danger");
-      } finally {
-        el.disabled = false;
-      }
-    }),
+    on(root, "click", "[data-scan]", (_ev, el) => scan(el, el.dataset.scan)),
+    on(root, "click", "[data-scan-empty]", (_ev, el) => scan(el, el.dataset.scanEmpty)),
   ];
 
+  renderOrder();
   await loadShows().catch(() => {});
   await loadSeasons().catch(() => {});
   await load();
   return () => {
+    stopped = true;
+    reload.cancel();
     if (controller) controller.abort();
     offs.forEach((off) => off());
   };

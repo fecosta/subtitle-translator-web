@@ -1148,6 +1148,20 @@ def test_login_failure_before_download_is_not_an_uncertain_download(
     assert not (video.parent / f"{video.stem}.pt-BR.srt").exists()
 
 
+def test_failed_search_keeps_its_error_kind_for_display(
+    papi: Any, opensubs: FakeOpenSubtitles, media: Path
+) -> None:
+    _movie_library(media)
+    _scan(papi)
+    item = _item(papi)
+    opensubs.search_status = [403]
+    response = papi.post("/api/provider/search", json={"item_id": item["id"]})
+    assert response.status_code == 502 and response.json()["provider_error"] == "auth_failed"
+    stored = papi.get("/api/provider/search", params={"item_id": item["id"]}).json()["search"]
+    assert stored["status"] == "error" and stored["error_kind"] == "auth_failed"
+    assert opensubs.count("/api/v1/download") == 0
+
+
 def test_rate_limit_mentioning_allowed_is_not_quota_exhaustion() -> None:
     fake = FakeOpenSubtitles(download_status=429)
     fake.download_message = "Throttle limit reached: 5 requests allowed per 1 second"
