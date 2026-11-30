@@ -1,74 +1,162 @@
 import { api } from "../api.js";
 import {
-  COVERAGE, JOB_TYPE, badge, callout, coverageBar, coverageLegend, emptyState, errorBox, fmtOffset, freshnessBadge,
-  jobCategoryBadge, progressBar, statusBadge, toast,
+  COVERAGE, allowanceText, badge, callout, coverageBar, coverageLegend, emptyState, errorBox, fmtOffset, freshnessBadge,
+  humanize, pageHeader, progressBar, toast,
 } from "../components.js";
-import { fmtDate, fmtInt, fmtRelative, fmtUSD, html, on, setHTML } from "../dom.js";
+import { fmtDate, fmtInt, fmtRelative, fmtUSD, html, on, percent, setHTML } from "../dom.js";
 import { icon } from "../icons.js";
+import { jobsTable } from "./jobs.js";
 
-export function jobRow(job) {
-  const active = job.status === "running";
-  const total = job.batches_total || job.total_items;
-  const done = job.batches_total ? job.batches_done : job.processed_items;
-  return html`<a class="job-row" href="#/jobs/${job.id}">
-    <div class="job-row-main">
-      <div class="job-row-title"><span class="muted">#${job.id}</span> ${job.title}</div>
-      <div class="muted small">${JOB_TYPE[job.type] || job.type} · ${fmtRelative(job.created_at)}
-        ${job.current_item ? html` · <span class="truncate">${job.current_item}</span>` : ""}</div>
-      ${active || job.status === "paused" ? progressBar(done, total, { label: `Job ${job.id} progress`, indeterminate: active && !total }) : ""}
-    </div>
-    <div class="job-row-side">${statusBadge(job.status)}
-      ${job.paid ? html`<span class="small muted" title="Paid OpenAI work (estimate)">${fmtUSD(job.cost_usd)}</span>`
-        : jobCategoryBadge(job)}</div>
-  </a>`;
+function sum(libraries, key) {
+  return libraries.reduce((total, lib) => total + (lib.summary?.[key] || 0), 0);
 }
 
-function spendingBars(days) {
-  const max = Math.max(...days.map((d) => d.cost_usd + d.uncertain_estimate_usd), 0.0001);
-  return html`<div class="bars" role="img" aria-label="Estimated spending, last ${days.length} days">
-    ${days.map((d) => html`<span class="bar" data-pct="${((d.cost_usd / max) * 100).toFixed(1)}"
-      title="${d.day}: ${fmtUSD(d.cost_usd)}${d.uncertain_requests ? ` (+${d.uncertain_requests} uncertain)` : ""}"></span>`)}
+function kpis(data) {
+  const libs = data.libraries;
+  const total = sum(libs, "total");
+  const covered = sum(libs, "ptbr_effective");
+  const review = sum(libs, "needs_review");
+  const discovery = sum(libs, "discovery_incomplete");
+  const byKind = (kind) => libs.filter((l) => l.kind === kind).reduce((n, l) => n + (l.summary?.total || 0), 0);
+  return html`<div class="kpis" data-kpis>
+    <section class="card kpi"><div class="kpi-label">${icon("library", { size: 16 })} Media items</div>
+      <div class="kpi-value" data-kpi="total">${fmtInt(total)}</div>
+      <div class="kpi-sub">${fmtInt(byKind("movie"))} movies · ${fmtInt(byKind("tv"))} episodes</div></section>
+    <section class="card kpi"><div class="kpi-label">${icon("checkCircle", { size: 16 })} Effective PT-BR coverage</div>
+      <div class="kpi-value" data-kpi="coverage">${total ? `${percent(covered, total)}%` : "—"}</div>
+      ${progressBar(covered, total, { label: "Effective PT-BR coverage", tone: "success" })}
+      <div class="kpi-sub">${fmtInt(covered)} of ${fmtInt(total)} items · external file or embedded track, each counted once</div></section>
+    <section class="card kpi"><div class="kpi-label">${icon("captions", { size: 16 })} Missing PT-BR</div>
+      <div class="kpi-value" data-kpi="missing">${fmtInt(sum(libs, "missing_pt_br"))}</div>
+      <div class="kpi-sub">Inspected items without standard Brazilian Portuguese</div></section>
+    <section class="card kpi"><div class="kpi-label">${icon("alert", { size: 16 })} Needs attention</div>
+      <div class="kpi-value" data-kpi="attention">${fmtInt(review + discovery)}</div>
+      <div class="kpi-sub">${fmtInt(review)} to review · ${fmtInt(discovery)} discovery incomplete</div></section>
   </div>`;
+}
+
+/** Linked, counted recommended actions; counts are the server's summary fields. */
+function actionRows(lib) {
+  const s = lib.summary;
+  const base = `#/library?lib=${lib.key}`;
+  const rows = [
+    ["discovery_incomplete", "Discover embedded subtitles", "Not inspected yet, or inspection failed", "search", "discovery_incomplete"],
+    ["needs_review", "Review existing Portuguese", "Generic, partial or SDH-only PT, or conflicting metadata", "alert", "needs_review"],
+    ["missing_pt_br", "Missing PT-BR", "Search OpenSubtitles or translate from English", "globe", "missing"],
+    ["translatable", "Ready to translate", "English source, nothing Portuguese (paid, needs a plan)", "translate", "translatable"],
+    ["extract_ptbr", "Extract embedded PT-BR", "Optional: write a .pt-BR.srt file, no cost", "extract", "extract_ptbr"],
+    ["extractable", "English extractable", "Embedded English text track eligible for extraction", "extract", "extractable"],
+    ["generic_pt", "Generic Portuguese", "Portuguese not confirmed as Brazilian", "captions", "generic_pt"],
+  ];
+  return html`<div class="action-list">${rows.map(([key, label, hint, ic, param]) => html`<a class="action-row" href="${base}&${param}=1"
+      title="Open the ${lib.label} library filtered to: ${label}">
+    ${icon(ic, { size: 16 })}<span class="action-label">${label}<small>${hint}</small></span>
+    <strong data-stat="${key === "missing_pt_br" ? "missing" : key}" class="${s[key] ? "" : "muted"}">${fmtInt(s[key])}</strong>
+    ${icon("chevronRight", { size: 16, className: "chev" })}</a>`)}</div>`;
 }
 
 function libraryCard(lib) {
   const s = lib.summary;
   const unit = lib.kind === "tv" ? "episodes" : "movies";
-  return html`<section class="card library-card">
+  // ptbr_external / ptbr_embedded overlap by ptbr_both: split them without double counting.
+  const both = s.ptbr_both || 0;
+  const externalOnly = Math.max(0, (s.ptbr_external || 0) - both);
+  const embeddedOnly = Math.max(0, (s.ptbr_embedded || 0) - both);
+  return html`<section class="card library-card" data-library="${lib.key}">
     <header class="card-header">
       <h2>${icon(lib.kind === "tv" ? "tv" : "film")} ${lib.label}</h2>
-      <div>${freshnessBadge(lib)}</div>
+      ${freshnessBadge(lib)}
     </header>
-    <div class="big-number">${fmtInt(s.total)} <span>${unit}</span></div>
-    <h3 class="subhead">Effective PT-BR coverage <span class="muted small">external files + embedded tracks</span></h3>
-    ${coverageBar(s.effective || {}, s.total, COVERAGE, "Effective PT-BR coverage")}
-    ${coverageLegend(s.effective || {}, COVERAGE, { hideEmpty: true })}
-    <div class="stat-row tight" data-coverage-stats>
-      <a class="stat link" href="#/library?lib=${lib.key}&ptbr_available=1" title="Each item counted once, external and/or embedded">
-        <span>PT-BR available</span><strong data-stat="ptbr_effective">${fmtInt(s.ptbr_effective)}</strong>
-        <small class="muted">${fmtInt(s.ptbr_external)} external · ${fmtInt(s.ptbr_embedded)} embedded${s.ptbr_both ? ` · ${fmtInt(s.ptbr_both)} both` : ""}</small></a>
-      <a class="stat link" href="#/library?lib=${lib.key}&extract_ptbr=1" title="Embedded PT-BR text tracks without an external .pt-BR.srt">
-        <span>PT-BR extractable</span><strong data-stat="extract_ptbr">${fmtInt(s.extract_ptbr)}</strong></a>
-      <a class="stat link" href="#/library?lib=${lib.key}&generic_pt=1"><span>Generic PT</span><strong data-stat="generic_pt">${fmtInt(s.generic_pt)}</strong></a>
-      <a class="stat link" href="#/library?lib=${lib.key}&translatable=1"><span>Needs translation</span><strong data-stat="translatable">${fmtInt(s.translatable)}</strong></a>
-      <a class="stat link" href="#/library?lib=${lib.key}&needs_review=1"><span>Needs review</span><strong data-stat="needs_review">${fmtInt(s.needs_review)}</strong></a>
-      <a class="stat link" href="#/library?lib=${lib.key}&missing=1" title="No PT-BR anywhere (inspected items only)"><span>Missing PT-BR</span><strong>${fmtInt(s.missing_pt_br)}</strong></a>
-      <a class="stat link" href="#/library?lib=${lib.key}&extractable=1"><span>English extractable</span><strong>${fmtInt(s.extractable)}</strong></a>
-      <a class="stat link" href="#/library?lib=${lib.key}&discovery_incomplete=1" title="Embedded subtitles not inspected or inspection failed">
-        <span>Discovery incomplete</span><strong data-stat="discovery_incomplete">${fmtInt(s.discovery_incomplete)}</strong></a>
+    <div class="card-body">
+      <div class="lib-summary"><span class="big" data-stat="ptbr_effective">${fmtInt(s.ptbr_effective)}</span>
+        <span class="of">of ${fmtInt(s.total)} ${unit} have PT-BR</span>
+        <span class="pct">${s.total ? `${percent(s.ptbr_effective, s.total)}%` : "—"}</span></div>
+      ${coverageBar(s.effective || {}, s.total, COVERAGE, `${lib.label} effective PT-BR coverage`)}
+      ${coverageLegend(s.effective || {}, COVERAGE, { hideEmpty: true })}
+      <div class="source-split" title="Where the PT-BR of covered items comes from (each item counted once)">
+        <a class="stat" href="#/library?lib=${lib.key}&ptbr_external=1"><span>External file only</span><strong>${fmtInt(externalOnly)}</strong></a>
+        <a class="stat" href="#/library?lib=${lib.key}&ptbr_embedded=1"><span>Embedded track only</span><strong>${fmtInt(embeddedOnly)}</strong></a>
+        <div class="stat"><span>Both</span><strong>${fmtInt(both)}</strong></div>
+      </div>
+      <h3 class="subhead">Recommended actions</h3>
+      ${actionRows(lib)}
+      <details class="refine"><summary>External subtitle files (CLI categories)</summary>
+        ${coverageBar(s.categories, s.total, undefined, `${lib.label} external subtitle categories`)}
+        ${coverageLegend(s.categories)}
+      </details>
+      ${lib.last_scan && lib.last_scan.status === "failed" ? callout("warning",
+        html`Last scan failed ${fmtRelative(lib.last_scan.finished_at)}: ${lib.last_scan.message}. Showing the previous inventory.`) : ""}
     </div>
-    <details class="external-categories"><summary class="small">External subtitle files (CLI categories)</summary>
-      ${coverageBar(s.categories, s.total)}
-      ${coverageLegend(s.categories)}
-    </details>
-    ${lib.last_scan && lib.last_scan.status === "failed" ? callout("warning",
-      html`Last scan failed ${fmtRelative(lib.last_scan.finished_at)}: ${lib.last_scan.message}. Showing the previous inventory.`) : ""}
-    <footer class="card-actions">
-      <button class="btn btn-sm" data-action="scan" data-lib="${lib.key}" data-kind="library">${icon("refresh")} Scan</button>
-      <button class="btn btn-sm" data-action="scan" data-lib="${lib.key}" data-kind="coverage">${icon("search")} Discover embedded</button>
-      <a class="btn btn-sm btn-ghost" href="#/library?lib=${lib.key}">Open library</a>
+    <footer class="card-footer">
+      <button class="btn btn-sm" data-action="scan" data-lib="${lib.key}" data-kind="library">${icon("refresh", { size: 16 })} Scan</button>
+      <button class="btn btn-sm" data-action="scan" data-lib="${lib.key}" data-kind="coverage">${icon("search", { size: 16 })} Discover embedded</button>
+      <span class="spacer"></span>
+      <a class="btn btn-sm btn-ghost" href="#/library?lib=${lib.key}">Open library ${icon("chevronRight", { size: 16 })}</a>
     </footer>
   </section>`;
+}
+
+function serviceRow(ok, label, value, title = "") {
+  const state = ok === null ? "warn" : ok ? "ok" : "bad";
+  return html`<li title="${title}"><span class="row"><span class="status-dot ${state}" aria-hidden="true"></span>${label}</span>
+    <span class="${ok === false ? "text-danger" : "muted"}">${value}</span></li>`;
+}
+
+function servicesCard(data) {
+  const { storage, health, provider } = data;
+  const lastScan = data.libraries.map((l) => l.last_successful_scan?.finished_at || 0).reduce((a, b) => Math.max(a, b), 0);
+  const allowance = provider?.allowance || {};
+  return html`<section class="card" data-services><header class="card-header"><h2>${icon("server", { size: 18 })} Services</h2>
+      ${badge(health.status === "ok" ? "Healthy" : "Degraded", health.status === "ok" ? "success" : "warning", "", "badge-dot")}</header>
+    <div class="card-body tight"><ul class="source-list">
+      ${serviceRow(storage.ok, "NAS storage", storage.ok ? "Mounted" : "Unavailable", storage.message)}
+      ${serviceRow(health.worker_alive, "Background worker", health.worker_alive ? "Running" : "Stopped")}
+      ${serviceRow(health.ffmpeg && health.ffprobe, "ffmpeg / ffprobe", `${health.ffmpeg ? "found" : "missing"} / ${health.ffprobe ? "found" : "missing"}`)}
+      ${serviceRow(health.openai_configured ? true : null, "OpenAI", health.openai_configured ? "Configured" : "Not configured")}
+      ${provider ? serviceRow(provider.configured ? true : null, "OpenSubtitles",
+        provider.configured ? (allowance.known ? `${allowanceText(allowance)} downloads left` : "Configured · allowance unknown")
+          : provider.enabled ? "Not configured" : "Disabled",
+        allowance.updated_at ? `Allowance last reported ${fmtDate(allowance.updated_at)}` : "") : ""}
+      ${serviceRow(lastScan ? true : null, "Last successful scan", lastScan ? fmtRelative(lastScan) : "Never", lastScan ? fmtDate(lastScan) : "")}
+    </ul></div>
+    <footer class="card-footer"><span class="muted xsmall">Version ${data.version}</span><span class="spacer"></span>
+      <a class="btn btn-sm btn-ghost" href="#/settings?tab=system">System status ${icon("chevronRight", { size: 16 })}</a></footer>
+  </section>`;
+}
+
+function activityCard(data) {
+  const seen = new Set();
+  const jobs = [...data.jobs.active, ...data.jobs.recent].filter((j) => !seen.has(j.id) && seen.add(j.id)).slice(0, 8);
+  return html`<section class="card card-flush" data-activity><header class="card-header"><h2>${icon("jobs", { size: 18 })} Recent activity</h2>
+      <a href="#/jobs" class="btn btn-sm btn-ghost">All jobs ${icon("chevronRight", { size: 16 })}</a></header>
+    ${jobs.length ? jobsTable(jobs, { compact: true })
+      : emptyState("No jobs yet", "Scans, extractions, downloads and translations appear here.", "", "jobs")}
+  </section>`;
+}
+
+function spendingBars(days) {
+  const max = Math.max(...days.map((d) => d.cost_usd + d.uncertain_estimate_usd), 0.0001);
+  const total = days.reduce((n, d) => n + d.cost_usd, 0);
+  return html`<div class="bars" role="img" aria-label="Estimated OpenAI spending per day, last ${days.length} days: ${fmtUSD(total)} in total">
+    ${days.map((d) => html`<span class="bar ${d.cost_usd ? "" : "zero"}" data-pct="${((d.cost_usd / max) * 100).toFixed(1)}"
+      title="${d.day}: ${fmtUSD(d.cost_usd)}${d.uncertain_requests ? ` (+${d.uncertain_requests} uncertain)` : ""}"></span>`)}
+  </div>${days.length ? html`<div class="bars-axis"><span>${days[0].day}</span><span>${days[days.length - 1].day}</span></div>` : ""}`;
+}
+
+function spendingCard(spend) {
+  return html`<section class="card"><header class="card-header"><h2>${icon("coin", { size: 18 })} OpenAI spending</h2>
+      ${badge("Estimates", "outline", spend.disclaimer)}</header>
+    <div class="card-body">
+      ${spendingBars(spend.daily)}
+      <div class="stat-row">
+        <div class="stat"><span>Today</span><strong>${fmtUSD(spend.today.cost_usd)}</strong></div>
+        <div class="stat"><span>This month</span><strong>${fmtUSD(spend.this_month.cost_usd)}</strong></div>
+        <div class="stat"><span>Tokens this month</span><strong>${fmtInt(spend.this_month.input_tokens + spend.this_month.output_tokens)}</strong></div>
+      </div>
+      ${spend.this_month.uncertain_requests ? callout("warning", html`<strong>${fmtInt(spend.this_month.uncertain_requests)} uncertain request(s)</strong>
+        this month: they may have been billed without a recorded result.`) : ""}
+      <p class="muted xsmall">${spend.disclaimer || "Estimated from recorded usage; not OpenAI billing data."}</p>
+    </div></section>`;
 }
 
 const DOWNLOAD_TONE = { completed: "success", failed: "danger", skipped: "muted", uncertain: "warning", expired: "warning" };
@@ -77,100 +165,68 @@ const OP_TONE = { completed: "success", failed: "danger", cancelled: "muted", re
 function providerCard(p) {
   const counts = p.searches || {};
   const allowance = p.allowance || {};
-  return html`<section class="card" data-provider-card><header class="card-header"><h2>OpenSubtitles</h2>
-      ${badge(p.configured ? "Configured" : p.enabled ? "Not configured" : "Disabled", p.configured ? "success" : "muted")}</header>
-    ${p.configured ? html`<div class="stat-row tight">
-        <a class="stat link" href="#/library?provider_match=1" title="Items with a recommended PT-BR result (search not expired)"><span>PT-BR matches</span><strong data-stat="provider_match">${fmtInt(counts.match)}</strong></a>
+  return html`<section class="card" data-provider-card><header class="card-header"><h2>${icon("globe", { size: 18 })} OpenSubtitles</h2>
+      ${badge(p.configured ? "Configured" : p.enabled ? "Not configured" : "Disabled", p.configured ? "success" : "muted", "", "badge-dot")}</header>
+    <div class="card-body">
+    ${p.configured ? html`<div class="stat-row">
+        <a class="stat" href="#/library?provider_match=1" title="Items with a recommended PT-BR result (search not expired)"><span>PT-BR matches</span><strong data-stat="provider_match">${fmtInt(counts.match)}</strong></a>
         <div class="stat"><span>Need a choice</span><strong>${fmtInt(counts.ambiguous)}</strong></div>
         <div class="stat"><span>No result</span><strong>${fmtInt(counts.none)}</strong></div>
         <div class="stat"><span>Search failed</span><strong>${fmtInt(counts.error)}</strong></div>
         <div class="stat"><span>Expired</span><strong>${fmtInt(counts.expired)}</strong></div>
-        <div class="stat"><span>Downloads left</span><strong data-stat="allowance">${allowance.known ? fmtInt(allowance.remaining) : "unknown"}</strong></div>
+        <div class="stat stat-accent"><span>Downloads left</span><strong data-stat="allowance">${allowance.known ? fmtInt(allowance.remaining) : "unknown"}</strong>
+          <small>${allowance.updated_at ? `reported ${fmtRelative(allowance.updated_at)}` : "not reported yet"}</small></div>
       </div>
-      ${p.last_error ? callout("warning", html`Last provider error: ${p.last_error}`) : ""}
+      <p class="muted xsmall">Search outcomes are stored results. A failed or missing search does not mean no subtitle exists.</p>
+      ${p.last_error ? callout("warning", html`<strong>Last provider error:</strong> ${p.last_error}`) : ""}
       <h3 class="subhead">Recent downloads</h3>
-      ${p.recent_downloads?.length ? html`<ul class="plain-list small">${p.recent_downloads.map((d) => html`<li>
-          ${badge(d.status, DOWNLOAD_TONE[d.status] || "muted")} <span class="wrap">${d.label}</span>
-          <span class="muted">${d.language}${d.variant ? ` · ${d.variant}` : ""} · ${fmtRelative(d.updated_at)}</span>
-          ${d.job_id ? html` <a href="#/jobs/${d.job_id}">#${d.job_id}</a>` : ""}</li>`)}</ul>`
-        : html`<p class="muted small">No downloads yet.</p>`}`
-      : html`<p class="muted small">Set <code>ST_OPENSUBTITLES_API_KEY</code> (and optionally an account) on the server
+      ${p.recent_downloads?.length ? html`<ul class="plain-list">${p.recent_downloads.map((d) => html`<li>
+          ${badge(humanize(d.status), DOWNLOAD_TONE[d.status] || "muted")} <span class="wrap">${d.label}</span>
+          <div class="cell-sub">${d.language}${d.variant ? ` · ${d.variant}` : ""} · ${fmtRelative(d.updated_at)}
+          ${d.job_id ? html` · <a href="#/jobs/${d.job_id}">job #${d.job_id}</a>` : ""}</div></li>`)}</ul>`
+        : html`<p class="empty-inline">No downloads yet.</p>`}`
+      : html`<p class="small">Set <code>ST_OPENSUBTITLES_API_KEY</code> (and optionally an account) on the server
         to search and download subtitles. Coverage and translation work without it.</p>`}
-  </section>`;
+    </div></section>`;
 }
 
-function operationsCard(ops) {
-  return html`<section class="card"><header class="card-header"><h2>Subtitle changes</h2>
-      <span class="muted small">timing adjustments and restorations</span></header>
-    ${ops?.length ? html`<ul class="plain-list small">${ops.map((op) => html`<li>
-        ${badge(op.status.replace("_", " "), OP_TONE[op.status] || "info")}
-        ${op.kind === "timing_adjust" ? `Timing ${fmtOffset(op.offset_ms)}` : "Restore"} · <code>${op.filename}</code>
-        <span class="muted">${fmtRelative(op.created_at)}</span>${op.job_id ? html` <a href="#/jobs/${op.job_id}">#${op.job_id}</a>` : ""}</li>`)}</ul>`
-      : html`<p class="muted small">No subtitle files changed yet. Every change keeps a verified backup.</p>`}
-  </section>`;
+function changesCard(ops, errors) {
+  return html`<section class="card"><header class="card-header"><h2>${icon("history", { size: 18 })} Changes &amp; errors</h2></header>
+    <div class="card-body">
+      <h3 class="subhead">Subtitle changes (timing and restores)</h3>
+      ${ops?.length ? html`<ul class="plain-list">${ops.map((op) => html`<li>
+          ${badge(humanize(op.status), OP_TONE[op.status] || "info")}
+          ${op.kind === "timing_adjust" ? `Timing ${fmtOffset(op.offset_ms)}` : "Restore"} · <code>${op.filename}</code>
+          <div class="cell-sub">${fmtRelative(op.created_at)}${op.job_id ? html` · <a href="#/jobs/${op.job_id}">job #${op.job_id}</a>` : ""}</div></li>`)}</ul>`
+        : html`<p class="empty-inline">No subtitle files changed yet. Every change keeps a verified backup.</p>`}
+      <h3 class="subhead">Recent errors</h3>
+      ${errors.length ? html`<ul class="error-list">${errors.map((e) => html`<li>
+          <a href="#/jobs/${e.job_id}">#${e.job_id}</a> <span class="muted small">${fmtRelative(e.ts)}</span>
+          <div class="small wrap text-danger">${e.message}</div></li>`)}</ul>` : html`<p class="empty-inline">No recent errors.</p>`}
+    </div></section>`;
 }
 
 function render(data) {
   const storage = data.storage;
-  const health = data.health;
-  const spend = data.spending;
-  const lastScan = data.libraries
-    .map((l) => l.last_successful_scan?.finished_at || 0)
-    .reduce((a, b) => Math.max(a, b), 0);
   return html`
-    <div class="page-header"><div><h1>Dashboard</h1>
-      <p class="muted">Subtitle coverage and processing across the homelab libraries.</p></div></div>
-
+    ${pageHeader({
+      title: "Dashboard",
+      description: "Brazilian Portuguese subtitle coverage, recommended actions and recent activity across your libraries.",
+      actions: html`<a class="btn" href="#/jobs">${icon("jobs", { size: 16 })} Jobs</a>
+        <a class="btn btn-primary" href="#/library">${icon("library", { size: 16 })} Open library</a>`,
+    })}
     ${!storage.ok ? callout("danger", html`<strong>Media storage unavailable.</strong> ${storage.message}
       NAS-dependent actions are disabled; inventories below are shown as stale.`) : ""}
-
-    <div class="grid grid-4">
-      <section class="card kpi"><div class="kpi-icon tone-${storage.ok ? "success" : "danger"}">${icon("disk")}</div>
-        <div><h3>NAS</h3><strong>${storage.ok ? "Mounted" : "Unavailable"}</strong>
-          <p class="muted small truncate" title="${storage.message}">${storage.actual_source || storage.mount_point || storage.state}</p></div></section>
-      <section class="card kpi"><div class="kpi-icon tone-${health.status === "ok" ? "success" : "warning"}">${icon("heart")}</div>
-        <div><h3>Application</h3><strong>${health.status === "ok" ? "Healthy" : "Degraded"}</strong>
-          <p class="muted small">Worker ${health.worker_alive ? "running" : "stopped"} ·
-            ffmpeg ${health.ffmpeg ? "found" : "missing"} · OpenAI ${health.openai_configured ? "configured" : "not configured"}</p></div></section>
-      <section class="card kpi"><div class="kpi-icon tone-info">${icon("coin")}</div>
-        <div><h3>Estimated spend</h3><strong>${fmtUSD(spend.today.cost_usd)} today</strong>
-          <p class="muted small">${fmtUSD(spend.this_month.cost_usd)} this month
-            ${spend.this_month.uncertain_requests ? html` · ${badge(`${spend.this_month.uncertain_requests} uncertain`, "warning", "Requests with unknown outcome")}` : ""}</p></div></section>
-      <section class="card kpi"><div class="kpi-icon tone-violet">${icon("refresh")}</div>
-        <div><h3>Last successful scan</h3><strong>${lastScan ? fmtRelative(lastScan) : "Never"}</strong>
-          <p class="muted small">${lastScan ? fmtDate(lastScan) : "Run a scan to build the inventory"}</p></div></section>
-    </div>
-
-    <div class="grid grid-2">${data.libraries.length ? data.libraries.map(libraryCard)
-      : emptyState("No libraries configured", "Configure ST_MOVIES_ROOT and ST_TV_ROOT on the server.")}</div>
-
-    <div class="grid grid-2">
-      <section class="card"><header class="card-header"><h2>Active jobs</h2><a href="#/jobs" class="small">All jobs</a></header>
-        ${data.jobs.active.length ? html`<div class="job-list">${data.jobs.active.map(jobRow)}</div>`
-          : html`<p class="muted">No active jobs.</p>`}
-        <h3 class="subhead">Recent</h3>
-        ${data.jobs.recent.length ? html`<div class="job-list">${data.jobs.recent.slice(0, 5).map(jobRow)}</div>`
-          : html`<p class="muted">No jobs yet.</p>`}
-      </section>
-      <section class="card"><header class="card-header"><h2>Spending (estimates)</h2>
-          <span class="muted small" title="${spend.disclaimer}">${icon("info", { size: 14 })} not billing data</span></header>
-        ${spendingBars(spend.daily)}
-        <div class="stat-row tight">
-          <div class="stat"><span>Today</span><strong>${fmtUSD(spend.today.cost_usd)}</strong></div>
-          <div class="stat"><span>This month</span><strong>${fmtUSD(spend.this_month.cost_usd)}</strong></div>
-          <div class="stat"><span>Tokens this month</span><strong>${fmtInt(spend.this_month.input_tokens + spend.this_month.output_tokens)}</strong></div>
-        </div>
-        <h3 class="subhead">Recent errors</h3>
-        ${data.recent_errors.length ? html`<ul class="error-list">${data.recent_errors.map((e) => html`<li>
-            <a href="#/jobs/${e.job_id}">#${e.job_id}</a> <span class="muted small">${fmtRelative(e.ts)}</span>
-            <div class="small wrap">${e.message}</div></li>`)}</ul>` : html`<p class="muted">No recent errors.</p>`}
-      </section>
-    </div>
-    <div class="grid grid-2">
+    ${kpis(data)}
+    <div class="dash-row">${data.libraries.length ? data.libraries.map(libraryCard)
+      : html`<section class="card">${emptyState("No libraries configured", "Configure ST_MOVIES_ROOT and ST_TV_ROOT on the server.")}</section>`}</div>
+    <div class="dash-row-wide">${activityCard(data)}${servicesCard(data)}</div>
+    <div class="dash-row-3">
       ${data.provider ? providerCard(data.provider) : ""}
-      ${operationsCard(data.subtitle_operations)}
+      ${spendingCard(data.spending)}
+      ${changesCard(data.subtitle_operations, data.recent_errors)}
     </div>
-    <p class="muted small">Version ${data.version} · updated ${fmtDate(Date.now() / 1000)}</p>`;
+    <p class="version-line">Version ${data.version} · updated <time>${fmtDate(Date.now() / 1000)}</time></p>`;
 }
 
 export async function dashboardView(root, _params, ctx) {

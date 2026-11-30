@@ -1,6 +1,10 @@
 import { api } from "./api.js";
-import { $, fmtDate, fmtInt, fmtRelative, fmtUSD, html, on, percent, randomKey, setHTML } from "./dom.js";
+import { $, $all, escapeHtml, fmtDate, fmtInt, fmtRelative, fmtUSD, html, on, percent, randomKey, raw, setHTML } from "./dom.js";
 import { icon } from "./icons.js";
+
+// ======================================================================= vocabularies
+// Labels and tones for server classifications. The meaning of every code comes from
+// the server (coverage, recommendations, job categories); the UI only names them.
 
 export const CATEGORY = {
   HAS_PT_BR: { label: "PT-BR", tone: "success", hint: "Confirmed Brazilian Portuguese subtitle" },
@@ -68,10 +72,10 @@ export const JOB_TYPE = {
 
 // What a job can affect (from the server's job category).
 export const JOB_CATEGORY = {
-  read_only: { label: "Read-only", tone: "muted", hint: "Reads the library or searches the provider; writes no media files and uses no allowance" },
-  local_write: { label: "Local files", tone: "info", hint: "Writes subtitle files on the NAS; no OpenAI requests, no provider allowance" },
-  provider_quota: { label: "OpenSubtitles quota", tone: "violet", hint: "Each download uses OpenSubtitles download allowance; no OpenAI requests" },
-  openai_paid: { label: "Paid · OpenAI", tone: "warning", hint: "Uses OpenAI API requests (estimated cost)" },
+  read_only: { label: "Read-only", tone: "muted", icon: "eye", hint: "Reads the library or searches the provider; writes no media files and uses no allowance" },
+  local_write: { label: "Local files", tone: "info", icon: "file", hint: "Writes subtitle files on the NAS; no OpenAI requests, no provider allowance" },
+  provider_quota: { label: "OpenSubtitles quota", tone: "violet", icon: "globe", hint: "Each download uses OpenSubtitles download allowance; no OpenAI requests" },
+  openai_paid: { label: "Paid · OpenAI", tone: "warning", icon: "coin", hint: "Uses OpenAI API requests (estimated cost)" },
 };
 
 export function jobCategoryBadge(job) {
@@ -81,17 +85,17 @@ export function jobCategoryBadge(job) {
 
 // Advisory recommended action (server: recommend.py). Never performs anything.
 export const RECOMMENDATION = {
-  none: { tone: "success", short: "Nothing to do" },
-  use_embedded: { tone: "success", short: "Embedded PT-BR" },
-  review: { tone: "warning", short: "Review" },
-  discover: { tone: "muted", short: "Discover embedded" },
-  search_provider: { tone: "info", short: "Search OpenSubtitles" },
-  wait_search: { tone: "info", short: "Searching…" },
-  download: { tone: "violet", short: "Download subtitle" },
-  choose_download: { tone: "violet", short: "Choose subtitle" },
-  translate: { tone: "info", short: "Translate" },
-  extract_en: { tone: "violet", short: "Extract English" },
-  manual: { tone: "muted", short: "Manual" },
+  none: { tone: "success", short: "Nothing to do", icon: "checkCircle" },
+  use_embedded: { tone: "success", short: "Embedded PT-BR", icon: "checkCircle" },
+  review: { tone: "warning", short: "Review", icon: "alert" },
+  discover: { tone: "muted", short: "Discover embedded", icon: "search" },
+  search_provider: { tone: "info", short: "Search OpenSubtitles", icon: "globe" },
+  wait_search: { tone: "info", short: "Searching…", icon: "clock" },
+  download: { tone: "violet", short: "Download subtitle", icon: "download" },
+  choose_download: { tone: "violet", short: "Choose subtitle", icon: "download" },
+  translate: { tone: "info", short: "Translate", icon: "translate" },
+  extract_en: { tone: "violet", short: "Extract English", icon: "extract" },
+  manual: { tone: "muted", short: "Manual", icon: "info" },
 };
 
 export const PROVIDER_STATE = {
@@ -124,8 +128,24 @@ export function scopeText(scope) {
   return `${kinds[scope.kind] || "Scope"}${count}${where ? ` — ${where}` : ""}`;
 }
 
-export function badge(text, tone = "muted", title = "") {
-  return html`<span class="badge badge-${tone}" title="${title}">${text}</span>`;
+// ======================================================================= primitives
+
+/** "partially_completed" → "Partially completed" (server status codes as labels). */
+export function humanize(code) {
+  const text = String(code ?? "").replaceAll("_", " ");
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+export function badge(text, tone = "muted", title = "", extra = "") {
+  return html`<span class="badge badge-${tone}${extra ? ` ${extra}` : ""}" title="${title}">${text}</span>`;
+}
+
+/** Escaped attribute list from an object: {"data-x": 1, disabled: true}. */
+export function attrs(map = {}) {
+  return raw(Object.entries(map)
+    .filter(([, v]) => v !== false && v !== null && v !== undefined)
+    .map(([k, v]) => (v === true ? escapeHtml(k) : `${escapeHtml(k)}="${escapeHtml(v)}"`))
+    .join(" "));
 }
 
 function modelPrice(model) {
@@ -160,7 +180,7 @@ export function categoryBadge(category) {
 export function coverageBadge(status, reason = "") {
   if (!status) return badge("Unknown", "muted", "Coverage not evaluated yet");
   const meta = COVERAGE[status] || { label: status, tone: "muted", hint: "" };
-  return badge(meta.label, meta.tone, reason || meta.hint);
+  return badge(meta.label, meta.tone, reason || meta.hint, "badge-dot");
 }
 
 export function actionBadge(action) {
@@ -180,7 +200,7 @@ export function trackVariantBadges(normalized) {
 
 export function statusBadge(status) {
   const meta = JOB_STATUS[status] || { label: status, tone: "muted" };
-  return badge(meta.label, meta.tone);
+  return badge(meta.label, meta.tone, "", "badge-dot");
 }
 
 export function decisionBadge(status) {
@@ -195,29 +215,35 @@ export function decisionBadge(status) {
   return badge(labels[status] || status, tones[status] || "muted");
 }
 
-export function progressBar(done, total, { label = "", indeterminate = false } = {}) {
+export function progressBar(done, total, { label = "", indeterminate = false, tone = "" } = {}) {
   const pct = percent(done, total);
-  return html`<div class="progress ${indeterminate ? "indeterminate" : ""}" role="progressbar"
+  return html`<div class="progress ${indeterminate ? "indeterminate" : ""} ${tone ? `tone-${tone}` : ""}" role="progressbar"
       aria-valuemin="0" aria-valuemax="100" aria-valuenow="${indeterminate ? "" : pct}"
       aria-label="${label || "Progress"}">
       <div class="progress-bar" data-pct="${indeterminate ? 35 : pct}"></div>
     </div>`;
 }
 
+/** Stacked distribution bar. Each segment keeps a text title; the legend is the text equivalent. */
 export function coverageBar(categories, total, meta = CATEGORY, label = "Coverage distribution") {
   if (!total) return html`<div class="coverage-bar empty"><span>No items indexed</span></div>`;
-  return html`<div class="coverage-bar" role="img" aria-label="${label}">
-    ${Object.keys(meta).filter((c) => categories[c]).map((c) => html`<span
+  const parts = Object.keys(meta).filter((c) => categories[c]);
+  const text = parts.map((c) => `${meta[c].label}: ${categories[c]}`).join(", ");
+  return html`<div class="coverage-bar" role="img" aria-label="${label}: ${text}">
+    ${parts.map((c) => html`<span
       class="seg tone-${meta[c].tone}" data-w="${((categories[c] / total) * 100).toFixed(2)}"
       title="${meta[c].label}: ${categories[c]}"></span>`)}
   </div>`;
 }
 
-export function coverageLegend(categories, meta = CATEGORY, { hideEmpty = false } = {}) {
+export function coverageLegend(categories, meta = CATEGORY, { hideEmpty = false, href } = {}) {
   const keys = Object.keys(meta).filter((c) => !hideEmpty || categories[c]);
-  return html`<ul class="legend">${keys.map((c) => html`<li title="${meta[c].hint || ""}">
-      <span class="dot tone-${meta[c].tone}"></span>${meta[c].label}
-      <strong>${fmtInt(categories[c] || 0)}</strong></li>`)}</ul>`;
+  return html`<ul class="legend">${keys.map((c) => {
+    const inner = html`<span class="dot tone-${meta[c].tone}"></span><span class="legend-label">${meta[c].label}</span>
+      <strong>${fmtInt(categories[c] || 0)}</strong>`;
+    const link = href ? href(c) : null;
+    return html`<li title="${meta[c].hint || ""}">${link ? html`<a href="${link}">${inner}</a>` : inner}</li>`;
+  })}</ul>`;
 }
 
 export function freshnessBadge(library) {
@@ -228,44 +254,259 @@ export function freshnessBadge(library) {
   };
   const [label, tone] = map[library.freshness] || [library.freshness, "muted"];
   const when = scan ? `Last successful scan ${fmtDate(scan.finished_at)}` : "No successful scan yet";
-  return html`${badge(label, tone, when)} <span class="muted small" title="${when}">${scan ? fmtRelative(scan.finished_at) : ""}</span>`;
+  return html`<span class="freshness">${badge(label, tone, when, "badge-dot")}<span title="${when}">${scan ? `Scanned ${fmtRelative(scan.finished_at)}` : ""}</span></span>`;
 }
 
-export function emptyState(title, body, action = "") {
-  return html`<div class="empty-state">${icon("info", { size: 28 })}<h3>${title}</h3><p>${body}</p>${action}</div>`;
+export function emptyState(title, body, action = "", iconName = "inbox") {
+  return html`<div class="empty-state"><div class="empty-icon">${icon(iconName, { size: 22 })}</div>
+    <h3>${title}</h3><p>${body}</p>${action}</div>`;
 }
 
-export function errorBox(message) {
-  return html`<div class="callout callout-danger" role="alert">${icon("alert")}<div>${message}</div></div>`;
+export function loadingState(label = "Loading…") {
+  return html`<div class="loading" role="status">${icon("spinner", { size: 18 })}<span>${label}</span></div>`;
+}
+
+export function skeletonRows(count = 6) {
+  const widths = ["w-80", "w-60", "w-40"];
+  return html`<div class="skeleton-rows" role="status" aria-label="Loading">${Array.from({ length: count },
+    (_v, i) => html`<div class="skeleton ${widths[i % 3]}"></div>`)}</div>`;
+}
+
+export function errorBox(message, details = "") {
+  return html`<div class="callout callout-danger" role="alert">${icon("alert")}<div>${message}
+    ${details ? html`<details><summary>Technical details</summary><div class="small mono">${details}</div></details>` : ""}</div></div>`;
 }
 
 export function callout(tone, content) {
-  const ic = tone === "danger" || tone === "warning" ? "alert" : "info";
+  const ic = tone === "danger" || tone === "warning" ? "alert" : tone === "success" ? "checkCircle" : "info";
   return html`<div class="callout callout-${tone}">${icon(ic)}<div>${content}</div></div>`;
 }
 
-// ---------------------------------------------------------------- toasts
+/** Consistent page header: title, optional description, meta line and contextual actions. */
+export function pageHeader({ title, description = "", meta = "", actions = "", back = null }) {
+  return html`<header class="page-header"><div class="page-heading">
+      ${back ? html`<a class="back-link" href="${back.href}">${icon("arrowLeft", { size: 14 })}${back.label}</a>` : ""}
+      <h1>${title}</h1>
+      ${description ? html`<p class="page-desc">${description}</p>` : ""}
+      ${meta ? html`<div class="page-meta">${meta}</div>` : ""}
+    </div>${actions ? html`<div class="page-actions">${actions}</div>` : ""}</header>`;
+}
+
+/** Footer pagination for server-paged lists. */
+export function pager({ page, pages, total, pageSize, noun = "items" }) {
+  const first = total ? (page - 1) * pageSize + 1 : 0;
+  const last = Math.min(total, page * pageSize);
+  return html`<div class="pager"><span class="pager-info" data-result-total="${total}">${total
+      ? html`Showing <strong class="nums">${fmtInt(first)}–${fmtInt(last)}</strong> of <strong class="nums">${fmtInt(total)}</strong> ${noun}`
+      : html`No ${noun}`}</span>
+    ${pages > 1 ? html`<div class="pager-controls">
+      <button class="btn btn-sm" data-page="${page - 1}" ${page <= 1 ? "disabled" : ""} aria-label="Previous page">${icon("chevronLeft", { size: 16 })}Previous</button>
+      <span class="page-of">Page ${fmtInt(page)} of ${fmtInt(pages)}</span>
+      <button class="btn btn-sm" data-page="${page + 1}" ${page >= pages ? "disabled" : ""} aria-label="Next page">Next${icon("chevronRight", { size: 16 })}</button>
+    </div>` : ""}</div>`;
+}
+
+// ======================================================================= tabs
+// WAI-ARIA tabs with automatic activation: arrows / Home / End move between tabs.
+
+export function tabList({ id, tabs, active, label, attr = "data-tab" }) {
+  return html`<div class="tabs" role="tablist" aria-label="${label}">${tabs.map((t) => html`<button type="button" role="tab"
+      class="tab" id="${id}-tab-${t.key}" aria-controls="${id}-panel-${t.key}" aria-selected="${String(t.key === active)}"
+      tabindex="${t.key === active ? "0" : "-1"}" ${attrs({ [attr]: t.key })}>${t.icon ? icon(t.icon, { size: 16 }) : ""}${t.label}${
+      t.count !== undefined && t.count !== null ? html`<span class="count">${fmtInt(t.count)}</span>` : ""}</button>`)}</div>`;
+}
+
+export function tabPanel(id, key, active, content) {
+  return html`<section class="tab-panel" id="${id}-panel-${key}" role="tabpanel" aria-labelledby="${id}-tab-${key}"
+    tabindex="0" data-panel="${key}" ${key === active ? "" : "hidden"}>${content}</section>`;
+}
+
+export function selectTab(tab, { focus = false } = {}) {
+  const list = tab.closest("[role=tablist]");
+  if (!list) return;
+  for (const other of $all("[role=tab]", list)) {
+    const selected = other === tab;
+    other.setAttribute("aria-selected", String(selected));
+    other.tabIndex = selected ? 0 : -1;
+    const panel = document.getElementById(other.getAttribute("aria-controls"));
+    if (panel) panel.hidden = !selected;
+  }
+  if (focus) tab.focus();
+  tab.dispatchEvent(new CustomEvent("tabchange", { bubbles: true, detail: { tab } }));
+}
+
+/** Wire every tablist under ``root``; ``onChange(key, tab)`` runs after a selection. */
+export function bindTabs(root, onChange) {
+  const offs = [
+    on(root, "click", "[role=tab]", (_ev, tab) => {
+      if (tab.getAttribute("aria-selected") !== "true") selectTab(tab);
+    }),
+    on(root, "keydown", "[role=tab]", (ev, tab) => {
+      const tabs = $all("[role=tab]", tab.closest("[role=tablist]"));
+      const index = tabs.indexOf(tab);
+      const next = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: tabs.length - 1 }[ev.key];
+      if (next === undefined) return;
+      ev.preventDefault();
+      selectTab(tabs[(next + tabs.length) % tabs.length], { focus: true });
+    }),
+  ];
+  if (onChange) {
+    const listener = (ev) => onChange(ev.detail.tab.getAttribute("aria-controls").split("-panel-").pop(), ev.detail.tab);
+    root.addEventListener("tabchange", listener);
+    offs.push(() => root.removeEventListener("tabchange", listener));
+  }
+  return () => offs.forEach((off) => off());
+}
+
+// ======================================================================= menus
+// Dropdown menus: a trigger button followed by a role=menu popover. The popover is
+// fixed-positioned so table scroll containers and dialogs never clip it. Item clicks
+// reach the view's own delegated handlers (the menu stays inside the view's DOM).
+
+export function menuButton({ label, iconName = "more", text = "", items, btnClass = "btn btn-ghost btn-icon btn-sm", attrsMap = {} }) {
+  return html`<div class="menu-wrap"><button type="button" class="${btnClass}" data-menu-trigger aria-haspopup="menu"
+      aria-expanded="false" aria-label="${label}" title="${label}" ${attrs(attrsMap)}>${iconName ? icon(iconName, { size: 16 }) : ""}${text}</button>
+    <div class="menu" role="menu" aria-label="${label}" hidden>${items.filter(Boolean).map(menuItem)}</div></div>`;
+}
+
+function menuItem(item) {
+  if (item.sep) return html`<div class="menu-sep" role="separator"></div>`;
+  if (item.heading) return html`<div class="menu-label" role="presentation">${item.heading}</div>`;
+  const role = item.checked !== undefined ? "menuitemradio" : "menuitem";
+  const common = {
+    role, class: `menu-item${item.danger ? " danger" : ""}`, tabindex: "-1", title: item.title || null,
+    "aria-checked": item.checked !== undefined ? String(Boolean(item.checked)) : null,
+    "aria-disabled": item.disabled ? "true" : null, ...(item.attrs || {}),
+  };
+  const body = html`${icon(item.checked ? "check" : item.icon || "chevronRight", { size: 16 })}<span>${item.label}</span>${
+    item.hint ? html`<span class="menu-hint">${item.hint}</span>` : ""}`;
+  if (item.href && !item.disabled) {
+    return html`<a ${attrs({ ...common, href: item.href, download: item.download ? "" : null })}>${body}</a>`;
+  }
+  return html`<button type="button" ${attrs({ ...common, disabled: Boolean(item.disabled) })}>${body}</button>`;
+}
+
+let openMenu = null;
+
+function closeMenu({ restoreFocus = false } = {}) {
+  if (!openMenu) return;
+  const { trigger, menu } = openMenu;
+  menu.hidden = true;
+  trigger.setAttribute("aria-expanded", "false");
+  openMenu = null;
+  if (restoreFocus && trigger.isConnected) trigger.focus();
+}
+
+function positionMenu(trigger, menu) {
+  const rect = trigger.getBoundingClientRect();
+  menu.style.setProperty("visibility", "hidden");
+  menu.hidden = false;
+  const width = menu.offsetWidth;
+  const height = menu.offsetHeight;
+  const below = rect.bottom + 4 + height <= window.innerHeight - 8 || rect.top - height - 4 < 8;
+  const top = below ? rect.bottom + 4 : rect.top - height - 4;
+  let left = rect.right - width;
+  if (left < 8) left = Math.min(rect.left, window.innerWidth - width - 8);
+  menu.style.setProperty("top", `${Math.max(8, top)}px`);
+  menu.style.setProperty("left", `${Math.max(8, left)}px`);
+  menu.style.removeProperty("visibility");
+}
+
+function menuItems(menu) {
+  return $all(".menu-item:not([aria-disabled=true]):not(:disabled)", menu);
+}
+
+/** Install the global menu behaviour once (click, keyboard, outside click, scroll). */
+export function initMenus() {
+  document.addEventListener("click", (ev) => {
+    const trigger = ev.target.closest("[data-menu-trigger]");
+    if (trigger) {
+      const menu = trigger.nextElementSibling;
+      const wasOpen = openMenu && openMenu.trigger === trigger;
+      closeMenu();
+      if (!wasOpen && menu) {
+        positionMenu(trigger, menu);
+        trigger.setAttribute("aria-expanded", "true");
+        openMenu = { trigger, menu };
+        if (ev.detail === 0) menuItems(menu)[0]?.focus(); // keyboard activation
+      }
+      return;
+    }
+    if (openMenu && ev.target.closest(".menu-item")) {
+      // Let the item's own handler run first, then close.
+      setTimeout(() => closeMenu(), 0);
+      return;
+    }
+    if (openMenu && !ev.target.closest(".menu")) closeMenu();
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (!openMenu) {
+      const trigger = ev.target.closest?.("[data-menu-trigger]");
+      if (trigger && (ev.key === "ArrowDown" || ev.key === "ArrowUp")) {
+        ev.preventDefault();
+        trigger.click();
+        const items = menuItems(trigger.nextElementSibling);
+        (ev.key === "ArrowUp" ? items[items.length - 1] : items[0])?.focus();
+      }
+      return;
+    }
+    const items = menuItems(openMenu.menu);
+    const index = items.indexOf(document.activeElement);
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeMenu({ restoreFocus: true });
+    } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      ev.preventDefault();
+      const step = ev.key === "ArrowDown" ? 1 : -1;
+      items[(index + step + items.length) % items.length]?.focus();
+    } else if (ev.key === "Home" || ev.key === "End") {
+      ev.preventDefault();
+      (ev.key === "Home" ? items[0] : items[items.length - 1])?.focus();
+    } else if (ev.key === "Tab") {
+      closeMenu();
+    }
+  }, true);
+  window.addEventListener("resize", () => closeMenu());
+  document.addEventListener("scroll", (ev) => {
+    if (openMenu && !openMenu.menu.contains(ev.target)) closeMenu();
+  }, true);
+}
+
+// ======================================================================= toasts
 
 export function toast(message, tone = "info") {
   const region = $("#toasts");
   const node = document.createElement("div");
   node.className = `toast toast-${tone}`;
   node.setAttribute("role", tone === "danger" ? "alert" : "status");
-  setHTML(node, html`${icon(tone === "danger" ? "alert" : tone === "success" ? "check" : "info")}<span>${message}</span>`);
+  setHTML(node, html`${icon(tone === "danger" ? "alert" : tone === "success" ? "checkCircle" : "info")}<span>${message}</span>`);
   region.appendChild(node);
-  setTimeout(() => node.classList.add("leaving"), 4500);
-  setTimeout(() => node.remove(), 5000);
+  setTimeout(() => node.classList.add("leaving"), tone === "danger" ? 7000 : 4500);
+  setTimeout(() => node.remove(), tone === "danger" ? 7500 : 5000);
 }
 
-// ---------------------------------------------------------------- modal
+// ======================================================================= dialogs
 
-export function openModal({ title, body, wide = false, onClose }) {
+let modalSeq = 0;
+
+/**
+ * Native modal <dialog>: focus is trapped by the browser, Escape closes, and focus
+ * returns to the element that opened it. ``tabs`` and ``footer`` render outside the
+ * scrolling body so they stay visible.
+ */
+export function openModal({ title, subtitle = "", body, wide = false, tabs = "", footer = "", onClose, label = "" }) {
   const dialog = document.createElement("dialog");
-  dialog.className = `modal ${wide ? "modal-wide" : ""}`;
-  dialog.setAttribute("aria-labelledby", "modal-title");
-  setHTML(dialog, html`<header class="modal-header"><h2 id="modal-title">${title}</h2>
-      <button class="btn btn-ghost btn-icon" data-close aria-label="Close">${icon("x")}</button></header>
-      <div class="modal-body"></div>`);
+  const id = `modal-${++modalSeq}`;
+  const opener = document.activeElement;
+  dialog.className = `modal${wide ? " modal-wide" : ""}${tabs ? " has-tabs" : ""}`;
+  dialog.setAttribute("aria-labelledby", `${id}-title`);
+  setHTML(dialog, html`<header class="modal-header"><div class="modal-heading"><h2 id="${id}-title">${title}</h2>
+        ${subtitle ? html`<div class="modal-sub">${subtitle}</div>` : ""}</div>
+      <button type="button" class="btn btn-ghost btn-icon btn-sm" data-close aria-label="Close ${label || "dialog"}">${icon("x")}</button></header>
+      ${tabs ? html`<div class="modal-tabs">${tabs}</div>` : ""}
+      <div class="modal-body"></div>
+      ${footer ? html`<footer class="modal-footer">${footer}</footer>` : ""}`);
   const content = dialog.querySelector(".modal-body");
   if (body) setHTML(content, body);
   document.body.appendChild(dialog);
@@ -275,15 +516,36 @@ export function openModal({ title, body, wide = false, onClose }) {
   dialog.addEventListener("close", () => {
     dialog.remove();
     if (onClose) onClose();
+    // Focus goes back to the opener (a no-op if it sits under another open dialog).
+    if (opener && opener.isConnected && typeof opener.focus === "function") opener.focus({ preventScroll: true });
   });
   dialog.addEventListener("click", (ev) => {
     if (ev.target === dialog || ev.target.closest("[data-close]")) close();
   });
   dialog.showModal();
-  return { dialog, content, close };
+  return { dialog, content, footer: dialog.querySelector(".modal-footer"), close };
 }
 
-// ---------------------------------------------------------------- plans
+/** Styled replacement for window.confirm: resolves true only on explicit confirmation. */
+export function confirmDialog({ title, body, confirmLabel = "Confirm", tone = "primary", iconName = "check" }) {
+  return new Promise((resolve) => {
+    let answer = false;
+    const modal = openModal({
+      title,
+      body: html`<div class="stack-sm">${body}</div>`,
+      footer: html`<button type="button" class="btn btn-ghost" data-close>Cancel</button>
+        <button type="button" class="btn ${tone === "danger" ? "btn-danger" : "btn-primary"}" data-confirm-yes>${icon(iconName, { size: 16 })} ${confirmLabel}</button>`,
+      onClose: () => resolve(answer),
+    });
+    modal.footer.querySelector("[data-confirm-yes]").addEventListener("click", () => {
+      answer = true;
+      modal.close();
+    });
+    modal.footer.querySelector("[data-confirm-yes]").focus();
+  });
+}
+
+// ======================================================================= plans
 
 function planEntriesTable(plan) {
   const isExtract = plan.kind === "extract";
@@ -313,7 +575,7 @@ const TIER_TONE = {
 };
 
 export function tierBadge(candidate) {
-  return badge(candidate.tier_label || candidate.tier, TIER_TONE[candidate.tier] || "muted");
+  return badge(candidate.tier_label || candidate.tier, TIER_TONE[candidate.tier] || "muted", "", "badge-wrap");
 }
 
 export function fmtOffset(ms) {
@@ -321,7 +583,7 @@ export function fmtOffset(ms) {
   return `${ms > 0 ? "+" : "−"}${(Math.abs(ms) / 1000).toFixed(3)} s`;
 }
 
-function allowanceText(allowance) {
+export function allowanceText(allowance) {
   if (!allowance || allowance.remaining === null || allowance.remaining === undefined) return "unknown";
   return `${fmtInt(allowance.remaining)}${allowance.allowed ? ` of ${fmtInt(allowance.allowed)}` : ""}`;
 }
@@ -370,16 +632,19 @@ function specialPlanBody(plan) {
         <div class="stat"><span>Downloads</span><strong>None</strong></div></div>`;
   }
   if (plan.kind === "provider_download") {
+    const allowance = plan.allowance || {};
     return html`<div class="stat-row">
         <div class="stat"><span>Items</span><strong>${fmtInt(t.items)}</strong></div>
-        <div class="stat stat-accent"><span>To download</span><strong data-stat="download">${fmtInt(t.download)}</strong></div>
+        <div class="stat stat-accent"><span>To download</span><strong data-stat="download">${fmtInt(t.download)}</strong>
+          <small>uses up to ${fmtInt(t.download)} from the allowance</small></div>
         <div class="stat"><span>Exact file matches</span><strong>${fmtInt(t.exact)}</strong></div>
         <div class="stat"><span>Already covered</span><strong>${fmtInt(t.covered)}</strong></div>
         <div class="stat"><span>Need a manual choice</span><strong data-stat="ambiguous">${fmtInt(t.ambiguous)}</strong></div>
         <div class="stat"><span>No result</span><strong>${fmtInt(t.none)}</strong></div>
         <div class="stat"><span>Not searched</span><strong>${fmtInt(t.not_searched)}</strong></div>
         <div class="stat"><span>Exists / errors</span><strong>${fmtInt((t.exists || 0) + (t.errors || 0))}</strong></div>
-        <div class="stat"><span>Allowance remaining</span><strong data-stat="allowance">${allowanceText(plan.allowance)}</strong></div></div>
+        <div class="stat"><span>Allowance remaining</span><strong data-stat="allowance">${allowanceText(allowance)}</strong>
+          <small>${allowance.updated_at ? `last reported ${fmtRelative(allowance.updated_at)}` : "not reported by the provider"}</small></div></div>
       <p class="muted small">${plan.language_label} · ${plan.mode === "app" ? "saved for browser download (not next to the video)" : "saved next to the videos"}</p>`;
   }
   return null;
@@ -388,7 +653,7 @@ function specialPlanBody(plan) {
 function specialEntries(plan) {
   if (plan.kind === "provider_download") {
     return simpleEntries(plan, (e) => e.status === "DOWNLOAD"
-      ? html`${badge(e.provider.tier_label, e.provider.hash_match ? "success" : "info")}
+      ? html`${badge(e.provider.tier_label, e.provider.hash_match ? "success" : "info", "", "badge-wrap")}
         ${e.provider.explicit_choice ? badge("your choice", "muted") : ""}
         <div class="muted">file ${e.provider.file_id}${e.provider.release ? ` · ${e.provider.release}` : ""}</div>
         <div>→ <code>${e.output_name}</code></div>
@@ -399,6 +664,11 @@ function specialEntries(plan) {
     return simpleEntries(plan, (e) => e.reason);
   }
   return null;
+}
+
+function planFooterNote(plan) {
+  return html`<p class="muted small">Plan #${plan.id} · created ${fmtDate(plan.created_at)} · expires ${fmtDate(plan.expires_at)}.
+    Plans are read-only previews; nothing has been changed yet.</p>`;
 }
 
 export function planSummary(plan) {
@@ -412,8 +682,7 @@ export function planSummary(plan) {
       ${(plan.notes || []).map((n) => callout("info", n))}
       ${timing}
       ${specialEntries(plan) || ""}
-      <p class="muted small">Plan #${plan.id} · created ${fmtDate(plan.created_at)} · expires ${fmtDate(plan.expires_at)}.
-        Plans are read-only previews; nothing has been changed yet.</p>`;
+      ${planFooterNote(plan)}`;
   }
   return legacyPlanSummary(plan);
 }
@@ -433,12 +702,12 @@ export function timingPreviewTable(timing) {
   if (!timing) return "";
   const seen = new Set();
   const rows = [...(timing.preview || []), ...(timing.boundary || [])].filter((e) => !seen.has(e.index) && seen.add(e.index));
-  return html`<div class="table-wrap"><table class="table compact" data-timing-preview>
-    <thead><tr><th>#</th><th>Original</th><th>Adjusted</th><th>Text</th></tr></thead>
+  return html`<div class="table-wrap plan-table"><table class="table compact" data-timing-preview>
+    <thead><tr><th class="num">#</th><th>Original</th><th>Adjusted</th><th>Text</th></tr></thead>
     <tbody>${rows.map((e) => html`<tr class="${e.clamped || e.adjusted_end <= 0 ? "row-warn" : ""}">
-      <td class="muted">${e.index}</td>
-      <td class="small mono">${fmtTime(e.original_start)} → ${fmtTime(e.original_end)}</td>
-      <td class="small mono">${fmtTime(e.adjusted_start)} → ${fmtTime(e.adjusted_end)}
+      <td class="num muted">${e.index}</td>
+      <td class="small mono nowrap">${fmtTime(e.original_start)} → ${fmtTime(e.original_end)}</td>
+      <td class="small mono nowrap"><strong>${fmtTime(e.adjusted_start)} → ${fmtTime(e.adjusted_end)}</strong>
         ${e.clamped ? badge("clamped", "warning", "Started before 00:00:00,000; starts at zero, end kept") : ""}
         ${e.adjusted_end <= 0 ? badge("before zero", "danger") : ""}</td>
       <td class="small wrap">${e.text}</td></tr>`)}</tbody></table></div>`;
@@ -457,12 +726,12 @@ function legacyPlanSummary(plan) {
     : "";
   const stats = plan.kind === "extract"
     ? html`<div class="stat-row">
-        <div class="stat"><span>Would extract</span><strong>${fmtInt(t.would_extract)}</strong></div>
+        <div class="stat stat-accent"><span>Would extract</span><strong>${fmtInt(t.would_extract)}</strong></div>
         <div class="stat"><span>Skipped</span><strong>${fmtInt(t.skipped)}</strong></div>
         <div class="stat"><span>Cost</span><strong>No OpenAI calls</strong></div></div>`
     : html`<div class="stat-row">
         <div class="stat"><span>To translate</span><strong data-stat="eligible">${fmtInt(t.eligible)}</strong></div>
-        <div class="stat"><span>Skipped</span><strong>${fmtInt(t.skipped)}</strong></div>
+        <div class="stat"><span>Skipped (no cost)</span><strong>${fmtInt(t.skipped)}</strong></div>
         ${coverageStats}
         <div class="stat"><span>Ambiguous</span><strong>${fmtInt(t.ambiguous)}</strong></div>
         <div class="stat"><span>Errors</span><strong>${fmtInt(t.errors)}</strong></div>
@@ -470,8 +739,8 @@ function legacyPlanSummary(plan) {
         <div class="stat"><span>Batches</span><strong>${fmtInt(t.batches)}</strong></div>
         <div class="stat"><span>Est. input tokens</span><strong>${fmtInt(t.est_input_tokens)}</strong></div>
         <div class="stat"><span>Est. output tokens</span><strong>${fmtInt(t.est_output_tokens)}</strong></div>
-        <div class="stat stat-accent"><span>Estimated cost</span><strong>${fmtUSD(t.est_cost_usd)}</strong></div>
-        <div class="stat"><span>Ceiling</span><strong>${plan.budget_usd ? fmtUSD(plan.budget_usd) : "none"}</strong></div>
+        <div class="stat stat-accent"><span>Estimated cost</span><strong>${fmtUSD(t.est_cost_usd)}</strong><small>estimate, not OpenAI billing</small></div>
+        <div class="stat"><span>Spending ceiling</span><strong>${plan.budget_usd ? fmtUSD(plan.budget_usd) : "none"}</strong></div>
       </div>`;
   return html`${stats}
     ${plan.settings ? html`<p class="muted small">Model <code>${plan.settings.model}</code> ·
@@ -482,8 +751,7 @@ function legacyPlanSummary(plan) {
     ${warnings.map((w) => callout("warning", w))}
     ${notes.map((n) => callout("info", n))}
     ${planEntriesTable(plan)}
-    <p class="muted small">Plan #${plan.id} · created ${fmtDate(plan.created_at)} · expires ${fmtDate(plan.expires_at)}.
-      Plans are read-only previews; nothing has been changed yet.</p>`;
+    ${planFooterNote(plan)}`;
 }
 
 const VARIANT_TEXT = { sdh: "SDH", forced: "forced", commentary: "commentary" };
@@ -537,6 +805,17 @@ const PLAN_TITLE = {
   provider_download: "OpenSubtitles download plan",
 };
 
+// What a confirmed plan can affect: shown next to the title so cost is never a surprise.
+const PLAN_COST = {
+  extract: ["Local files · no cost", "info"],
+  translate: ["Paid · OpenAI (estimate)", "warning"],
+  batch_translate: ["Paid · OpenAI (estimate)", "warning"],
+  timing_adjust: ["Local files · backup first", "info"],
+  subtitle_restore: ["Local files · backup first", "info"],
+  provider_search: ["Read-only · no allowance", "muted"],
+  provider_download: ["Uses OpenSubtitles allowance", "violet"],
+};
+
 function acknowledgment(plan) {
   const t = plan.totals || {};
   if (plan.kind === "timing_adjust") {
@@ -572,8 +851,11 @@ export function confirmPlan(plan, { onStarted } = {}) {
   const cost = plan.totals?.est_cost_usd;
   const extension = plan.language === "pt-BR" ? ".pt-BR.srt" : ".en.srt";
   const override = plan.override;
+  const [costLabel, costTone] = PLAN_COST[plan.kind] || ["", "muted"];
   const modal = openModal({
     title: PLAN_TITLE[plan.kind] || "Plan",
+    subtitle: html`${costLabel ? badge(costLabel, costTone) : ""}${plan.executable ? badge("Review before confirming", "outline")
+      : badge("Not executable", "danger")}`,
     wide: true,
     body: html`${planSummary(plan)}
       ${plan.executable ? html`<form class="confirm-form" data-confirm>
@@ -592,7 +874,7 @@ export function confirmPlan(plan, { onStarted } = {}) {
           Videos and existing subtitles are never modified. No OpenAI requests are made.</span></label>`)}
         <div class="form-actions">
           <button type="button" class="btn btn-ghost" data-close>Cancel</button>
-          <button type="submit" class="btn btn-primary">${icon("play")} Confirm and start</button>
+          <button type="submit" class="btn btn-primary">${icon("play", { size: 16 })} Confirm and start</button>
         </div></form>` : html`<div class="form-actions"><button class="btn" data-close>Close</button></div>`}`,
   });
   const form = modal.content.querySelector("[data-confirm]");
