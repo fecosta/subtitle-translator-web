@@ -20,6 +20,10 @@ v1.1 guides: [season filter, scope and recommendations](docs/season-scope-and-re
 [OpenSubtitles.com](docs/opensubtitles.md).
 v1.2 interface: [design system](docs/design-system.md).
 
+Current production release: **v1.2.0** (`51e6801`), accepted on 2026-11-30.
+The release record, with validation, backup and rollback references, is in
+[docs/implementation-checklist.md](docs/implementation-checklist.md#production-release-record).
+
 ## Features
 
 - **Interface (v1.2)** — an admin layout modelled on Django Unfold (not

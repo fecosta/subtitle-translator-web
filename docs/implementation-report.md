@@ -7,6 +7,11 @@ Values in angle brackets (`<lan-ip>`, `<tailscale-ip>`, `<host>`, `<tailnet>`,
 `<nas-ip>`, `<share>`, `<user>`, `<wifi-ip>`) stand for this homelab's own
 addresses and names, which are kept outside the public repository.
 
+> **Scope:** this report covers the v1.0 delivery as of 2026-11-29, before
+> deployment. Later releases and the current production version (**v1.2.0**,
+> accepted on 2026-11-30) are recorded in
+> [implementation-checklist.md](implementation-checklist.md#production-release-record).
+
 ## Delivery status
 
 | Level | Status |
