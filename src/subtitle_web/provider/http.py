@@ -23,10 +23,12 @@ from "outcome unknown".
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import ipaddress
 import socket
 import ssl
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -128,10 +130,28 @@ def network_opener(
     body: bytes | None,
     timeout: float,
     max_bytes: int,
-) -> HttpResponse:  # pragma: no cover - real network I/O
+) -> HttpResponse:
+    """One HTTPS exchange, bounded by ``timeout`` from start to end.
+
+    The socket timeout bounds each blocking call; a watchdog also shuts the
+    socket down when the overall deadline passes, so a peer trickling headers or
+    body bytes cannot hold the single worker. A body cut short by the watchdog
+    is never returned as complete.
+    """
     context = ssl.create_default_context()
-    deadline = time.monotonic() + timeout
     conn = _PinnedHTTPSConnection(target.host, target.address, timeout=timeout, context=context)
+    expired = threading.Event()
+
+    def abort() -> None:
+        expired.set()
+        sock = conn.sock
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+    watchdog = threading.Timer(timeout, abort)
+    watchdog.daemon = True
+    watchdog.start()
     sent = False
     try:
         conn.request(method, target.path, body=body, headers=headers)
@@ -140,9 +160,9 @@ def network_opener(
         chunks: list[bytes] = []
         total = 0
         while True:
-            if time.monotonic() > deadline:
+            chunk = response.read1(64 * 1024)
+            if expired.is_set():
                 raise TransportError("Response took too long", sent=True, timeout=True)
-            chunk = response.read(64 * 1024)
             if not chunk:
                 break
             total += len(chunk)
@@ -157,13 +177,18 @@ def network_opener(
         )
     except TransportError:
         raise
-    except TimeoutError as exc:
-        raise TransportError("Request timed out", sent=sent, timeout=True) from exc
-    except ssl.SSLError as exc:
-        raise TransportError(f"TLS error: {exc.reason or 'handshake failed'}", sent=sent) from exc
-    except (OSError, http.client.HTTPException) as exc:
-        raise TransportError(f"Connection failed: {type(exc).__name__}", sent=sent) from exc
+    except Exception as exc:
+        if expired.is_set() or isinstance(exc, TimeoutError):
+            raise TransportError("Request timed out", sent=sent, timeout=True) from exc
+        if isinstance(exc, ssl.SSLError):
+            raise TransportError(
+                f"TLS error: {exc.reason or 'handshake failed'}", sent=sent
+            ) from exc
+        if isinstance(exc, (OSError, http.client.HTTPException)):
+            raise TransportError(f"Connection failed: {type(exc).__name__}", sent=sent) from exc
+        raise
     finally:
+        watchdog.cancel()
         conn.close()
 
 

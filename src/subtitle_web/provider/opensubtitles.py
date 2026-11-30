@@ -318,7 +318,9 @@ class OpenSubtitlesClient:
             raise ProviderError(
                 "unavailable", f"OpenSubtitles error {status}: {detail}".rstrip(": "), status=status
             )
-        if status == 406 or "quota" in detail.lower() or "allowed" in detail.lower():
+        lowered = detail.lower()
+        quota_text = "quota" in lowered or "allowed" in lowered
+        if status == 406 or (quota_text and (status != 429 or "download" in lowered)):
             raise ProviderError(
                 "quota_exhausted", detail or "Download allowance exhausted", status=status
             )
@@ -364,7 +366,7 @@ class OpenSubtitlesClient:
         self._token = token
         from ..sanitize import register_secret
 
-        register_secret(token)
+        register_secret(token, transient=True)
         base = data.get("base_url")
         if isinstance(base, str) and base.strip().lower() in API_HOSTS:
             self._host = base.strip().lower()
@@ -459,15 +461,50 @@ class OpenSubtitlesClient:
                 self.status.success()
                 return data
 
+    def ensure_login_before_download(self) -> bool:
+        """Log in ahead of ``POST /download``.
+
+        Login failures are reported as *not sent*: no download was requested, so
+        they can never be mistaken for an authorization that used allowance.
+        """
+        with self._lock:
+            try:
+                return self.ensure_login()
+            except ProviderError as exc:
+                self.status.error(exc)
+                raise ProviderError(
+                    exc.kind,
+                    f"{exc} (no download was requested)",
+                    status=exc.status,
+                    retry_after=exc.retry_after,
+                    sent=False,
+                ) from None
+
     def request_download(self, file_id: int) -> DownloadGrant:
         """``POST /download``: consumes one download from the allowance. Never retried."""
         if isinstance(file_id, bool) or not isinstance(file_id, int) or file_id <= 0:
             raise ProviderError("rejected", "Invalid file id", sent=False)
+        logged_in = self.ensure_login_before_download()
         with self._lock:
+            body = {"file_id": file_id, "sub_format": "srt"}
             try:
-                data = self._authed(
-                    "POST", "/download", body={"file_id": file_id, "sub_format": "srt"}
-                )
+                try:
+                    data = self._call("POST", "/download", auth=logged_in, body=body)
+                except ProviderError as exc:
+                    if not (exc.status == 401 and logged_in):
+                        raise
+                    # Expired session: a 401 is a definite rejection (nothing counted).
+                    self._token = None
+                    try:
+                        self.ensure_login()
+                    except ProviderError as login_exc:
+                        raise ProviderError(
+                            login_exc.kind,
+                            f"{login_exc} (no download was requested)",
+                            status=login_exc.status,
+                            sent=False,
+                        ) from None
+                    data = self._call("POST", "/download", auth=True, body=body)
             except ProviderError as exc:
                 self.status.error(exc)
                 raise
@@ -479,7 +516,7 @@ class OpenSubtitlesClient:
                 raise exc
             from ..sanitize import register_secret
 
-            register_secret(link)
+            register_secret(link, transient=True)
             grant = DownloadGrant(
                 link=link,
                 file_name=safe_message(str(data.get("file_name") or ""), 255),

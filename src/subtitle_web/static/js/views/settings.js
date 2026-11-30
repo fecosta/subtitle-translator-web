@@ -93,9 +93,10 @@ function render(s) {
             ${s.provider.languages.map((l) => html`<option value="${l.code}" ${l.code === s.provider.default_language ? "selected" : ""}>${l.name}</option>`)}</select></div>
           <div class="form-actions"><button class="btn btn-primary" type="submit">Save</button></div>
         </form>
-        <p class="muted small">Sent to OpenSubtitles: language, media type, title (from the folder name), year, season/episode,
-          explicit IMDb/TMDB ids in folder names and, when enabled, the video's moviehash. File names, paths and release names
-          stay on this server.</p>
+        <p class="muted small">Sent to OpenSubtitles: language, media type, title (from the folder name; for a movie file
+          without its own folder, the part of the file name before the year or release tags), year, season/episode,
+          explicit IMDb/TMDB ids in folder names and, when enabled, the video's moviehash. Paths, release names and the rest of
+          file names stay on this server.</p>
       </section>
 
       <section class="card"><header class="card-header"><h2>Subtitle backups</h2></header>

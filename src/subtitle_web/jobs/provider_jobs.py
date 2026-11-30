@@ -122,6 +122,49 @@ def _update(deps: Any, row_id: int, **fields: Any) -> None:
         )
 
 
+def maybe_counted(exc: ProviderError) -> bool:
+    """Whether a failed ``POST /download`` may still have used allowance.
+
+    Sent requests without a definite rejection: transport errors after sending,
+    server errors, and 2xx answers without a usable body.
+    """
+    return exc.sent and (exc.status is None or exc.status >= 500 or 200 <= exc.status < 300)
+
+
+def _latest(deps: Any, job_id: int, item_id: int) -> dict[str, Any] | None:
+    with deps.db.connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM provider_downloads WHERE job_id = ? AND job_item_id = ? "
+            "ORDER BY id DESC LIMIT 1",
+            (job_id, item_id),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def purge_stale_links(db: Any) -> int:
+    """Clear download links that can no longer be used (expired or already used)."""
+    with db.transaction() as conn:
+        return conn.execute(
+            "UPDATE provider_downloads SET link = NULL WHERE link IS NOT NULL AND "
+            "(link_expires_at IS NULL OR link_expires_at < ? OR status != 'authorized')",
+            (time.time(),),
+        ).rowcount
+
+
+def _flag_uncertain(ctx: Any, label: str, reason: str) -> None:
+    with ctx.deps.db.transaction() as conn:
+        conn.execute(
+            "UPDATE jobs SET uncertain_requests = uncertain_requests + 1, "
+            "needs_uncertain_ack = 1 WHERE id = ?",
+            (ctx.job_id,),
+        )
+    ctx.log(
+        "warning",
+        f"{label}: the download authorization outcome is unknown ({reason}); it may have used "
+        "allowance. Resuming requires explicit acknowledgment.",
+    )
+
+
 def _existing(deps: Any, job_id: int, item_id: int, file_id: int) -> dict[str, Any] | None:
     """A still-valid authorization for this file (this item first, then any job)."""
     with deps.db.connect() as conn:
@@ -130,7 +173,7 @@ def _existing(deps: Any, job_id: int, item_id: int, file_id: int) -> dict[str, A
             "ORDER BY id DESC LIMIT 1",
             (job_id, item_id),
         ).fetchone()
-        if row is not None and row["status"] in ("authorized", "authorizing"):
+        if row is not None and row["status"] == "authorized":
             return dict(row)
         reusable = conn.execute(
             "SELECT * FROM provider_downloads WHERE provider = ? AND file_id = ? AND status = "
@@ -142,7 +185,7 @@ def _existing(deps: Any, job_id: int, item_id: int, file_id: int) -> dict[str, A
 
 def _still_needed(ctx: Any, item: dict[str, Any], language: str, provider: dict[str, Any]):
     """Execution-time revalidation (no allowance used). Returns a skip reason or None."""
-    from .runners import _coverage_refusal, _escalate_if_storage_down
+    from .runners import _escalate_if_storage_down
 
     deps = ctx.deps
     video = Path(item["video_path"])
@@ -157,20 +200,26 @@ def _still_needed(ctx: Any, item: dict[str, Any], language: str, provider: dict[
         return f"Video is no longer accessible: {safe_error(exc)}"
     if provider.get("alternative"):
         return None
-    if language == "pt-BR":
-        refusal = _coverage_refusal(ctx, item, video, override=None)
-        if refusal is not None:
-            return refusal
-    else:
-        stem = video.stem.lower()
-        try:
-            from ..engine.library import read_directory
+    if language == "pt-BR" and item["library_key"] and item["item_key"]:
+        # Same rule as the planner: only standard PT-BR (external or embedded)
+        # makes a download unnecessary. Items needing review stay downloadable.
+        current = deps.inventory.item_by_key(item["library_key"], item["item_key"])
+        covered = deps.provider.covered(current, language) if current is not None else None
+        if covered:
+            return covered
+    try:
+        from ..engine.library import read_directory
 
-            state = read_directory(video.parent)
-        except OSError as exc:
-            _escalate_if_storage_down(deps, exc)
-            return f"Existing subtitles could not be checked: {safe_error(exc)}"
-        if any(s.is_source_language and not s.attributes for s in state.associated.get(stem, [])):
+        state = read_directory(video.parent)
+    except OSError as exc:
+        _escalate_if_storage_down(deps, exc)
+        return f"Existing subtitles could not be checked: {safe_error(exc)}"
+    for sub in state.associated.get(video.stem.lower(), []):
+        if sub.attributes:
+            continue
+        if language == "pt-BR" and sub.is_brazilian_portuguese:
+            return "A Brazilian Portuguese subtitle file now exists"
+        if language == "en" and sub.is_english:
             return "An English subtitle file now exists"
     return None
 
@@ -184,12 +233,14 @@ def run_provider_download(ctx: Any) -> None:
     params = ctx.job["params"].get("job") or {}
     language = params.get("language", "pt-BR")
     max_bytes = deps.config.opensubtitles.max_download_bytes
+    purge_stale_links(deps.db)
     items = deps.store.pending_items(ctx.job_id)
     total = ctx.job["total_items"]
     done_before = total - len(items)
     failures = 0
     for offset, item in enumerate(items):
         ctx.check_control()
+        allowance_left: int | None = None
         provider = json.loads(item["track_json"] or "{}")
         file_id = int(provider["file_id"])
         output = Path(item["output_path"])
@@ -222,6 +273,21 @@ def run_provider_download(ctx: Any) -> None:
         ctx.check_control()
 
         # ---- authorization (allowance) — reuse a valid link, never repeat silently
+        latest = _latest(deps, ctx.job_id, item["id"])
+        if latest is not None and latest["status"] == "authorizing":
+            # An earlier attempt stopped between sending and recording the result.
+            _update(
+                deps,
+                latest["id"],
+                status="uncertain",
+                message="The earlier authorization attempt ended without a recorded result",
+            )
+            _flag_uncertain(ctx, item["label"], "an earlier attempt ended without a result")
+            deps.store.update_item(item["id"], status=js.ITEM_PENDING)
+            raise JobInterrupt(
+                "A download authorization ended without a confirmed result; it may have used "
+                "download allowance. Resume explicitly to continue."
+            )
         existing = _existing(deps, ctx.job_id, item["id"], file_id)
         if (
             existing is not None
@@ -248,6 +314,8 @@ def run_provider_download(ctx: Any) -> None:
                     link_expires_at=existing["link_expires_at"],
                     message="Reused a still-valid download link (no allowance used)",
                 )
+                # One live copy of the link at a time.
+                _update(deps, existing["id"], link=None, message=f"Link reused by job {ctx.job_id}")
             ctx.log("info", f"{item['label']}: reusing a valid download link (no allowance used)")
         else:
             row_id = _record(
@@ -268,10 +336,10 @@ def run_provider_download(ctx: Any) -> None:
             except ProviderError as exc:
                 if not exc.sent:
                     _update(deps, row_id, status="not_sent", message=str(exc))
-                elif exc.status is not None and exc.status < 500:
-                    _update(deps, row_id, status="rejected", message=str(exc))
-                else:
+                elif maybe_counted(exc):
                     _update(deps, row_id, status="uncertain", message=str(exc))
+                else:
+                    _update(deps, row_id, status="rejected", message=str(exc))
                 if _handle_authorization_error(ctx, item, exc):
                     break
                 failures += exc.status is None or exc.status >= 500
@@ -295,6 +363,7 @@ def run_provider_download(ctx: Any) -> None:
                 f"{item['label']}: download authorized (file {file_id}); remaining allowance: "
                 + (str(grant.remaining) if grant.remaining is not None else "not reported"),
             )
+            allowance_left = grant.remaining
 
         # ---- fetch, validate, publish (no allowance involved from here on)
         try:
@@ -367,6 +436,16 @@ def run_provider_download(ctx: Any) -> None:
         ctx.log("info", f"{item['label']}: saved {output.name} ({entries} entries)")
         if alongside and item["library_key"] and item["item_key"]:
             deps.inventory.refresh_item(item["library_key"], item["item_key"])
+        if allowance_left == 0 and offset + 1 < len(items):
+            # The provider reported no allowance left: stop instead of asking for a refusal.
+            deps.store.mark_items(
+                ctx.job_id,
+                [js.ITEM_PENDING],
+                js.ITEM_SKIPPED,
+                "Not started: the provider reported no download allowance left",
+            )
+            ctx.log("warning", "Stopping: the provider reported no download allowance left")
+            break
     ctx.progress(force=True, processed_items=total, current_item=None)
 
 
@@ -400,19 +479,9 @@ def _handle_authorization_error(ctx: Any, item: dict[str, Any], exc: ProviderErr
         store.mark_items(ctx.job_id, [js.ITEM_PENDING], js.ITEM_SKIPPED, f"Not started: {exc}")
         ctx.log("error", f"Stopping: {exc}")
         return True
-    if exc.sent and (exc.status is None or exc.status >= 500):
+    if maybe_counted(exc):
         # The authorization may have been counted: never retry it automatically.
-        with deps.db.transaction() as conn:
-            conn.execute(
-                "UPDATE jobs SET uncertain_requests = uncertain_requests + 1, "
-                "needs_uncertain_ack = 1 WHERE id = ?",
-                (ctx.job_id,),
-            )
-        ctx.log(
-            "warning",
-            f"{label}: the download authorization outcome is unknown ({exc}); it may have used "
-            "allowance. Resuming requires explicit acknowledgment.",
-        )
+        _flag_uncertain(ctx, label, str(exc))
         raise JobInterrupt(
             "A download authorization ended without a confirmed result; it may have used "
             "download allowance. Resume explicitly to continue."

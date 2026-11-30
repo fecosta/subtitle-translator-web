@@ -76,6 +76,34 @@ def _clean_title(text: str) -> str:
     return " ".join(text.replace("_", " ").split()).strip(" -.")
 
 
+# Release tags that end the title part of a file name ("Movie.2019.1080p.BluRay.x264-GRP").
+_RELEASE_TAG = re.compile(
+    r"(?i)^(?:\d{3,4}p|[48]k|uhd|blu-?ray|b[dr]-?rip|web(?:-?dl|-?rip)?|hdtv|hdrip|dvd(?:-?rip)?|"
+    r"x26[45]|h26[45]|hevc|avc|xvid|divx|remux|hdr(?:10)?|dv|proper|repack|extended|unrated|"
+    r"remastered|10bit|8bit|aac(?:2)?|ac3|dts|ddp?5|atmos|multi|dual)$"
+)
+_YEAR_TOKEN = re.compile(r"^[(\[]?((?:19|20)\d{2})[)\]]?$")
+
+
+def _split_file_name(name: str) -> tuple[str, int | None]:
+    """Title part and year of a video file name (title = before the year or a release tag).
+
+    Used only for a movie file without its own folder, so that the rest of the
+    file name (resolution, source, codec, group) is never sent to the provider.
+    """
+    kept: list[str] = []
+    for token in re.split(r"[ ._]+", name):
+        if not token:
+            continue
+        year = _YEAR_TOKEN.match(token)
+        if kept and year:
+            return _clean_title(" ".join(kept)), int(year.group(1))
+        if _RELEASE_TAG.match(token.split("-")[0]):
+            break
+        kept.append(token)
+    return _clean_title(" ".join(kept)), None
+
+
 def _year(*texts: str) -> tuple[int | None, str | None]:
     for text in texts:
         match = _YEAR.search(text or "")
@@ -98,17 +126,16 @@ def identify(item: dict[str, Any]) -> MediaIdentity:
         texts = [folder]
     else:
         folder = rel_parts[-1] if rel_parts else ""
-        base = folder or release
-        title = _clean_title(base)
-        # A release-style name ("The.Matrix.1999.1080p") without a tidy folder.
-        if not folder and "." in base and " " not in base:
-            bare = _BARE_YEAR.search(base)
-            title = base[: bare.start()].replace(".", " ").strip() if bare else base
-        sources["title"] = "movie folder name" if folder else "video file name"
-        year, _ = _year(folder, release)
-        if year is None and not folder:
-            bare = _BARE_YEAR.search(release)
-            year = int(bare.group(1)) if bare else None
+        if folder:
+            title = _clean_title(folder)
+            year, _ = _year(folder, release)
+        else:
+            # A release-style name ("The.Matrix.1999.1080p") without a movie folder.
+            title, year = _split_file_name(release)
+            title = title or _clean_title(release)
+        sources["title"] = (
+            "movie folder name" if folder else "video file name (up to the year or release tags)"
+        )
         texts = [folder, release]
     if year is not None:
         sources["year"] = "folder or file name"

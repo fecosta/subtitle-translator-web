@@ -278,6 +278,42 @@ def test_replace_failure_keeps_original_and_backup(
     assert history["operations"][0]["status"] == "failed"
 
 
+def test_write_failure_before_the_rename_is_a_plain_failure(
+    api: Any, subtitle: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Disk full while writing the new version: failed (unchanged), not recovery_needed."""
+    import errno
+
+    from subtitle_web import subtitles as subs
+
+    item_id = _item_id(api)
+    original = subtitle.read_bytes()
+    plan = _timing_plan(api, item_id, 500)
+    job = api.confirm(plan).json()["job"]
+    real_write = subs._write_verified
+
+    def disk_full(name: str, dir_fd: int, data: bytes) -> None:
+        if name.endswith(".tmp"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_write(name, dir_fd, data)
+
+    monkeypatch.setattr(subs, "_write_verified", disk_full)
+    api.run_jobs()
+    done = api.get(f"/api/jobs/{job['id']}").json()
+    assert done["status"] == "failed"
+    assert "not changed" in done["items"][0]["reason"]
+    assert subtitle.read_bytes() == original
+    assert sorted(p.name for p in subtitle.parent.iterdir()) == ["Clip.2020.mkv", subtitle.name]
+    history = api.get(f"/api/library/items/{item_id}/subtitle-history").json()
+    assert history["operations"][0]["status"] == "failed"
+    # Nothing is left blocking: a new adjustment can run once the disk has space.
+    monkeypatch.setattr(subs, "_write_verified", real_write)
+    again = api.confirm(_timing_plan(api, item_id, 500)).json()["job"]
+    api.run_jobs()
+    assert api.get(f"/api/jobs/{again['id']}").json()["status"] == "completed"
+    assert subtitle.read_bytes() != original
+
+
 def test_interruption_after_replacement_is_reconciled(api: Any, subtitle: Path) -> None:
     """A crash between the rename and recording success resumes by content hash."""
     item_id = _item_id(api)

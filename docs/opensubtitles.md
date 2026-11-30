@@ -35,8 +35,11 @@ for normal use.
 Credentials are read once at startup, sent only to `api.opensubtitles.com`
 (or the `vip-api` host the login returns), and registered for log redaction.
 They are never returned to the browser, written to logs or error messages, or
-baked into the image. Download links are treated as secrets too and are
-cleared once used. After a failed login the client stops retrying until
+baked into the image. Download links and session tokens are treated as secrets
+too (only the most recent ones are kept for redaction; older ones have
+expired). A stored link is cleared once the file is saved, when another job
+reuses it, and once it has expired (checked at startup and when a download job
+starts). After a failed login the client stops retrying until
 **Test connection** or a restart, so a wrong password cannot lock the account.
 
 | Variable | Default | Purpose |
@@ -58,15 +61,19 @@ cleared once used. After a failed login the client stops retrying until
 Per search, and nothing else:
 
 - the language (`pt-br` or `en`) and the media type (`movie` / `episode`);
-- the title: the show folder name for episodes, the movie folder (or file)
-  name for movies, without year or id tags, lower-cased;
+- the title: the show folder name for episodes, the movie folder name for
+  movies, without year or id tags, lower-cased. For a movie file directly in
+  the library root (no folder of its own), only the title part of the file
+  name is used: everything from the year or the first release tag
+  (`1080p`, `BluRay`, `WEB-DL`, `x264`, …) onwards is dropped;
 - the year (movies), the season and episode numbers (episodes);
 - IMDb/TMDB ids **only** when written as explicit tags in the folder or file
   name (`{imdb-tt0133093}`, `[tmdbid-603]`), instead of the title;
 - the **moviehash** of the video, unless disabled under *Refine search*.
 
-Never sent: paths, file or release names, host names, the inventory, or
-anything about other items. Release names are compared on the server.
+Never sent: paths, release names or full file names, host names, the
+inventory, or anything about other items. Release names are compared locally
+by the application.
 Requests go only to HTTPS port 443 on the allowlisted hosts, after checking
 that every resolved address is public (no private, loopback or link-local
 targets). Redirects are re-validated, and credentials are dropped on any host
@@ -170,14 +177,20 @@ labelled *OpenSubtitles quota*, while translation jobs are *Paid · OpenAI*.
 - A download authorization request (`POST /download`) is **never retried
   automatically**. A still-valid link from an earlier authorization of the same
   file is reused instead of requesting a new one.
-- Quota exhausted (`406`/quota message): the job stops, and the remaining
-  items are marked skipped. Rate limited (`429`): the job is interrupted and
-  can be resumed later. Authentication failure: the job fails, nothing is
-  retried. Server errors and timeouts during an authorization are
-  **uncertain**: the download may have been counted.
-- Uncertain authorizations, including a restart during one, set the job to
-  require an acknowledgment before resuming ("continuing may use the allowance
-  again"). Jobs are never resumed automatically.
+- Quota exhausted (`406`, or a message about the download allowance): the job
+  stops, and the remaining items are marked skipped. When a successful
+  authorization reports `remaining: 0`, the job stops the same way without
+  sending a request that would be refused. Rate limited (`429` that is not
+  about the download allowance): the job is interrupted and can be resumed
+  later. Authentication failure: the job fails, nothing is retried. A login
+  that fails before `POST /download` is sent is recorded as *not sent*: no
+  allowance was used.
+- Server errors, timeouts, and success answers without a usable link or body
+  during an authorization are **uncertain**: the download may have been
+  counted. A definite refusal (`4xx`) is recorded as *rejected*.
+- Uncertain authorizations, including a restart or a stop during one, set the
+  job to require an acknowledgment before resuming or retrying ("continuing may
+  use the allowance again"). Jobs are never resumed automatically.
 - A provider outage is reported as *search failed*, never as "no subtitles".
   Recommendations keep translation available as an option.
 

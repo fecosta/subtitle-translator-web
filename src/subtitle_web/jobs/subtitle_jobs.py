@@ -209,6 +209,28 @@ def _change(ctx: Any, kind: str, params: dict[str, Any], item: dict[str, Any], p
     except SubtitleChanged as exc:
         fail(op_id, f"{exc}; it was not modified")
         return None
+    except (OSError, PathRejected) as exc:
+        # Failed before or while preparing the rename (temp file, folder check).
+        try:
+            now_sha, _ = current_state(path)
+        except OSError:
+            now_sha = "unknown"  # never equal to a hash or to "missing" (None)
+        if now_sha == expected:
+            fail(
+                op_id,
+                f"Could not prepare the new version ({safe_error(exc)}); the subtitle "
+                "was not changed",
+            )
+            return None
+        if now_sha == intended:
+            ops.update(op_id, status="completed", result_sha256=intended)
+            return "Replaced (verified by hash after an error)"
+        fail(
+            op_id,
+            f"{safe_error(exc)}; the current file needs checking",
+            status="recovery_needed",
+        )
+        return None
     except ReplaceFailed as exc:
         now_sha, _ = current_state(path)
         if now_sha == intended:

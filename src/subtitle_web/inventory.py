@@ -663,15 +663,27 @@ class Inventory:
         ]
 
     def scope_mismatches(
-        self, library_key: str, item_ids: list[int], show: str | None, season: Any
+        self,
+        library_key: str,
+        item_ids: list[int],
+        show: str | None,
+        season: Any,
+        item_keys: dict[str, str] | None = None,
     ) -> list[int]:
-        """Ids among ``item_ids`` that are missing or outside the given show/season."""
+        """Ids among ``item_ids`` that are missing or outside the given show/season.
+
+        With ``item_keys`` ({id: item_key} as seen by the browser), an id that now
+        belongs to a different item (ids can be reused after a rescan) also counts.
+        """
         wanted = parse_season(season)
         rows = {row["id"]: row for row in self.get_rows(library_key, item_ids)}
         outside: list[int] = []
         for item_id in item_ids:
             row = rows.get(item_id)
             if row is None:
+                outside.append(item_id)
+                continue
+            if item_keys is not None and item_keys.get(str(item_id)) != row["item_key"]:
                 outside.append(item_id)
                 continue
             if (

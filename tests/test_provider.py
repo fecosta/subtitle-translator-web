@@ -393,6 +393,35 @@ def test_identify_and_privacy_of_query() -> None:
     assert "GRP" not in flat and "/" not in flat and "Season" not in flat
 
 
+@pytest.mark.parametrize(
+    ("file_name", "title", "year"),
+    [
+        ("The.Matrix.1999.1080p.BluRay.x264-GRP.mkv", "The Matrix", 1999),
+        ("The Matrix 1999 1080p BluRay x264-GRP.mkv", "The Matrix", 1999),
+        ("Heat.1080p.WEB-DL.DDP5.1.H264-XYZ.mkv", "Heat", None),
+        ("1917.2019.2160p.UHD.mkv", "1917", 2019),
+        ("Some_Film_(2004)_DVDRip.avi", "Some Film", 2004),
+    ],
+)
+def test_movie_without_folder_sends_only_the_title_part(
+    file_name: str, title: str, year: int | None
+) -> None:
+    stem = file_name.rsplit(".", 1)[0]
+    item = {
+        "kind": "movie",
+        "title": stem,
+        "display_name": stem,
+        "rel_dir": "",
+        "rel_path": file_name,
+        "video_files": [file_name],
+    }
+    ident = matching.identify(item)
+    assert (ident.title, ident.year) == (title, year)
+    query = matching.build_params(ident, "pt-BR", use_moviehash=False).get("query", "")
+    for leaked in ("1080p", "bluray", "x264", "grp", "web", "h264", "2160p", "dvdrip"):
+        assert leaked not in query.split()
+
+
 def test_episode_results_for_other_episodes_are_never_eligible() -> None:
     ident = matching.identify(_episode())
     ranked = matching.rank(
@@ -892,3 +921,252 @@ def test_provider_not_configured(api: Any, media: Path) -> None:
         "/api/plans/provider-search", json={"library": "movies", "item_ids": [item["id"]]}
     ).json()
     assert not plan["executable"]
+
+
+def test_network_opener_enforces_an_overall_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A peer trickling the body cannot hold the worker past the timeout."""
+    import socket
+    import threading
+
+    from subtitle_web.provider import http as phttp
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    stop = threading.Event()
+
+    def serve() -> None:
+        conn, _ = server.accept()
+        with conn:
+            conn.recv(65536)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+            while not stop.is_set():  # one byte every 50 ms: each read "succeeds"
+                try:
+                    conn.sendall(b"x")
+                except OSError:
+                    return
+                time.sleep(0.05)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    def plain_connect(self) -> None:  # the same opener, without TLS, to the local peer
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=self.timeout)
+
+    monkeypatch.setattr(phttp._PinnedHTTPSConnection, "connect", plain_connect)
+    target = phttp.Target(host="example.org", port=443, path="/x", address="127.0.0.1")
+    started = time.monotonic()
+    try:
+        with pytest.raises(phttp.TransportError) as caught:
+            phttp.network_opener(target, "GET", {}, None, 0.6, 1_000_000)
+    finally:
+        stop.set()
+        server.close()
+    assert caught.value.timeout and caught.value.sent
+    assert time.monotonic() - started < 3
+
+
+def test_transient_secrets_are_bounded_and_credentials_kept() -> None:
+    from subtitle_web import sanitize
+
+    sanitize.register_secret("configured-credential-value")
+    before = sanitize.registered_count()
+    links = [f"https://dl.opensubtitles.com/x/{i:08d}-secret" for i in range(1000)]
+    for link in links:
+        sanitize.register_secret(link, transient=True)
+    assert sanitize.registered_count() <= before + sanitize.MAX_TRANSIENT
+    assert "[redacted]" in sanitize.redact(f"saw {links[-1]}")  # recent links still redacted
+    assert sanitize.redact("configured-credential-value") == "[redacted]"
+
+
+# ---------------------------------------------------------------------------
+# Review remediation: authorization outcomes, links, run-time checks
+# ---------------------------------------------------------------------------
+
+
+def _planned_matrix(papi: Any, opensubs: FakeOpenSubtitles, media: Path, file_id: int) -> Any:
+    video = _movie_library(media)
+    _scan(papi)
+    item = _item(papi)
+    opensubs.results = [result(file_id, title="The Matrix", year=1999, hash_match=True)]
+    assert papi.post("/api/provider/search", json={"item_id": item["id"]}).status_code == 200
+    plan = papi.post(
+        "/api/plans/provider-download", json={"library": "movies", "item_ids": [item["id"]]}
+    ).json()
+    assert plan["executable"], plan
+    return video, item, plan
+
+
+def _download_rows(papi: Any) -> list[dict[str, Any]]:
+    with papi.services.db.connect() as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM provider_downloads ORDER BY id")]
+
+
+@pytest.mark.parametrize("body", [{"message": "ok"}, b"<html>maintenance</html>"])
+def test_success_without_a_link_is_uncertain_not_rejected(
+    papi: Any, opensubs: FakeOpenSubtitles, media: Path, body: Any
+) -> None:
+    _planned_matrix(papi, opensubs, media, 910)
+    opensubs.download_body = body  # 2xx (may have counted) without a usable link
+    plan = papi.post(
+        "/api/plans/provider-download",
+        json={"library": "movies", "item_ids": [_item(papi)["id"]]},
+    ).json()
+    job = papi.confirm(plan).json()["job"]
+    papi.run_jobs()
+    state = papi.get(f"/api/jobs/{job['id']}").json()
+    assert state["status"] == "interrupted" and state["needs_uncertain_ack"]
+    assert _download_rows(papi)[-1]["status"] == "uncertain"
+    assert state["quota"]["uncertain"] == 1
+    for action in ("resume", "retry"):
+        refused = papi.post(f"/api/jobs/{job['id']}/{action}", json={})
+        assert refused.status_code == 409, action
+    assert opensubs.count("/api/v1/download") == 1  # never repeated on its own
+
+
+def test_unrecorded_authorizing_row_blocks_a_silent_new_request(
+    papi: Any, opensubs: FakeOpenSubtitles, media: Path
+) -> None:
+    _video, _item_row, plan = _planned_matrix(papi, opensubs, media, 911)
+    job = papi.confirm(plan).json()["job"]
+    job_item = papi.services.store.pending_items(job["id"])[0]
+    with papi.services.db.transaction() as conn:  # a previous attempt left no result
+        conn.execute(
+            "INSERT INTO provider_downloads(provider, job_id, job_item_id, file_id, language, "
+            "status, created_at, updated_at) VALUES ('opensubtitles', ?, ?, 911, 'pt-BR', "
+            "'authorizing', ?, ?)",
+            (job["id"], job_item["id"], time.time(), time.time()),
+        )
+    papi.run_jobs()
+    state = papi.get(f"/api/jobs/{job['id']}").json()
+    assert state["status"] == "interrupted" and state["needs_uncertain_ack"]
+    assert opensubs.count("/api/v1/download") == 0
+    assert [r["status"] for r in _download_rows(papi)] == ["uncertain"]
+    ok = papi.post(f"/api/jobs/{job['id']}/resume", json={"acknowledge_uncertain": True})
+    assert ok.status_code == 200
+    papi.run_jobs()
+    assert papi.get(f"/api/jobs/{job['id']}").json()["status"] == "completed"
+    assert opensubs.count("/api/v1/download") == 1
+
+
+def test_login_failure_before_download_is_not_an_uncertain_download(
+    papi: Any, opensubs: FakeOpenSubtitles, media: Path
+) -> None:
+    video, _item_row, plan = _planned_matrix(papi, opensubs, media, 912)
+    papi.services.provider.client._token = None  # the next request must log in again
+    opensubs.login_error = "timeout"
+    job = papi.confirm(plan).json()["job"]
+    papi.run_jobs()
+    state = papi.get(f"/api/jobs/{job['id']}").json()
+    assert not state["needs_uncertain_ack"] and state["quota"]["uncertain"] == 0
+    assert [r["status"] for r in _download_rows(papi)] == ["not_sent"]
+    assert "no download was requested" in state["items"][0]["reason"]
+    assert opensubs.count("/api/v1/download") == 0
+    assert not (video.parent / f"{video.stem}.pt-BR.srt").exists()
+
+
+def test_rate_limit_mentioning_allowed_is_not_quota_exhaustion() -> None:
+    fake = FakeOpenSubtitles(download_status=429)
+    fake.download_message = "Throttle limit reached: 5 requests allowed per 1 second"
+    client = _client(fake)
+    with pytest.raises(ProviderError) as caught:
+        client.request_download(1)
+    assert caught.value.kind == "rate_limited"
+    fake.download_message = "You have downloaded your allowed 20 subtitles for 24h"
+    with pytest.raises(ProviderError) as caught:
+        client.request_download(2)
+    assert caught.value.kind == "quota_exhausted"
+
+
+def test_zero_remaining_allowance_stops_before_the_next_request(
+    papi: Any, opensubs: FakeOpenSubtitles, media: Path
+) -> None:
+    _two_movies(media)
+    _scan(papi)
+    items = _search_all(papi, opensubs)
+    plan = papi.post(
+        "/api/plans/provider-download",
+        json={"library": "movies", "item_ids": [i["id"] for i in items]},
+    ).json()
+    assert plan["executable"]
+    opensubs.remaining = 1  # used elsewhere since planning: the first grant reports 0 left
+    job = papi.confirm(plan).json()["job"]
+    papi.run_jobs()
+    done = papi.get(f"/api/jobs/{job['id']}").json()
+    assert sorted(i["status"] for i in done["items"]) == ["done", "skipped"]
+    assert any("no download allowance left" in (i["reason"] or "") for i in done["items"])
+    assert opensubs.count("/api/v1/download") == 1  # no request just to be refused
+
+
+def test_links_are_cleared_when_reused_and_when_stale(
+    papi: Any, opensubs: FakeOpenSubtitles, media: Path
+) -> None:
+    from subtitle_web.jobs.provider_jobs import purge_stale_links
+
+    video, item, plan = _planned_matrix(papi, opensubs, media, 913)
+    opensubs.fetch_status = 500
+    first = papi.confirm(plan).json()["job"]
+    papi.run_jobs()
+    assert papi.get(f"/api/jobs/{first['id']}").json()["status"] == "failed"
+    assert _download_rows(papi)[0]["link"]  # still valid: kept for reuse
+    opensubs.fetch_status = 200
+    plan = papi.post(
+        "/api/plans/provider-download", json={"library": "movies", "item_ids": [item["id"]]}
+    ).json()
+    second = papi.confirm(plan).json()["job"]
+    papi.run_jobs()
+    assert papi.get(f"/api/jobs/{second['id']}").json()["status"] == "completed"
+    assert opensubs.count("/api/v1/download") == 1  # the second job reused the link
+    assert [r["link"] for r in _download_rows(papi)] == [None, None]
+    assert (video.parent / f"{video.stem}.pt-BR.srt").exists()
+    # Expired links are purged (at startup and when a download job starts).
+    with papi.services.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO provider_downloads(provider, file_id, language, status, link, "
+            "link_expires_at, created_at, updated_at) VALUES ('opensubtitles', 1, 'pt-BR', "
+            "'authorized', 'https://dl.example/old', ?, ?, ?)",
+            (time.time() - 1, time.time(), time.time()),
+        )
+    assert purge_stale_links(papi.services.db) == 1
+    assert all(r["link"] is None for r in _download_rows(papi))
+
+
+def test_items_needing_review_are_downloaded_not_skipped_at_run_time(
+    papi: Any, opensubs: FakeOpenSubtitles, media: Path
+) -> None:
+    video = _movie_library(media)
+    write_srt(video.parent / f"{video.stem}.pt.srt")  # generic Portuguese: review, not covered
+    _scan(papi)
+    item = _item(papi)
+    assert item["coverage_status"] != "PT_BR"
+    opensubs.results = [result(914, title="The Matrix", year=1999, hash_match=True)]
+    papi.post("/api/provider/search", json={"item_id": item["id"]})
+    plan = papi.post(
+        "/api/plans/provider-download", json={"library": "movies", "item_ids": [item["id"]]}
+    ).json()
+    assert plan["totals"]["download"] == 1, plan
+    job = papi.confirm(plan).json()["job"]
+    papi.run_jobs()
+    done = papi.get(f"/api/jobs/{job['id']}").json()
+    assert done["status"] == "completed", done["items"]
+    assert (video.parent / f"{video.stem}.pt-BR.srt").exists()
+
+
+def test_replaced_video_since_the_search_is_detected_when_planning(
+    papi: Any, opensubs: FakeOpenSubtitles, media: Path
+) -> None:
+    video = _movie_library(media)
+    _scan(papi)
+    item = _item(papi)
+    opensubs.results = [result(915, title="The Matrix", year=1999, hash_match=True)]
+    papi.post("/api/provider/search", json={"item_id": item["id"]})
+    stored = papi.get("/api/provider/search", params={"item_id": item["id"]}).json()
+    assert stored["search"]["video_fingerprint"]
+    with video.open("ab") as fh:  # a different file now (size and mtime change)
+        fh.write(b"\0" * 4096)
+    plan = papi.post(
+        "/api/plans/provider-download", json={"library": "movies", "item_ids": [item["id"]]}
+    ).json()
+    assert plan["totals"]["download"] == 0
+    assert any("changed" in (e.get("reason") or "") for e in plan["entries"]), plan["entries"]

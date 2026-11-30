@@ -175,8 +175,9 @@ documented in `.env.example`.
 - OpenSubtitles credentials are secret files as well. Provider requests go
   only to allowlisted HTTPS hosts that resolve to public addresses, and
   redirects are re-validated. Only the metadata listed in
-  [docs/opensubtitles.md](docs/opensubtitles.md) is sent: never paths or file
-  names.
+  [docs/opensubtitles.md](docs/opensubtitles.md) is sent: never paths, release
+  names or full file names (a movie without its own folder sends only the
+  title part of its file name).
 - The container runs as uid 1000, read-only root filesystem, all capabilities
   dropped, `no-new-privileges`, no Docker socket, no privileged mode.
 

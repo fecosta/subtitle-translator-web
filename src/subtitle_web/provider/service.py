@@ -418,6 +418,8 @@ class ProviderService:
             "job_id": row["job_id"],
             "note": results.get("note"),
             "counts": results.get("counts"),
+            # Size and mtime of the video when it was searched (local metadata only).
+            "video_fingerprint": row["video_fingerprint"],
         }
         if not compact:
             view["candidates"] = results.get("candidates", [])
@@ -529,8 +531,8 @@ class ProviderService:
             "notes": [
                 "Searching does not download anything and does not use download allowance.",
                 "Sent to OpenSubtitles per item: language, media type, title, year, "
-                "season/episode, explicit IMDb/TMDb tags and the moviehash. No paths or "
-                "file names.",
+                "season/episode, explicit IMDb/TMDb tags and the moviehash. No paths, "
+                "release names or full file names.",
             ],
             "executable": not blockers,
         }

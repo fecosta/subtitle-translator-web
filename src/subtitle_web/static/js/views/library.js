@@ -361,6 +361,10 @@ export async function libraryView(root, params, ctx) {
   const state = stateFromParams(params, libraries, settings);
   let shows = [];
   let seasons = [];
+  // id → item_key of every listed item: ids can be reused after a rescan, so
+  // selections carry the item key and the server verifies each pair.
+  const keyOf = new Map();
+  const keysFor = (ids) => Object.fromEntries(ids.map((id) => [id, keyOf.get(id) || ""]));
   let listing = null;
   let controller = null;
   const library = () => libraries.find((l) => l.key === state.lib) || libraries[0];
@@ -467,6 +471,7 @@ export async function libraryView(root, params, ctx) {
       setHTML(table, errorBox(error.message));
       return;
     }
+    for (const it of listing.items) keyOf.set(it.id, it.item_key);
     if (!listing.items.length) {
       setHTML(table, emptyState("Nothing matches", library().items ? "Adjust the filters or search." : "Scan the library to populate the inventory."));
     } else {
@@ -530,7 +535,8 @@ export async function libraryView(root, params, ctx) {
     }
     const count = state.selected.size;
     const label = scopeText({ ...scope, count, season_label: state.season ? seasonName(state.season) : null });
-    return { label, body: { item_ids: [...state.selected], scope: { ...scope, count } } };
+    const ids = [...state.selected];
+    return { label, body: { item_ids: ids, item_keys: keysFor(ids), scope: { ...scope, count } } };
   };
 
   const started = (job) => navigate(`/jobs/${job.id}`);
@@ -543,6 +549,7 @@ export async function libraryView(root, params, ctx) {
       toast(error.message, "danger");
       return;
     }
+    const one = { [item.id]: item.item_key };
     const modal = openModal({ title: item.kind === "episode" ? `${item.show_name} · ${item.display_name}` : item.title, wide: true, body: detailBody(item) });
     on(modal.content, "click", "[data-translate-file]", (_ev, el) => {
       modal.close();
@@ -552,6 +559,7 @@ export async function libraryView(root, params, ctx) {
       modal.close();
       planExtraction(item.library, {
         item_ids: [item.id],
+        item_keys: one,
         track_overrides: { [String(item.id)]: { [el.dataset.video]: Number(el.dataset.extractTrack) } },
       }, started);
     });
@@ -559,21 +567,22 @@ export async function libraryView(root, params, ctx) {
       modal.close();
       planExtraction(item.library, {
         item_ids: [item.id],
+        item_keys: one,
         language: "pt-BR",
         track_overrides: { [String(item.id)]: { [el.dataset.video]: Number(el.dataset.extractPtbrTrack) } },
       }, started);
     });
     on(modal.content, "click", "[data-plan-extract]", () => {
       modal.close();
-      planExtraction(item.library, { item_ids: [item.id] }, started);
+      planExtraction(item.library, { item_ids: [item.id], item_keys: one }, started);
     });
     on(modal.content, "click", "[data-plan-extract-ptbr]", () => {
       modal.close();
-      planExtraction(item.library, { item_ids: [item.id], language: "pt-BR" }, started);
+      planExtraction(item.library, { item_ids: [item.id], item_keys: one, language: "pt-BR" }, started);
     });
     on(modal.content, "click", "[data-plan-translate]", () => {
       modal.close();
-      batchTranslateDialog({ library: item.library, selection: { label: "1 item", body: { item_ids: [item.id] } }, settings, onStarted: started });
+      batchTranslateDialog({ library: item.library, selection: { label: "1 item", body: { item_ids: [item.id], item_keys: one } }, settings, onStarted: started });
     });
     on(modal.content, "click", "[data-find-subtitles]", () => {
       modal.close();
@@ -701,7 +710,10 @@ export async function libraryView(root, params, ctx) {
       el.disabled = true;
       try {
         const body = { kind: "coverage", libraries: [state.lib], scope: selection.body.scope };
-        if (selection.body.item_ids) body.item_ids = selection.body.item_ids;
+        if (selection.body.item_ids) {
+          body.item_ids = selection.body.item_ids;
+          body.item_keys = selection.body.item_keys;
+        }
         if (selection.body.all_matching) body.all_matching = selection.body.all_matching;
         const result = await api.post("/api/scans", body);
         toast(result.created ? `Discovery job #${result.job_id} queued` : `A scan is already running (job #${result.job_id})`, "success");

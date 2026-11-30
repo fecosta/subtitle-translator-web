@@ -37,11 +37,13 @@ translation, OpenSubtitles search and download) runs on an explicit scope:
 - The selection is **cleared on every filter change** (search, show, season,
   quick or category filters). Items picked under one filter are never carried
   into an operation under another.
-- The request carries the scope (kind, show, season, count). The server
+- The request carries the scope (kind, show, season, count) and, for
+  explicitly selected items, each id with its stable item key. The server
   re-derives the items and **refuses** (`409`) ids outside the declared
-  show/season, ids that no longer exist (rescans replace rows), an *all
-  matching* filter that contradicts the scope, and a count that is no longer
-  true. A season scope on the movie library is rejected (`400`).
+  show/season, ids that no longer exist, ids that now belong to a different
+  item (a full rescan can reuse ids), an *all matching* filter that
+  contradicts the scope, and a count that is no longer true. A season scope on
+  the movie library is rejected (`400`).
 - Plans and job pages show the scope and count (for example *Entire season
   (4) — Parks and Recreation · Season 5*). The plan stays the single source of
   truth after confirmation.

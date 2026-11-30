@@ -96,6 +96,9 @@ class FakeOpenSubtitles:
     base_url: str = API
     download_status: int = 200
     download_error: str | None = None  # "timeout" | "reset" | None
+    download_message: str | None = None  # overrides the error message of download_status
+    download_body: dict[str, Any] | bytes | None = None  # a counted 200 with this body
+    login_error: str | None = None  # "timeout": the login request fails in transit
     fetch_status: int = 200
     fetch_body: bytes = SRT_BODY.encode("utf-8")
     fetch_content_type: str = "application/x-subrip"
@@ -156,6 +159,8 @@ class FakeOpenSubtitles:
         if call["headers"].get("Api-Key") != FAKE_KEY:
             return self._json(403, {"message": "Invalid API key"}, host)
         if path == "/login":
+            if self.login_error == "timeout":
+                raise TransportError("Request timed out", sent=True, timeout=True)
             if self.login_status != 200:
                 return self._json(self.login_status, {"message": "Invalid credentials"}, host)
             return self._json(
@@ -204,7 +209,7 @@ class FakeOpenSubtitles:
             if self.download_error == "timeout":
                 raise TransportError("Request timed out", sent=True, timeout=True)
             if self.download_status != 200:
-                message = (
+                message = self.download_message or (
                     "You have downloaded your allowed 20 subtitles for 24h"
                     if self.download_status < 500
                     else "Service unavailable, you are allowed to retry later"
@@ -215,6 +220,15 @@ class FakeOpenSubtitles:
                     406, {"message": "You have downloaded your allowed 20 subtitles"}, host
                 )
             self.remaining -= 1
+            if isinstance(self.download_body, bytes):
+                return HttpResponse(
+                    status=200,
+                    headers={"content-type": "text/html"},
+                    body=self.download_body,
+                    host=host,
+                )
+            if self.download_body is not None:
+                return self._json(200, self.download_body, host)
             file_id = call["body"]["file_id"]
             return self._json(
                 200,

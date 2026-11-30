@@ -182,6 +182,11 @@ def create_app(
                 log.warning(
                     "Marked %d abandoned job(s) as interrupted: %s", len(recovered), recovered
                 )
+            from ..jobs.provider_jobs import purge_stale_links
+
+            purged = purge_stale_links(services.db)
+            if purged:
+                log.info("Cleared %d expired or used download link(s)", purged)
             started_at = time.time()
             _clear_private_tmp(config)
             threading.Thread(

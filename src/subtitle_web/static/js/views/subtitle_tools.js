@@ -152,6 +152,7 @@ export async function findSubtitlesDialog(item, { language, onStarted } = {}) {
       const result = await api.post("/api/plans/provider-download", {
         library: item.library,
         item_ids: [item.id],
+        item_keys: { [item.id]: item.item_key },
         choices: { [item.id]: fileId },
         language: lang,
         mode,

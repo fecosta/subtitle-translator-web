@@ -82,6 +82,11 @@ file. Limits that differ from a local filesystem:
 - The NAS may refuse the rename, for example while another client holds the
   file open without delete sharing. The job then fails with "the original is
   unchanged", the temporary file is removed and the backup is kept.
+- An error before the rename (a full disk while writing the temporary file, a
+  folder that no longer passes the identity check) is checked against the
+  current file. If it still holds the original, the operation is simply
+  `failed` and a new adjustment can be made later. Only a file that is neither
+  the original nor the intended result is marked `recovery_needed`.
 - There is a sub-second window between the last check (step 5) and the rename.
   A change made by another program in that window would be replaced. The
   backup holds the version that was verified before the change.

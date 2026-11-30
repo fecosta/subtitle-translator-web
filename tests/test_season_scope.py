@@ -184,3 +184,27 @@ def test_scoped_discovery_validates_scope(api: Any, tv: Path) -> None:
         json={"kind": "coverage", "libraries": ["tv"], "item_ids": [999_999]},
     )
     assert stale.status_code == 409
+
+
+def test_reused_ids_after_a_rescan_are_refused(api: Any, tv: Path) -> None:
+    api.scan("library")
+    s1 = _items(api, show="Sample Show", season="1", sort="episode")["items"]
+    chosen = s1[1]  # S01E02
+    keys = {str(chosen["id"]): chosen["item_key"]}
+    scope = {"kind": "selection", "show": "Sample Show", "season": "1", "count": 1}
+    ok = _plan_extraction(api, item_ids=[chosen["id"]], item_keys=keys, scope=scope)
+    assert ok.status_code == 201, ok.text
+    # A rescan replaces the rows; SQLite may hand the same id to another episode.
+    for path in (tv / "Season 01").glob("Sample.Show.S01E01*"):
+        path.unlink()
+    api.scan("library")
+    stale = _plan_extraction(api, item_ids=[chosen["id"]], item_keys=keys, scope=scope)
+    current = {i["id"]: i["item_key"] for i in _items(api, show="Sample Show")["items"]}
+    if current.get(chosen["id"]) == chosen["item_key"]:
+        assert stale.status_code == 201  # same id, same episode: still valid
+    else:
+        assert stale.status_code == 409, stale.text
+    # A mismatched pair is always refused, whatever the ids are.
+    other = next(i for i in current if current[i] != chosen["item_key"])
+    wrong = _plan_extraction(api, item_ids=[other], item_keys={str(other): chosen["item_key"]})
+    assert wrong.status_code == 409

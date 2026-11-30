@@ -474,6 +474,7 @@ class ScanBody(BaseModel):
     # Coverage discovery limited to a show/season or to selected items.
     scope: ScopeBody | None = None
     item_ids: list[int] | None = Field(default=None, max_length=20_000)
+    item_keys: dict[str, str] | None = Field(default=None, max_length=20_000)
     all_matching: FilterParams | None = None
 
 
@@ -496,6 +497,7 @@ def start_scan(body: ScanBody, request: Request, response: Response) -> dict[str
         selection = SelectionBody(
             library=keys[0],
             item_ids=body.item_ids,
+            item_keys=body.item_keys,
             all_matching=body.all_matching if body.item_ids is None else None,
             scope=body.scope,
         )
@@ -552,6 +554,9 @@ class SingleTranslationBody(BaseModel):
 class SelectionBody(BaseModel):
     library: str = Field(max_length=50)
     item_ids: list[int] | None = Field(default=None, max_length=20_000)
+    # {id: item_key} as listed when the items were selected: ids may be reused
+    # by other items after a rescan, item keys identify the media item itself.
+    item_keys: dict[str, str] | None = Field(default=None, max_length=20_000)
     all_matching: FilterParams | None = None
     # The scope shown to the user (show/season filter in force when selecting).
     scope: ScopeBody | None = None
@@ -599,7 +604,9 @@ def _selection(svc: Any, body: SelectionBody) -> tuple[list[int] | None, dict[st
         if not body.item_ids:
             raise HTTPException(400, "Select at least one media item")
         ids = list(dict.fromkeys(body.item_ids))
-        outside = svc.inventory.scope_mismatches(body.library, ids, show, season)
+        outside = svc.inventory.scope_mismatches(
+            body.library, ids, show, season, item_keys=body.item_keys
+        )
         if outside:
             raise HTTPException(
                 409,
