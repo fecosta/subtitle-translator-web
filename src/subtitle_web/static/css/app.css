@@ -899,6 +899,13 @@ dialog.modal[open] ~ dialog.modal[open]::backdrop { background: rgb(0 0 0 / 22%)
 }
 
 
+/* Tablets: the subtitle inventory column gives way so actions stay on screen
+   (the coverage reason and the details dialog carry the same information). */
+@media (min-width: 641px) and (max-width: 900px) {
+  .library-table th:nth-child(4), .library-table td:nth-child(4) { display: none; }
+  .library-table td:nth-child(2) { min-width: 270px; }
+}
+
 @media (max-width: 640px) {
   .modal-wide.has-tabs { height: 100dvh; }
   h1 { font-size: 1.25rem; }
