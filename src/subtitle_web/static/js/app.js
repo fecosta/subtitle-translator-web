@@ -1,5 +1,5 @@
 import { api, onUnauthorized, setCsrf } from "./api.js";
-import { errorBox, initMenus, loadingState, menuButton } from "./components.js";
+import { errorBox, initMenus, loadingState, menuButton, navigated } from "./components.js";
 import { $, $all, html, on, parseHash, setHTML } from "./dom.js";
 import { icon } from "./icons.js";
 import { THEMES, applyTheme, currentTheme, setSidebarCollapsed, sidebarCollapsed } from "./theme.js";
@@ -111,6 +111,8 @@ function themeMenu() {
 
 function showLogin(authConfigured = true) {
   clearTimeout(shellTimer);
+  navigated();
+  for (const dialog of $all("dialog[open]")) dialog.close();
   if (cleanup) cleanup();
   cleanup = null;
   shellOffs.forEach((off) => off());
@@ -232,7 +234,8 @@ async function route() {
   const { label, view } = ROUTES[key];
   const token = ++navToken;
   pollShell();
-  // Dialogs belong to the page that opened them.
+  // Dialogs belong to the page that opened them, including ones still being prepared.
+  navigated();
   for (const dialog of $all("dialog[open]")) dialog.close();
   for (const link of $all(".nav-link")) {
     if (link.dataset.route === key) link.setAttribute("aria-current", "page");
@@ -269,6 +272,13 @@ async function boot() {
     if (session) showLogin();
   });
   window.addEventListener("hashchange", route);
+  // The skip link moves focus without changing the route (a #main hash would).
+  document.querySelector(".skip-link")?.addEventListener("click", (ev) => {
+    const main = document.getElementById("main");
+    if (!main) return;
+    ev.preventDefault();
+    main.focus();
+  });
   try {
     const current = await api.get("/api/session");
     if (current.authenticated) {

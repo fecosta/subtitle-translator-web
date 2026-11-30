@@ -3,7 +3,7 @@ import {
   ITEM_STATUS, JOB_CATEGORY, JOB_TYPE, badge, humanize, bindTabs, callout, confirmDialog, emptyState, errorBox, jobCategoryBadge,
   openModal, pageHeader, pager, progressBar, scopeText, skeletonRows, statusBadge, tabList, tabPanel, toast,
 } from "../components.js";
-import { $, fmtDate, fmtDuration, fmtInt, fmtRelative, fmtUSD, html, navigate, on, percent, setHTML } from "../dom.js";
+import { $, fmtDate, fmtDuration, fmtInt, fmtRelative, fmtUSD, html, navigate, on, percent, rerender, setHTML } from "../dom.js";
 import { icon } from "../icons.js";
 
 const FILTERS = {
@@ -92,13 +92,16 @@ async function listView(root, params, ctx) {
   const list = $("[data-list]", root);
   const pages = $("[data-pages]", root);
   const query = (statuses, size) => ({ status: statuses, category: category || undefined, type: type || undefined, page_size: size });
+  let sequence = 0;
   const load = async () => {
+    const mine = ++sequence;
+    clearTimeout(timer);
     try {
       const [result, ...counts] = await Promise.all([
         api.get("/api/jobs", { ...query(FILTERS[filter].statuses, PAGE_SIZE), page }),
         ...Object.values(FILTERS).map((meta) => api.get("/api/jobs", query(meta.statuses, 5))),
       ]);
-      if (stopped) return;
+      if (stopped || mine !== sequence) return; // superseded by a newer page or poll
       Object.keys(FILTERS).forEach((key, i) => {
         const cell = $(`[data-count="${key}"]`, root);
         if (cell) cell.textContent = fmtInt(counts[i].total);
@@ -112,7 +115,7 @@ async function listView(root, params, ctx) {
       setHTML(pages, result.total ? pager({ page, pages: total, total: result.total, pageSize: PAGE_SIZE, noun: "jobs" }) : "");
       if (result.jobs.some((j) => LIVE.has(j.status))) timer = setTimeout(load, 3000);
     } catch (error) {
-      if (!stopped) setHTML(list, errorBox(error.message));
+      if (!stopped && mine === sequence) setHTML(list, errorBox(error.message));
     }
   };
   const offs = [
@@ -306,7 +309,7 @@ async function detailView(root, jobId, ctx) {
     try {
       job = await api.get(`/api/jobs/${jobId}`);
       if (stopped) return;
-      setHTML(root, detail(job, tab));
+      rerender(root, detail(job, tab));
       document.title = `Job #${job.id} · Subtitle Translator`;
       if (LIVE.has(job.status) || job.control) timer = setTimeout(load, 2000);
     } catch (error) {

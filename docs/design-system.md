@@ -149,10 +149,10 @@ controls live in the sidebar footer menu and in Settings → General.
 
 `tests/screenshots.py` signs in to a disposable instance (synthetic media,
 fake OpenAI and OpenSubtitles) and captures every page and dialog at
-desktop (1440), laptop (1280), tablet (768) and mobile (390), in both light
-and dark:
+desktop (1440), and the key pages at laptop (1280), tablet (768) and mobile
+(390), all in both light and dark:
 
 ```bash
 uv run python -m tests.screenshots /tmp/st-shots            # all viewports and themes
-uv run python -m tests.screenshots /tmp/st-shots --quick    # desktop light/dark only
+uv run python -m tests.screenshots /tmp/st-shots --quick    # desktop, light theme only
 ```

@@ -67,10 +67,30 @@ export function on(root, event, selector, handler) {
 
 export function debounce(fn, wait = 250) {
   let timer = null;
-  return (...args) => {
+  const debounced = (...args) => {
     clearTimeout(timer);
     timer = setTimeout(() => fn(...args), wait);
   };
+  debounced.cancel = () => clearTimeout(timer);
+  return debounced;
+}
+
+/**
+ * Re-render `root` (polling refreshes) without losing keyboard focus: the element
+ * that had focus is found again by id or by its first data-* attribute.
+ */
+export function rerender(root, markup) {
+  const active = document.activeElement;
+  let selector = null;
+  if (active && active !== document.body && root.contains(active)) {
+    if (active.id) selector = `#${CSS.escape(active.id)}`;
+    else {
+      const attr = [...active.attributes].find((a) => a.name.startsWith("data-"));
+      if (attr) selector = `${active.tagName.toLowerCase()}[${attr.name}="${CSS.escape(attr.value)}"]`;
+    }
+  }
+  setHTML(root, markup);
+  if (selector) root.querySelector(selector)?.focus({ preventScroll: true });
 }
 
 export function randomKey() {

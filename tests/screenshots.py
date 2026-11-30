@@ -279,12 +279,28 @@ def shots(state: dict) -> dict[str, Shot]:
 RESPONSIVE = {
     "dashboard",
     "library-tv-season",
+    "library-selection",
     "detail-overview",
+    "detail-embedded",
     "find-results",
+    "download-plan",
     "timing",
+    "backups",
+    "translate",
     "jobs",
+    "job-detail",
     "settings",
 }
+
+
+def _capture(page: Page, target: Path) -> None:
+    """Dialogs cover the viewport: capture just that. Pages: the whole page from the top."""
+    if page.locator("dialog[open]").count():
+        page.screenshot(path=target)
+        return
+    page.evaluate("window.scrollTo(0, 0)")
+    page.wait_for_timeout(100)
+    page.screenshot(path=target, full_page=True)
 
 
 def _context(browser, viewport: str, theme: str):
@@ -341,10 +357,12 @@ def main() -> int:
                         plan.append(("desktop", theme, name))
                 if not args.quick:
                     for viewport in ("tablet", "mobile"):
-                        for name in sorted(RESPONSIVE):
-                            plan.append((viewport, "light", name))
-                    plan.append(("mobile", "dark", "dashboard"))
-                    plan.append(("laptop", "light", "library-movies"))
+                        for theme in ("light", "dark"):
+                            for name in sorted(RESPONSIVE):
+                                plan.append((viewport, theme, name))
+                    for theme in ("light", "dark"):
+                        for name in ("dashboard", "library-movies", "library-tv-season"):
+                            plan.append(("laptop", theme, name))
                 if args.only:
                     plan = [entry for entry in plan if entry[2] in args.only]
                 login_done = set()
@@ -368,7 +386,7 @@ def main() -> int:
                             login_done.add(key)
                         _login(page, server.url)
                         shots(state)[name](page, server.url)
-                        page.screenshot(path=target, full_page=True)
+                        _capture(page, target)
                         if errors:
                             failures.append(f"{viewport}/{theme}/{name}: page errors {errors}")
                     except Exception as exc:  # noqa: BLE001 - keep capturing the rest

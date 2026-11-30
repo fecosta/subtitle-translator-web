@@ -388,6 +388,21 @@ function menuItem(item) {
 
 let openMenu = null;
 
+// Navigation generation: async flows that end in a dialog check it so a slow
+// request never opens a dialog over the page the user has since moved to.
+let navGeneration = 0;
+
+/** Called by the router on every navigation and on sign-out. */
+export function navigated() {
+  navGeneration += 1;
+}
+
+/** Snapshot of the current page; `stale()` turns true once the user navigates. */
+export function pageToken() {
+  const generation = navGeneration;
+  return { stale: () => generation !== navGeneration };
+}
+
 function closeMenu({ restoreFocus = false } = {}) {
   if (!openMenu) return;
   const { trigger, menu } = openMenu;
@@ -433,8 +448,10 @@ export function initMenus() {
       return;
     }
     if (openMenu && ev.target.closest(".menu-item")) {
-      // Let the item's own handler run first, then close.
-      setTimeout(() => closeMenu(), 0);
+      // Let the item's own handler run first, then close. Focus goes back to the
+      // trigger unless the item moved it elsewhere (for example into a dialog).
+      const { menu } = openMenu;
+      setTimeout(() => closeMenu({ restoreFocus: menu.contains(document.activeElement) }), 0);
       return;
     }
     if (openMenu && !ev.target.closest(".menu")) closeMenu();
@@ -498,7 +515,10 @@ let modalSeq = 0;
 export function openModal({ title, subtitle = "", body, wide = false, tabs = "", footer = "", onClose, label = "" }) {
   const dialog = document.createElement("dialog");
   const id = `modal-${++modalSeq}`;
-  const opener = document.activeElement;
+  // A dialog opened from a menu item returns focus to the menu's trigger.
+  const active = document.activeElement;
+  const menuTrigger = active?.closest?.(".menu")?.previousElementSibling;
+  const opener = menuTrigger?.matches?.("[data-menu-trigger]") ? menuTrigger : active;
   dialog.className = `modal${wide ? " modal-wide" : ""}${tabs ? " has-tabs" : ""}`;
   dialog.setAttribute("aria-labelledby", `${id}-title`);
   setHTML(dialog, html`<header class="modal-header"><div class="modal-heading"><h2 id="${id}-title">${title}</h2>

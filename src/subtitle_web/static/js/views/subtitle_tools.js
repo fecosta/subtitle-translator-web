@@ -3,7 +3,7 @@
 // The panels mount into any container: a media details tab or a standalone dialog.
 import { api } from "../api.js";
 import {
-  PROVIDER_STATE, allowanceText, badge, humanize, callout, confirmPlan, emptyState, errorBox, fmtOffset, loadingState,
+  PROVIDER_STATE, pageToken, allowanceText, badge, humanize, callout, confirmPlan, emptyState, errorBox, fmtOffset, loadingState,
   menuButton, openModal, scopeText, tierBadge, timingPreviewTable, toast,
 } from "../components.js";
 import { $, debounce, fmtDate, fmtInt, fmtRelative, html, on, setHTML } from "../dom.js";
@@ -208,6 +208,7 @@ export async function mountFindSubtitles(container, item, { language, onStarted 
     loadStored();
   });
   const plan = async (fileId, mode) => {
+    const page = pageToken();
     try {
       const result = await api.post("/api/plans/provider-download", {
         library: item.library,
@@ -218,7 +219,7 @@ export async function mountFindSubtitles(container, item, { language, onStarted 
         mode,
         alternative: Boolean(current && current.covered),
       });
-      confirmPlan(result, { onStarted });
+      if (!page.stale()) confirmPlan(result, { onStarted });
     } catch (error) {
       toast(error.message, "danger");
     }
@@ -290,11 +291,12 @@ export function providerBatchDialog({ library, selection, mode, onStarted }) {
     const language = form.language.value;
     modal.close();
     if (search) {
+      const page = pageToken();
       try {
         const plan = await api.post("/api/plans/provider-search", {
           library, ...selection.body, language, include_covered: form.include_covered.checked,
         });
-        confirmPlan(plan, { onStarted });
+        if (!page.stale()) confirmPlan(plan, { onStarted });
       } catch (error) {
         toast(error.message, "danger");
       }
@@ -305,6 +307,7 @@ export function providerBatchDialog({ library, selection, mode, onStarted }) {
 }
 
 async function downloadFlow({ library, selection, language, choices, onStarted }) {
+  const page = pageToken();
   let plan;
   try {
     plan = await api.post("/api/plans/provider-download", { library, ...selection.body, language, choices });
@@ -312,6 +315,7 @@ async function downloadFlow({ library, selection, language, choices, onStarted }
     toast(error.message, "danger");
     return;
   }
+  if (page.stale()) return;
   const modal = confirmPlan(plan, { onStarted });
   // Let the user revise the candidate of any item before confirming.
   for (const row of modal.content.querySelectorAll("[data-entry-status]")) {
@@ -328,9 +332,11 @@ async function downloadFlow({ library, selection, language, choices, onStarted }
   }
   on(modal.content, "click", "[data-choose]", async (_ev, el) => {
     const itemId = Number(el.dataset.choose);
+    const page = pageToken();
     modal.close();
     try {
       const fileId = await chooseCandidate(itemId, language);
+      if (page.stale()) return; // navigated away: the chooser was closed, not cancelled
       const next = { ...choices };
       if (fileId) next[itemId] = fileId;
       downloadFlow({ library, selection, language, choices: next, onStarted });
@@ -431,6 +437,9 @@ export function timingDialog(item, filename, { onStarted } = {}) {
     offsetText.textContent = offset === 0 ? "No change"
       : `${fmtOffset(offset)} · subtitles appear ${offset > 0 ? "later (delay)" : "earlier (advance)"}`;
     planButton.disabled = true;
+    // The download link belongs to the previous offset until the new preview arrives.
+    download.removeAttribute("href");
+    download.setAttribute("aria-disabled", "true");
     refresh();
   };
   input.addEventListener("input", () => setOffset(input.value));
@@ -438,10 +447,11 @@ export function timingDialog(item, filename, { onStarted } = {}) {
   on(root, "click", "[data-reset]", () => setOffset(0));
   planButton.addEventListener("click", async () => {
     planButton.disabled = true;
+    const page = pageToken();
     try {
       const plan = await api.post("/api/plans/timing", { item_id: item.id, filename, offset_ms: offset });
       // The plan opens on top: cancelling it returns to this preview.
-      confirmPlan(plan, { onStarted });
+      if (!page.stale()) confirmPlan(plan, { onStarted });
     } catch (error) {
       toast(error.message, "danger");
     }
@@ -486,9 +496,10 @@ export async function mountHistory(container, item, { onStarted } = {}) {
   </div>`);
   const off = on(container, "click", "[data-restore]", async (_ev, el) => {
     el.disabled = true;
+    const page = pageToken();
     try {
       const plan = await api.post("/api/plans/restore", { item_id: item.id, filename: el.dataset.file, backup_id: el.dataset.restore });
-      confirmPlan(plan, { onStarted });
+      if (!page.stale()) confirmPlan(plan, { onStarted });
     } catch (error) {
       toast(error.message, "danger");
     }

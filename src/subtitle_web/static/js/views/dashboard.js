@@ -3,7 +3,7 @@ import {
   COVERAGE, allowanceText, badge, callout, coverageBar, coverageLegend, emptyState, errorBox, fmtOffset, freshnessBadge,
   humanize, pageHeader, progressBar, toast,
 } from "../components.js";
-import { fmtDate, fmtInt, fmtRelative, fmtUSD, html, on, percent, setHTML } from "../dom.js";
+import { fmtDate, fmtInt, fmtRelative, fmtUSD, html, on, percent, rerender, setHTML } from "../dom.js";
 import { icon } from "../icons.js";
 import { jobsTable } from "./jobs.js";
 
@@ -74,8 +74,8 @@ function libraryCard(lib) {
       ${coverageBar(s.effective || {}, s.total, COVERAGE, `${lib.label} effective PT-BR coverage`)}
       ${coverageLegend(s.effective || {}, COVERAGE, { hideEmpty: true })}
       <div class="source-split" title="Where the PT-BR of covered items comes from (each item counted once)">
-        <a class="stat" href="#/library?lib=${lib.key}&ptbr_external=1"><span>External file only</span><strong>${fmtInt(externalOnly)}</strong></a>
-        <a class="stat" href="#/library?lib=${lib.key}&ptbr_embedded=1"><span>Embedded track only</span><strong>${fmtInt(embeddedOnly)}</strong></a>
+        <div class="stat"><span>External file only</span><strong>${fmtInt(externalOnly)}</strong></div>
+        <div class="stat"><span>Embedded track only</span><strong>${fmtInt(embeddedOnly)}</strong></div>
         <div class="stat"><span>Both</span><strong>${fmtInt(both)}</strong></div>
       </div>
       <h3 class="subhead">Recommended actions</h3>
@@ -236,7 +236,7 @@ export async function dashboardView(root, _params, ctx) {
     try {
       const data = await api.get("/api/status");
       if (stopped) return;
-      setHTML(root, render(data));
+      rerender(root, render(data));
       ctx.updateShell(data);
       const busy = data.jobs.active.some((j) => j.status === "running" || j.status === "pending");
       timer = setTimeout(load, busy ? 3000 : 15000);

@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import {
-  CATEGORY, CATEGORY_ORDER, COVERAGE, PROVIDER_STATE, actionBadge, badge, bindTabs, callout, categoryBadge, confirmDialog,
+  CATEGORY, CATEGORY_ORDER, COVERAGE, PROVIDER_STATE, actionBadge, badge, pageToken, bindTabs, callout, categoryBadge, confirmDialog,
   confirmPlan, coverageBadge, decisionBadge, emptyState, errorBox, evidenceText, freshnessBadge, menuButton, modelOptions,
   modelPriceHint, openModal, pageHeader, pager, recommendationBadge, scopeText, selectTab, skeletonRows, tabList, tabPanel,
   toast, trackVariantBadges,
@@ -177,7 +177,7 @@ function rows(items, state) {
     <td data-label="Subtitles" class="small">${subtitleSources(item)}</td>
     <td data-label="Recommendation" data-recommendation="${item.recommendation?.code || ""}"><div class="rec-cell">${recommendationBadge(item.recommendation, { short: true })}
       ${item.recommendation?.code === "none" ? "" : html`<span class="rec-next">Next: ${actionBadge(item.coverage_action)}</span>`}</div></td>
-    <td class="col-actions">${rowMenu(item)}</td>
+    <td class="col-actions col-menu">${rowMenu(item)}</td>
   </tr>`;
   });
 }
@@ -392,6 +392,7 @@ export function batchTranslateDialog({ library, selection, settings, onStarted }
     const button = $("button[type=submit]", form);
     button.disabled = true;
     button.textContent = "Building plan…";
+    const page = pageToken();
     try {
       const plan = await api.post("/api/plans/batch-translation", {
         library,
@@ -402,7 +403,7 @@ export function batchTranslateDialog({ library, selection, settings, onStarted }
         budget_usd: form.budget.value ? Number(form.budget.value) : null,
       });
       modal.close();
-      confirmPlan(plan, { onStarted });
+      if (!page.stale()) confirmPlan(plan, { onStarted });
     } catch (error) {
       button.disabled = false;
       button.textContent = "Preview plan";
@@ -412,10 +413,11 @@ export function batchTranslateDialog({ library, selection, settings, onStarted }
 }
 
 export async function planExtraction(library, body, onStarted) {
+  const page = pageToken();
   try {
     toast(`Building ${body.language === "pt-BR" ? "PT-BR" : "English"} extraction plan (probing changed videos)…`);
     const plan = await api.post("/api/plans/extraction", { library, ...body });
-    confirmPlan(plan, { onStarted });
+    if (!page.stale()) confirmPlan(plan, { onStarted });
   } catch (error) {
     toast(error.message, "danger");
   }
@@ -448,6 +450,7 @@ export async function libraryView(root, params, ctx) {
   const keysFor = (ids) => Object.fromEntries(ids.map((id) => [id, keyOf.get(id) || ""]));
   let listing = null;
   let controller = null;
+  let stopped = false;
   let panelOpen = readPref(PANEL_PREF, "closed") === "open";
   const library = () => libraries.find((l) => l.key === state.lib) || libraries[0];
   const isTv = () => library().kind === "tv";
@@ -614,30 +617,35 @@ export async function libraryView(root, params, ctx) {
       <th class="col-actions"><span class="visually-hidden">Actions</span></th></tr></thead>
     <tbody>${rows(listing.items, state)}</tbody></table></div>`;
 
+  const setBusy = (busy) => {
+    // Rows from the previous filters stay visible but cannot be selected or acted on.
+    table.classList.toggle("is-loading", busy);
+    table.inert = busy;
+    if (busy) table.setAttribute("aria-busy", "true");
+    else table.removeAttribute("aria-busy");
+  };
+
   const load = async () => {
+    if (stopped) return; // a late debounce or season load after leaving the page
     syncUrl(state);
     renderBanner();
     renderFilters();
     if (controller) controller.abort();
     controller = new AbortController();
-    if (table.firstElementChild && listing) {
-      table.classList.add("is-loading");
-      table.setAttribute("aria-busy", "true");
-    } else {
-      setHTML(table, skeletonRows(8));
-    }
+    if (table.firstElementChild && listing) setBusy(true);
+    else setHTML(table, skeletonRows(8));
     try {
       listing = await api.get("/api/library/items", {
         ...apiFilters(state), sort: state.sort, order: state.order, page: state.page, page_size: state.page_size,
       }, controller.signal);
     } catch (error) {
-      if (error.name === "AbortError") return;
-      table.classList.remove("is-loading");
+      if (error.name === "AbortError" || stopped) return;
+      setBusy(false);
       setHTML(table, html`<div class="card-body">${errorBox(error.message)}<button type="button" class="btn btn-sm" data-retry>${icon("refresh", { size: 14 })} Retry</button></div>`);
       return;
     }
-    table.classList.remove("is-loading");
-    table.removeAttribute("aria-busy");
+    if (stopped) return;
+    setBusy(false);
     for (const it of listing.items) keyOf.set(it.id, it.item_key);
     if (!listing.items.length) {
       setHTML(table, !library().items
@@ -707,13 +715,15 @@ export async function libraryView(root, params, ctx) {
   const started = (job) => navigate(`/jobs/${job.id}`);
 
   const openDetail = async (id, initialTab = "overview") => {
+    const page = pageToken();
     let item;
     try {
       item = await api.get(`/api/library/items/${id}`);
     } catch (error) {
-      toast(error.message, "danger");
+      if (!page.stale()) toast(error.message, "danger");
       return;
     }
+    if (page.stale()) return;
     const one = { [item.id]: item.item_key };
     const tabsId = `detail-${item.id}`;
     const ptbrTracks = (item.embedded || []).filter((t) => t.ptbr_eligible);
@@ -1002,6 +1012,8 @@ export async function libraryView(root, params, ctx) {
   await loadSeasons().catch(() => {});
   await load();
   return () => {
+    stopped = true;
+    reload.cancel();
     if (controller) controller.abort();
     offs.forEach((off) => off());
   };

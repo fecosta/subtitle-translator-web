@@ -228,12 +228,22 @@ export async function settingsView(root, params, ctx) {
   };
   window.addEventListener("beforeunload", onBeforeUnload);
 
+  // After a save, "Discard" must return to the saved values, not the ones from page load.
+  const commitDefaults = (form) => {
+    for (const el of form.elements) {
+      if (el instanceof HTMLSelectElement) for (const opt of el.options) opt.defaultSelected = opt.selected;
+      else if (el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio")) el.defaultChecked = el.checked;
+      else if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) el.defaultValue = el.value;
+    }
+  };
+
   const save = async (form, body, message) => {
     const button = form.querySelector("button[type=submit]");
     button.disabled = true;
     try {
       settings = await api.put("/api/settings", body);
       ctx.invalidateSettings();
+      commitDefaults(form);
       markDirty(form, false);
       toast(message, "success");
     } catch (error) {
