@@ -1,9 +1,25 @@
 # Implementation checklist (recovery aid)
 
-Branch: `feat/subtitle-translator-web-full` (based on `feat/subtitle-translator-web-mvp`).
+v1.0 branch: `feat/subtitle-translator-web-full` (based on `feat/subtitle-translator-web-mvp`).
 CLI reference: `fecosta/subtitle-translator-cli@18e61a64f468a139c04a34f884b76705509e5737` (295/295 upstream tests pass).
 
 Status legend: `[x]` done · `[~]` in progress · `[ ]` pending
+
+## Production release record
+
+**Current accepted production version: v1.2.0** (`51e6801`), accepted by the
+product owner on 2026-11-30. Images are `subtitle-translator-web:<tag>` in
+`~/subtitle-translator-stack`.
+
+| Release | PR | Merge commit | Deployed | Image tag (ID) | Product-owner acceptance |
+|---|---|---|---|---|---|
+| **v1.2.0** — interface redesign | [#5](https://github.com/fecosta/subtitle-translator-web/pull/5) | `51e6801` | 2026-11-30 | `:local` = `:51e6801` (`d32e93f2fd71`) | **Accepted 2026-11-30** |
+| v1.1.0 — season scope, timing, OpenSubtitles | [#4](https://github.com/fecosta/subtitle-translator-web/pull/4) | `459466c` | 2026-11-30 | `:previous` = `:459466c` (`77b6760358b8`), the v1.2 rollback image | not recorded here |
+| v1.0.0 — effective coverage fix | [#3](https://github.com/fecosta/subtitle-translator-web/pull/3) | `298e780` | 2026-11-29 | `:298e780` (`c6b82b5d04b2`) | not recorded here |
+| v1.0.0 | [#1](https://github.com/fecosta/subtitle-translator-web/pull/1) | `f9f0e4f` | 2026-11-29 | `:8dd690c` (`b095499377e3`), same tree as `f9f0e4f` | not recorded here |
+
+v1.2 details, validation, backup and rollback references are in
+[v1.2 Unfold-inspired interface](#v12-unfold-inspired-interface-2026-11-30-pr-5) below.
 
 ## Stages
 
@@ -50,7 +66,96 @@ revalidation used external-only CLI decisions, and a `por` track titled
       target spelling, per-video probe budget, "Hi-Res" treated as SDH (`RULES_VERSION` 2)
 - [x] Paused, retried and pre-upgrade jobs revalidated (tests); repeatable migration keeps
       every existing record (test + private production DB copy)
-- [ ] Deploy — authorized in the final review request; see the PR and deployment report
+- [x] Deploy — authorized in the final review request; merged as `298e780`
+      ([#3](https://github.com/fecosta/subtitle-translator-web/pull/3)) and deployed
+      on 2026-11-29 (see the release record above)
+
+## v1.2 Unfold-inspired interface (2026-11-30, PR #5)
+
+Specification: v1.2 UI/UX redesign, §1–§36 (provided with the task; not stored in
+the repository). Branch `feat/v1.2-unfold-inspired-ui` (`eb00713` … `f79d2b3`, kept).
+The change is frontend-only, plus one display-only `error_kind` field in the
+stored OpenSubtitles search view. Design reference: [design-system.md](design-system.md).
+
+Implementation (spec §6–§21, §30):
+
+- [x] Design system, tokens and components; Light / Dark / System themes
+- [x] Shell: grouped sidebar, remembered icon rail, mobile drawer, breadcrumbs,
+      NAS status, theme menu
+- [x] Redesigned Dashboard, Library, Media details, OpenSubtitles, Timing,
+      Translate, Jobs, Settings and Login pages
+- [x] Responsive layouts (1440, 1280, 1024, 768, 390 px); keyboard operation,
+      visible focus and reduced motion; loading, empty and error states
+- [x] Functional invariants unchanged: API contracts, routes, deep links, URL
+      filter state, database schema, settings, environment, compose file,
+      coverage counting, season scope, provider client, quotas, ceilings, plan →
+      confirm payloads and CSRF
+- [x] Documentation: [design-system.md](design-system.md), README, feature
+      guides and runbook [§14c](deployment.md#14c-update-to-v12-interface-redesign)
+
+Validation:
+
+- [x] `uv run pytest -q`: 319 passed. `uv run pytest -m e2e -q`: 3 passed on
+      repeated runs, including a v1.2 scenario (navigation, rail and theme
+      persistence, settings tabs, job filters, mobile drawer, no provider calls).
+      `ruff check`, `ruff format --check` and `node --check` on every JS file are
+      clean; `docker compose config --quiet` is OK.
+- [x] Visual check: light and dark screenshots at desktop, laptop, tablet and
+      mobile widths (`tests.screenshots`, disposable fixtures, fake providers;
+      not committed), inspected by eye. No horizontal page overflow at 1440,
+      1280, 1024, 960, 768 or 390 px. The library row menu stays on screen
+      from 901 to 1280 px with both the full sidebar and the rail.
+- [x] Docker candidate: isolated `docker run` on loopback with synthetic media.
+      The image has no database, `.env` or secrets. It was healthy; sign-in and
+      scans worked, and every page loaded in light desktop and dark mobile with
+      no console errors. CSP is enforced and static files are served `no-cache`.
+- [x] Independent reviews: the first pass found 4 medium and 8 low issues, all
+      fixed in `4f0669e`. The final release review of the complete diff found no
+      blockers; its findings and two visual regressions are fixed in `f79d2b3`.
+      No critical or high findings remain.
+
+Release:
+
+- [x] Merged as `51e6801` (merge commit, branch kept); tree identical to the
+      reviewed `f79d2b3`
+- [x] Deployed 2026-11-30 per runbook §14c (authorized). No job was active at
+      the restart (28 jobs, all completed).
+  - Data backup: `backups/subtitle-translator-data-20261130-142701.tar.gz`
+    (database integrity ok, 28 jobs; checkpoints, outputs, uploads, subtitle
+    backups)
+  - Secrets copy: `backups/secrets.20261130-112701-pre-v1.2`
+  - Rollback image: `:previous` = `:459466c` (v1.1.0, `77b6760358b8`)
+  - Running image: `:local` = `:51e6801` (`d32e93f2fd71`)
+- [x] Post-deploy checks: container healthy, `/healthz` ok, no warnings or
+      errors in the logs. The image source is byte-identical to `51e6801`,
+      version 1.2.0. `check-storage` ok. The database is unchanged
+      (`quick_check` ok, 21 tables, 28 jobs). CSP and `no-cache` headers are
+      present, and the login page renders in light and dark with no console
+      errors.
+- [x] Product-owner acceptance, 2026-11-30: all six §14c browser checks passed
+      on the MacBook; release v1.2.0 approved.
+
+Rollback, if ever needed (runbook [§18](deployment.md#18-roll-back-a-failed-update);
+no data restore):
+
+```bash
+cd ~/subtitle-translator-stack && ST_IMAGE_TAG=previous docker compose up -d --no-build
+```
+
+Non-blocking follow-ups (known limitations and untested scenarios; **not verified**):
+
+- [ ] Job detail polling has no sequence guard for out-of-order responses
+      (cosmetic; present since v1.1)
+- [ ] Unsaved Settings changes are guarded on browser unload only, not on
+      in-app navigation
+- [ ] The automated, visual and candidate checks ran in Chromium only; Safari
+      and Firefox were not covered
+- [ ] Runbook §14b step 4 names the secrets copy by date only, so a second
+      update on the same day copies into the existing folder
+      (`secrets.<date>/secrets`). The v1.2 deployment used a timestamped name.
+- [ ] Carried over from v1.1, not verified in production by the delivery work:
+      a real OpenSubtitles download, and a timing apply / restore on a real NAS
+      subtitle
 
 ## Consolidated review (2026-11-28/29)
 

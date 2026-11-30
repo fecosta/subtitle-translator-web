@@ -350,6 +350,9 @@ ST_IMAGE_TAG=previous docker compose up -d --no-build
 If the new version changed the database, also restore the backup taken before
 the update (step 16).
 
+Rolling back from **v1.2** needs no restore: it makes no database, settings or
+compose changes (step 14c), so `:previous` (v1.1) runs on the same data.
+
 Rolling back from **v1.1** needs no restore: v1.0 opens the upgraded database
 and ignores the new tables (tested). Subtitle backups stay in
 `data/subtitle-backups/`, and downloaded or time-adjusted subtitles stay on
