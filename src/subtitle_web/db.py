@@ -235,6 +235,102 @@ _ADDITIVE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS media_items_coverage ON media_items(library_key, coverage_status)",
 ]
 
+# Additive tables (v1.1), created idempotently for the same reason: the
+# previous release never reads them, so rolling the image back stays possible.
+# Media items are referenced by (library_key, item_key) because inventory row
+# ids change on every rescan.
+_ADDITIVE_TABLES = """
+CREATE TABLE IF NOT EXISTS subtitle_operations (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    library_key TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    subtitle_rel TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    offset_ms INTEGER,
+    expected_sha256 TEXT,
+    result_sha256 TEXT,
+    backup_id TEXT,
+    source_backup_id TEXT,
+    job_id INTEGER,
+    plan_id INTEGER,
+    message TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    finished_at REAL
+);
+CREATE INDEX IF NOT EXISTS subtitle_operations_subtitle
+    ON subtitle_operations(library_key, subtitle_rel, id);
+CREATE UNIQUE INDEX IF NOT EXISTS subtitle_operations_active
+    ON subtitle_operations(library_key, subtitle_rel)
+    WHERE status IN ('pending', 'backing_up', 'publishing');
+
+CREATE TABLE IF NOT EXISTS subtitle_backups (
+    id INTEGER PRIMARY KEY,
+    backup_id TEXT NOT NULL UNIQUE,
+    library_key TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    subtitle_rel TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    stored_name TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    operation_id INTEGER,
+    verified_at REAL,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS subtitle_backups_subtitle
+    ON subtitle_backups(library_key, subtitle_rel, id);
+
+CREATE TABLE IF NOT EXISTS provider_searches (
+    id INTEGER PRIMARY KEY,
+    provider TEXT NOT NULL,
+    library_key TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    language TEXT NOT NULL,
+    status TEXT NOT NULL,
+    outcome TEXT,
+    error TEXT,
+    query_json TEXT NOT NULL DEFAULT '{}',
+    results_json TEXT NOT NULL DEFAULT '[]',
+    recommended_file_id INTEGER,
+    video_fingerprint TEXT,
+    job_id INTEGER,
+    searched_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    UNIQUE(provider, library_key, item_key, language)
+);
+CREATE INDEX IF NOT EXISTS provider_searches_outcome
+    ON provider_searches(library_key, language, outcome);
+
+CREATE TABLE IF NOT EXISTS provider_downloads (
+    id INTEGER PRIMARY KEY,
+    provider TEXT NOT NULL,
+    job_id INTEGER,
+    job_item_id INTEGER,
+    library_key TEXT,
+    item_key TEXT,
+    file_id INTEGER NOT NULL,
+    language TEXT NOT NULL,
+    variant TEXT NOT NULL DEFAULT 'standard',
+    release_name TEXT,
+    destination TEXT,
+    status TEXT NOT NULL,
+    link TEXT,
+    link_expires_at REAL,
+    remaining INTEGER,
+    content_sha256 TEXT,
+    message TEXT,
+    authorized_at REAL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS provider_downloads_job ON provider_downloads(job_id, job_item_id);
+CREATE INDEX IF NOT EXISTS provider_downloads_file ON provider_downloads(provider, file_id, status);
+"""
+
 
 class Database:
     """Small helper around sqlite3 with explicit, short-lived transactions."""
@@ -289,6 +385,8 @@ class Database:
                 if column not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
             for statement in _ADDITIVE_INDEXES:
+                conn.execute(statement)
+            for statement in _split_sql(_ADDITIVE_TABLES):
                 conn.execute(statement)
             conn.execute("COMMIT")
         except BaseException:

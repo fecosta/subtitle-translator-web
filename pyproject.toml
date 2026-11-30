@@ -1,6 +1,6 @@
 [project]
 name = "subtitle-translator-web"
-version = "1.0.0"
+version = "1.1.0"
 description = "Self-hosted web application for subtitle discovery, extraction and translation, built on the Subtitle Translator CLI."
 readme = "README.md"
 license = { text = "MIT" }

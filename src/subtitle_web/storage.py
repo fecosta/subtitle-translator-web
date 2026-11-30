@@ -691,6 +691,7 @@ def ensure_app_dirs(config: AppConfig) -> None:
         config.uploads_dir,
         config.outputs_dir,
         config.tmp_dir,
+        config.backups_dir,
     ):
         directory.mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(OSError):

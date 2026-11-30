@@ -10,6 +10,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,6 +58,39 @@ class StorageIdentity:
     required: bool
 
 
+OPENSUBTITLES_DEFAULT_DOWNLOAD_HOSTS = ("opensubtitles.com", "opensubtitles.org")
+
+
+@dataclass(frozen=True)
+class OpenSubtitlesConfig:
+    """Optional OpenSubtitles.com provider settings (server-side only).
+
+    ``download_hosts`` are domain suffixes: a download link (and every redirect)
+    must use HTTPS on port 443 to one of these domains or a subdomain of one.
+    """
+
+    api_key: str | None = field(default=None, repr=False)
+    username: str | None = None
+    password: str | None = field(default=None, repr=False)
+    enabled: bool = True
+    app_name: str = "SubtitleTranslatorWeb"
+    timeout_seconds: float = 20.0
+    max_batch_items: int = 500
+    max_batch_downloads: int = 100
+    max_download_bytes: int = 2 * 1024 * 1024
+    download_hosts: tuple[str, ...] = OPENSUBTITLES_DEFAULT_DOWNLOAD_HOSTS
+    search_ttl_seconds: int = 72 * 3600
+    min_request_interval: float = 0.5
+
+    @property
+    def configured(self) -> bool:
+        return self.enabled and bool(self.api_key)
+
+    @property
+    def account_configured(self) -> bool:
+        return bool(self.username and self.password)
+
+
 @dataclass(frozen=True)
 class AppConfig:
     data_dir: Path
@@ -77,6 +111,7 @@ class AppConfig:
     storage_probe_timeout: float = 10.0
     plan_ttl_seconds: int = 3600
     port: int = 8095
+    opensubtitles: OpenSubtitlesConfig = OpenSubtitlesConfig()
 
     @property
     def openai_configured(self) -> bool:
@@ -115,6 +150,11 @@ class AppConfig:
     @property
     def lock_path(self) -> Path:
         return self.data_dir / ".instance.lock"
+
+    @property
+    def backups_dir(self) -> Path:
+        """Application-managed subtitle backups (never inside a media root)."""
+        return self.data_dir / "subtitle-backups"
 
 
 def _bool(value: str | None, default: bool) -> bool:
@@ -222,6 +262,7 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
     password_hash = _read_secret(env, "ST_ADMIN_PASSWORD_HASH")
     register_secret(api_key)
     register_secret(password_hash)
+    opensubtitles = _opensubtitles_config(env)
 
     return AppConfig(
         data_dir=data_dir,
@@ -242,4 +283,47 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         storage_probe_timeout=_number(env, "ST_STORAGE_PROBE_TIMEOUT_SECONDS", 10.0, minimum=1),
         plan_ttl_seconds=int(_number(env, "ST_PLAN_TTL_MINUTES", 60, minimum=1) * 60),
         port=int(_number(env, "ST_PORT", 8095, minimum=1)),
+        opensubtitles=opensubtitles,
+    )
+
+
+_APP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$")
+_HOST_RE = re.compile(
+    r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+
+
+def _opensubtitles_config(env: Mapping[str, str]) -> OpenSubtitlesConfig:
+    api_key = _read_secret(env, "ST_OPENSUBTITLES_API_KEY")
+    password = _read_secret(env, "ST_OPENSUBTITLES_PASSWORD")
+    register_secret(api_key)
+    register_secret(password)
+    username = (env.get("ST_OPENSUBTITLES_USERNAME") or "").strip() or None
+    app_name = (env.get("ST_OPENSUBTITLES_APP_NAME") or "SubtitleTranslatorWeb").strip()
+    if not _APP_NAME_RE.match(app_name):
+        raise ConfigError("ST_OPENSUBTITLES_APP_NAME may only contain letters, digits, ' ._-'")
+    hosts_raw = _list(env.get("ST_OPENSUBTITLES_DOWNLOAD_HOSTS"))
+    hosts = tuple(h.lower().lstrip(".") for h in hosts_raw) or OPENSUBTITLES_DEFAULT_DOWNLOAD_HOSTS
+    for host in hosts:
+        if not _HOST_RE.match(host):
+            raise ConfigError(f"Invalid ST_OPENSUBTITLES_DOWNLOAD_HOSTS entry: {host!r}")
+    return OpenSubtitlesConfig(
+        api_key=api_key,
+        username=username,
+        password=password,
+        enabled=_bool(env.get("ST_OPENSUBTITLES_ENABLED"), True),
+        app_name=app_name,
+        timeout_seconds=_number(env, "ST_OPENSUBTITLES_TIMEOUT_SECONDS", 20.0, minimum=2),
+        max_batch_items=int(_number(env, "ST_OPENSUBTITLES_MAX_BATCH_ITEMS", 500, minimum=1)),
+        max_batch_downloads=int(
+            _number(env, "ST_OPENSUBTITLES_MAX_BATCH_DOWNLOADS", 100, minimum=1)
+        ),
+        max_download_bytes=int(
+            _number(env, "ST_OPENSUBTITLES_MAX_DOWNLOAD_KB", 2048, minimum=16) * 1024
+        ),
+        download_hosts=hosts,
+        search_ttl_seconds=int(
+            _number(env, "ST_OPENSUBTITLES_SEARCH_TTL_HOURS", 72, minimum=1) * 3600
+        ),
+        min_request_interval=_number(env, "ST_OPENSUBTITLES_MIN_INTERVAL_SECONDS", 0.5, minimum=0),
     )

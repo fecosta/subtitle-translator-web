@@ -153,11 +153,14 @@ class Api:
         )
 
 
-def make_client(config: AppConfig, fake: FakeOpenAI | None = None) -> TestClient:
+def make_client(
+    config: AppConfig, fake: FakeOpenAI | None = None, provider_http: Any = None
+) -> TestClient:
     app = create_app(
         config,
         openai_factory=(lambda _key, _timeout: fake) if fake is not None else None,
         start_worker=False,
+        provider_http=provider_http,
     )
     return TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000))
 
@@ -178,3 +181,39 @@ def anon(config: AppConfig, fake_openai: FakeOpenAI, fake_probe: None):
 
 def with_config(config: AppConfig, **changes: Any) -> AppConfig:
     return replace(config, **changes)
+
+
+@pytest.fixture
+def opensubs() -> Any:
+    from .provider_fakes import FakeOpenSubtitles
+
+    return FakeOpenSubtitles()
+
+
+@pytest.fixture
+def provider_config(config: AppConfig) -> AppConfig:
+    from subtitle_web.config import OpenSubtitlesConfig
+    from subtitle_web.sanitize import register_secret
+
+    from .provider_fakes import FAKE_KEY, FAKE_PASSWORD
+
+    register_secret(FAKE_KEY)
+    register_secret(FAKE_PASSWORD)
+    return replace(
+        config,
+        opensubtitles=OpenSubtitlesConfig(
+            api_key=FAKE_KEY,
+            username="tester",
+            password=FAKE_PASSWORD,
+            min_request_interval=0.0,
+        ),
+    )
+
+
+@pytest.fixture
+def papi(provider_config: AppConfig, fake_openai: FakeOpenAI, fake_probe: None, opensubs: Any):
+    """Authenticated client with OpenSubtitles configured against the fake API."""
+    with make_client(provider_config, fake_openai, opensubs.http()) as client:
+        wrapper = Api(client)
+        assert wrapper.login().status_code == 200
+        yield wrapper

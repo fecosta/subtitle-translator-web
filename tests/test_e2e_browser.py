@@ -12,8 +12,16 @@ from pathlib import Path
 
 import pytest
 
-from .devserver import PASSWORD, ServerThread, build_environment, slow_fake
+from .devserver import (
+    PASSWORD,
+    ServerThread,
+    build_environment,
+    parks_results,
+    slow_fake,
+    with_fake_provider,
+)
 from .helpers import have_ffmpeg
+from .provider_fakes import FAKE_KEY, FAKE_PASSWORD, FAKE_TOKEN, FakeOpenSubtitles
 
 playwright_api = pytest.importorskip("playwright.sync_api")
 expect = playwright_api.expect
@@ -202,6 +210,160 @@ def test_full_workflow_in_the_browser(browser, tmp_path: Path) -> None:
         _job_status(page, "Completed", timeout=60_000)
         outputs = sorted(p.name for p in media.rglob("*.pt-BR.srt"))
         assert "Mp4.pt-BR.srt" in outputs and "Variant PT.pt-BR.srt" in outputs
+        assert errors == []
+    finally:
+        server.stop()
+
+
+def _sign_in(page, url: str) -> None:
+    page.goto(url)
+    page.fill("#username", "admin")
+    page.fill("#password", PASSWORD)
+    page.keyboard.press("Enter")
+    page.wait_for_selector(".shell")
+
+
+def _confirm(page) -> None:
+    page.check("dialog [data-confirm] input[name=ack]")
+    page.click("dialog [data-confirm] button[type=submit]")
+    _open_new_job(page)
+    _job_status(page, "Completed")
+
+
+def test_v1_1_season_scope_provider_and_timing(browser, tmp_path: Path) -> None:
+    """Season scope, OpenSubtitles search/download (fake API) and timing adjust/restore."""
+    config = with_fake_provider(build_environment(tmp_path, real_video=False))
+    season_dir = tmp_path / "media" / "tv" / "Parks and Recreation" / "Season 05"
+    provider = FakeOpenSubtitles(results=parks_results())
+    server = ServerThread(config, slow_fake(0.0), _free_port(), provider).start()
+    errors: list[str] = []
+    try:
+        page = browser.new_context(viewport={"width": 1280, "height": 900}).new_page()
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        url = server.url
+        _sign_in(page, url)
+        for kind in ("library", "coverage"):
+            page.goto(f"{url}/#/library?lib=tv")
+            page.click(f"[data-scan={kind}]")
+            _open_new_job(page)
+            _job_status(page, "Completed")
+
+        # Season filter: options follow the show; the scope lives in the URL.
+        page.goto(f"{url}/#/library?lib=tv")
+        page.select_option("[data-show]", "Toast of London")
+        expect(page.locator("[data-season] option")).to_have_text(
+            ["All seasons", re.compile("Specials"), re.compile("Season 1")]
+        )
+        page.select_option("[data-season]", "0")
+        expect(page.locator("table.table tbody tr")).to_have_count(1)
+        page.select_option("[data-show]", "Parks and Recreation")
+        # Season 0 does not exist for this show: reset to all seasons.
+        expect(page.locator("[data-season]")).to_have_value("")
+        page.select_option("[data-season]", "5")
+        expect(page.locator("table.table tbody tr")).to_have_count(4)
+        assert "season=5" in page.url and "Parks" in page.url
+
+        # Filters survive navigating away and back.
+        page.goto(f"{url}/#/")
+        page.goto(f"{url}/#/library")
+        expect(page.locator("[data-season]")).to_have_value("5")
+        expect(page.locator("table.table tbody tr")).to_have_count(4)
+
+        # A selection is cleared when the filters change.
+        page.locator("[data-select]").first.check()
+        expect(page.locator("[data-scope-summary]")).to_contain_text("1 item selected")
+        page.click("[data-quick=translatable]")
+        expect(page.locator("[data-scope-summary]")).to_contain_text("0")
+        page.click("[data-quick=translatable]")
+
+        # Batch search for the whole season (no downloads, no allowance used).
+        page.click("[data-whole-season]")
+        expect(page.locator("[data-scope-summary]")).to_contain_text("4 items in the entire season")
+        page.click("[data-bulk-find]")
+        expect(page.locator("dialog [data-scope-text]")).to_contain_text("Season 5")
+        page.click("dialog [data-provider-batch] button[type=submit]")
+        expect(page.locator("dialog [data-plan-scope]")).to_contain_text("Entire season (4)")
+        expect(page.locator("dialog [data-stat=covered]")).to_have_text("1")  # E01 has PT-BR
+        _confirm(page)
+        assert provider.count("/api/v1/download") == 0
+
+        # Recommendations and the provider filter reflect the stored results.
+        page.goto(f"{url}/#/library?lib=tv&show=Parks%20and%20Recreation&season=5&provider_match=1")
+        rows = page.locator("table.table tbody tr")
+        expect(rows).to_have_count(3)
+        expect(rows.first.locator("[data-recommendation]")).to_have_attribute(
+            "data-recommendation", "download"
+        )
+
+        # Download only one episode, chosen individually.
+        page.get_by_role("button", name=re.compile("S05E02")).click()
+        page.click("dialog [data-find-subtitles]")
+        expect(page.locator("dialog [data-results] tbody tr")).to_have_count(1)
+        # Results for the other episodes are listed as not eligible, never offered.
+        expect(page.locator("dialog details").filter(has_text="not eligible")).to_contain_text("3")
+        page.click("dialog [data-download-file]")
+        expect(page.locator("dialog [data-stat=download]")).to_have_text("1")
+        expect(page.locator("dialog [data-stat=allowance]")).to_contain_text("20")
+        _confirm(page)
+        downloaded = season_dir / "Parks.and.Recreation.S05E02.720p.pt-BR.srt"
+        assert downloaded.read_bytes().decode("utf-8").startswith("1\r\n00:00:01,000")
+        assert provider.count("/api/v1/download") == 1
+
+        # The inventory refresh changes the recommendation of the downloaded episode.
+        page.goto(f"{url}/#/library?lib=tv&show=Parks%20and%20Recreation&season=5")
+        row = page.locator("table.table tbody tr").filter(has_text="S05E02")
+        expect(row.locator("[data-recommendation]")).to_have_attribute(
+            "data-recommendation", "none"
+        )
+
+        # Season batch download: covered episodes are skipped with a reason.
+        page.click("[data-whole-season]")
+        page.click("[data-bulk-download]")
+        page.click("dialog [data-provider-batch] button[type=submit]")
+        expect(page.locator("dialog [data-stat=download]")).to_have_text("2")
+        expect(page.locator("dialog [data-entry-status=SKIP]")).to_have_count(2)
+        expect(page.locator("dialog [data-entry-status=SKIP]").first).to_contain_text(
+            "already exist"
+        )
+        _confirm(page)
+        for number in (3, 4):
+            assert (season_dir / f"Parks.and.Recreation.S05E0{number}.720p.pt-BR.srt").exists()
+        assert provider.count("/api/v1/download") == 3
+        expect(page.locator("[data-job-scope]")).to_contain_text("Entire season (4)")
+
+        # Timing adjustment with preview, backup and restore.
+        original = downloaded.read_bytes()
+        page.goto(f"{url}/#/library?lib=tv&show=Parks%20and%20Recreation&season=5")
+        page.get_by_role("button", name=re.compile("S05E02")).click()
+        page.click(f"dialog [data-timing-file='{downloaded.name}']")
+        page.click("dialog [data-step='1000']")
+        page.click("dialog [data-step='500']")
+        expect(page.locator("dialog [data-offset]")).to_have_value("1500")
+        expect(page.locator("dialog [data-timing-preview] tbody tr").first).to_contain_text(
+            "00:00:02,500"
+        )
+        assert downloaded.read_bytes() == original  # the preview is read-only
+        page.click("dialog [data-plan-timing]")
+        expect(page.locator("dialog [data-stat=offset]")).to_have_text("+1.500 s")
+        _confirm(page)
+        assert b"00:00:02,500 --> 00:00:04,000" in downloaded.read_bytes()
+
+        page.goto(f"{url}/#/library?lib=tv&show=Parks%20and%20Recreation&season=5")
+        page.get_by_role("button", name=re.compile("S05E02")).click()
+        page.click("dialog [data-history]")
+        page.locator("dialog [data-restore]").first.click()
+        _confirm(page)
+        assert downloaded.read_bytes() == original
+
+        # Jobs can be filtered by category; settings never expose credentials.
+        page.goto(f"{url}/#/jobs?filter=all&category=local_write")
+        expect(page.locator(".job-row")).to_have_count(2)
+        page.goto(f"{url}/#/settings")
+        page.click("[data-provider-test]")
+        expect(page.locator("[data-allowance]")).to_contain_text("17")
+        content = page.content()
+        for secret in (FAKE_KEY, FAKE_PASSWORD, FAKE_TOKEN):
+            assert secret not in content
         assert errors == []
     finally:
         server.stop()

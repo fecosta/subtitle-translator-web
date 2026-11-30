@@ -5,20 +5,38 @@ from __future__ import annotations
 import logging
 import re
 import threading
+from collections import OrderedDict
 
 _OPENAI_KEY_RE = re.compile(r"sk-[A-Za-z0-9_\-*]{4,}")
 _BEARER_RE = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9_\-.=]+")
 _MAX_MESSAGE = 2000
 
+# Configured credentials: few, registered once at startup, kept for the process.
 _registered: set[str] = set()
+# Short-lived values (session tokens, download links): most recent ones only, so a
+# long-running process does not accumulate them. Older values have expired.
+MAX_TRANSIENT = 256
+_transient: OrderedDict[str, None] = OrderedDict()
 _lock = threading.Lock()
 
 
-def register_secret(value: str | None) -> None:
+def register_secret(value: str | None, *, transient: bool = False) -> None:
     """Remember a secret value so it is redacted verbatim wherever it appears."""
-    if value and len(value) >= 8:
-        with _lock:
+    if not value or len(value) < 8:
+        return
+    with _lock:
+        if not transient:
             _registered.add(value)
+            return
+        _transient[value] = None
+        _transient.move_to_end(value)
+        while len(_transient) > MAX_TRANSIENT:
+            _transient.popitem(last=False)
+
+
+def registered_count() -> int:
+    with _lock:
+        return len(_registered) + len(_transient)
 
 
 def redact(text: str) -> str:
@@ -26,7 +44,7 @@ def redact(text: str) -> str:
     if not text:
         return text
     with _lock:
-        secrets = sorted(_registered, key=len, reverse=True)
+        secrets = sorted(_registered.union(_transient), key=len, reverse=True)
     for secret in secrets:
         text = text.replace(secret, "[redacted]")
     text = _OPENAI_KEY_RE.sub("sk-[redacted]", text)
