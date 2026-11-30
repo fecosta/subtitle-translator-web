@@ -89,6 +89,21 @@ install -m 600 /dev/null secrets/openai_api_key
 printf '%s' "$key" > secrets/openai_api_key; unset key
 ```
 
+## 5b. OpenSubtitles credentials (v1.1, optional)
+
+Compose mounts two more secret files, which must exist. Leave them empty to
+keep OpenSubtitles disabled:
+
+```bash
+cd ~/subtitle-translator-stack
+install -m 600 /dev/null secrets/opensubtitles_api_key
+install -m 600 /dev/null secrets/opensubtitles_password
+# To enable it (see docs/opensubtitles.md):
+read -rsp 'OpenSubtitles API key: ' key; echo; printf '%s' "$key" > secrets/opensubtitles_api_key; unset key
+read -rsp 'OpenSubtitles password: ' pw; echo; printf '%s' "$pw" > secrets/opensubtitles_password; unset pw
+nano .env     # ST_OPENSUBTITLES_USERNAME=<account user name>
+```
+
 ## 6. Administrator password
 
 ```bash
@@ -212,11 +227,61 @@ per library. That re-probes cached videos to record track dispositions
 upgrade are refused; create them again. See
 [effective-coverage.md](effective-coverage.md).
 
+## 14b. Update to v1.1 (season scope, timing, OpenSubtitles)
+
+v1.1 adds four database tables (additive; no existing table changes, schema
+version stays 1), the `data/subtitle-backups/` directory and two optional
+secrets. Nothing is rescanned or reset. Run the steps in order; stop and roll
+back (step 16 of this list) if a check fails.
+
+```bash
+# 1. Repository update
+cd ~/subtitle-translator-web && git fetch origin && git checkout <release-tag-or-main> && git log --oneline -1
+# 2. No conflicting jobs: Jobs → Active must be empty (pause or let them finish)
+curl -s http://127.0.0.1:8095/healthz
+# 3. Persistent data backup (step 15)
+cd ~/subtitle-translator-stack
+docker compose exec subtitle-translator subtitle-web backup /app/data/backups-tmp
+mv data/backups-tmp/*.tar.gz backups/
+# 4. Verify the backup: lists app.db and the data directories
+tar -tzf "$(ls -t backups/*.tar.gz | head -1)" | head
+cp -a secrets "backups/secrets.$(date +%Y%m%d)" && chmod 700 backups/secrets.*
+# 5. Keep the current image for rollback
+docker tag subtitle-translator-web:local subtitle-translator-web:previous
+# 6. New secrets (empty = OpenSubtitles disabled), see step 5b
+install -m 600 /dev/null secrets/opensubtitles_api_key
+install -m 600 /dev/null secrets/opensubtitles_password
+cp ~/subtitle-translator-web/docker-compose.yml .     # adds the two secrets; review the diff
+diff ~/subtitle-translator-web/.env.example .env      # add ST_OPENSUBTITLES_* as needed
+# 7–9. Rebuild and update (the migration runs automatically on start)
+docker compose build && docker compose up -d
+# 10. Health
+docker compose ps && curl -s http://127.0.0.1:8095/healthz
+docker compose logs --since 5m subtitle-translator | grep -iE "error|traceback" || echo "no errors"
+```
+
+Then in the browser (MacBook):
+
+11. **Settings**: defaults, libraries, NAS status unchanged; *Subtitle
+    backups* shows 0; *OpenSubtitles* shows "Not configured" or "Configured".
+12. **Jobs**: earlier jobs and their history are listed; the new category
+    filter works.
+13. **Dashboard / Library**: effective PT-BR counts match those before the
+    update; a known item with embedded PT-BR still shows *PT-BR available*.
+14. Acceptance: TV library → show → season filter; preview a timing
+    adjustment and *Download adjusted copy* (both change nothing).
+15. Only with credentials configured and authorized: Settings →
+    OpenSubtitles → **Test connection** (no download), then one **Find
+    subtitles** search (free). A real download uses allowance and needs
+    separate authorization.
+16. Rollback: step 18.
+
 ## 15. Back up application data
 
 `subtitle-web backup` takes a consistent online snapshot: it uses the SQLite
-backup API and includes checkpoints, outputs and uploads. Secrets are not
-included; keep a separate copy of `secrets/`.
+backup API and includes checkpoints, outputs, uploads and (v1.1) the subtitle
+backups in `subtitle-backups/`. Secrets are not included; keep a separate copy
+of `secrets/`.
 
 ```bash
 cd ~/subtitle-translator-stack
@@ -254,7 +319,15 @@ ST_IMAGE_TAG=previous docker compose up -d --no-build
 ```
 
 If the new version changed the database, also restore the backup taken before
-the update (step 16). The effective-coverage upgrade only adds columns, which
+the update (step 16).
+
+Rolling back from **v1.1** needs no restore: v1.0 opens the upgraded database
+and ignores the new tables (tested). Subtitle backups stay in
+`data/subtitle-backups/`, and downloaded or time-adjusted subtitles stay on
+the NAS as ordinary files. Without v1.1 they cannot be restored from the UI,
+but they can be copied by hand. The v1.0 image runs with the v1.1
+`docker-compose.yml` (it ignores the OpenSubtitles variables and secrets);
+keep the two secret files in place, because Compose requires them to exist. The effective-coverage upgrade only adds columns, which
 older versions ignore, so it does not need a restore. Rolling it back restores
 the previous translation eligibility, including its blind spot for embedded
 PT-BR tracks, so check plans by hand while on that version. After that, set
@@ -350,6 +423,12 @@ Run after deploying; mark each item.
 - [ ] A client outside the LAN/tailnet cannot connect (e.g. phone on mobile
       data without Tailscale)
 - [ ] Nothing is publicly reachable (no Funnel, no port forward)
+- [ ] v1.1: season filter lists the seasons of a show; filters survive reload
+- [ ] v1.1: a batch plan shows the scope and count it will act on
+- [ ] v1.1: timing preview and *Download adjusted copy* work without changing
+      the file
+- [ ] v1.1: Settings shows OpenSubtitles status without any credential
+- [ ] v1.1 (authorized only): Test connection reports the allowance
 
 Smoke-test translation: upload a 2–3 line SRT on **Translate → Upload SRT**
 with **Download only**. Real translation spends real (tiny) OpenAI credit and

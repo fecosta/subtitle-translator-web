@@ -299,6 +299,8 @@ def test_v1_1_season_scope_provider_and_timing(browser, tmp_path: Path) -> None:
         page.get_by_role("button", name=re.compile("S05E02")).click()
         page.click("dialog [data-find-subtitles]")
         expect(page.locator("dialog [data-results] tbody tr")).to_have_count(1)
+        # Results for the other episodes are listed as not eligible, never offered.
+        expect(page.locator("dialog details").filter(has_text="not eligible")).to_contain_text("3")
         page.click("dialog [data-download-file]")
         expect(page.locator("dialog [data-stat=download]")).to_have_text("1")
         expect(page.locator("dialog [data-stat=allowance]")).to_contain_text("20")
@@ -306,6 +308,28 @@ def test_v1_1_season_scope_provider_and_timing(browser, tmp_path: Path) -> None:
         downloaded = season_dir / "Parks.and.Recreation.S05E02.720p.pt-BR.srt"
         assert downloaded.read_bytes().decode("utf-8").startswith("1\r\n00:00:01,000")
         assert provider.count("/api/v1/download") == 1
+
+        # The inventory refresh changes the recommendation of the downloaded episode.
+        page.goto(f"{url}/#/library?lib=tv&show=Parks%20and%20Recreation&season=5")
+        row = page.locator("table.table tbody tr").filter(has_text="S05E02")
+        expect(row.locator("[data-recommendation]")).to_have_attribute(
+            "data-recommendation", "none"
+        )
+
+        # Season batch download: covered episodes are skipped with a reason.
+        page.click("[data-whole-season]")
+        page.click("[data-bulk-download]")
+        page.click("dialog [data-provider-batch] button[type=submit]")
+        expect(page.locator("dialog [data-stat=download]")).to_have_text("2")
+        expect(page.locator("dialog [data-entry-status=SKIP]")).to_have_count(2)
+        expect(page.locator("dialog [data-entry-status=SKIP]").first).to_contain_text(
+            "already exist"
+        )
+        _confirm(page)
+        for number in (3, 4):
+            assert (season_dir / f"Parks.and.Recreation.S05E0{number}.720p.pt-BR.srt").exists()
+        assert provider.count("/api/v1/download") == 3
+        expect(page.locator("[data-job-scope]")).to_contain_text("Entire season (4)")
 
         # Timing adjustment with preview, backup and restore.
         original = downloaded.read_bytes()
@@ -336,7 +360,7 @@ def test_v1_1_season_scope_provider_and_timing(browser, tmp_path: Path) -> None:
         expect(page.locator(".job-row")).to_have_count(2)
         page.goto(f"{url}/#/settings")
         page.click("[data-provider-test]")
-        expect(page.locator("[data-allowance]")).to_contain_text("19")
+        expect(page.locator("[data-allowance]")).to_contain_text("17")
         content = page.content()
         for secret in (FAKE_KEY, FAKE_PASSWORD, FAKE_TOKEN):
             assert secret not in content

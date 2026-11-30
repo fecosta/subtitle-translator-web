@@ -15,6 +15,9 @@ NAS identity checks, and a browser UI.
 Deployment runbook: [docs/deployment.md](docs/deployment.md).
 How existing subtitles (external and embedded) decide what gets translated:
 [docs/effective-coverage.md](docs/effective-coverage.md).
+v1.1 guides: [season filter, scope and recommendations](docs/season-scope-and-recommendations.md),
+[timing adjustment and backups](docs/subtitle-timing.md),
+[OpenSubtitles.com](docs/opensubtitles.md).
 
 ## Features
 
@@ -28,7 +31,18 @@ How existing subtitles (external and embedded) decide what gets translated:
   "all matching"), external and embedded subtitle inventories with raw and
   normalized track metadata, next recommended action, per-item eligibility and
   skip reasons, English and PT-BR extraction, translation planning, JSON/CSV
-  export.
+  export. Since v1.1: a season filter (Specials and unknown season included,
+  kept in the URL), explicit operation scope with counts (selection, all
+  matching, entire season) enforced by the server, scoped embedded discovery,
+  and an advisory **recommended action** per item.
+- **Timing adjustment (v1.1)** — shift an external SRT by a constant offset
+  with a read-only preview and boundary rules. Confirmed replacements make a
+  verified backup in application storage first, and earlier versions can be
+  restored. Backups are never deleted automatically.
+- **OpenSubtitles.com (v1.1, optional)** — official REST API only. Individual
+  and season/batch search with transparent ranking (moviehash = exact file
+  match). Downloads use the provider allowance and need confirmation, are
+  validated and never overwrite. Credentials stay server-side.
 - **Translate** — one SRT from the library or an uploaded file; languages,
   model, batch size and spending ceiling; dry-run preview with subtitle count,
   batches, token and cost estimates and the output name; explicit
@@ -40,10 +54,13 @@ How existing subtitles (external and embedded) decide what gets translated:
   then one confirmed background job.
 - **Jobs** — pending, running, paused, interrupted, completed and failed jobs
   with progress, per-item results, sanitized logs, tokens and estimated cost,
-  and pause / resume / cancel / retry where the state allows it.
+  and pause / resume / cancel / retry where the state allows it. Each job has a
+  category (read-only, local files, OpenSubtitles quota, paid OpenAI) that can
+  be filtered.
 - **Settings** — OpenAI status, default model, languages, batch size and
   spending ceiling, library selection inside the authorized roots, NAS status
-  and expected identity, theme (system / light / dark).
+  and expected identity, OpenSubtitles status / connection test / default
+  language, subtitle backup usage, theme (system / light / dark).
 
 ## Architecture
 
@@ -85,13 +102,15 @@ NAS: /mnt/nas/data (CIFS) ── verified by mount identity before every write
   (checked against the real SDK in `tests/test_parity_translation.py`).
 - **Persistence.** Everything lives in `ST_DATA_DIR` (`/app/data` in the
   container): `app.db`, `checkpoints/`, `uploads/`, `outputs/` (download-only
-  results), `tmp/`.
+  results), `subtitle-backups/` (v1.1), `tmp/`. v1.1 schema changes are
+  additive tables only. v1.0 still opens an upgraded database, so an image
+  rollback needs no data restore.
 
 ## Running locally (development)
 
 ```bash
 uv sync --extra dev
-# Disposable fixtures + fake OpenAI; never touches real media or the API:
+# Disposable fixtures + fake OpenAI and OpenSubtitles; never touches real media or the APIs:
 uv run python -m tests.devserver /tmp/st-dev 8765   # admin / correct horse battery
 ```
 
@@ -124,6 +143,7 @@ Server-side only; nothing here can be changed from the browser.
 | `ST_PLAN_TTL_MINUTES` | `60` | How long a preview plan can be confirmed. |
 | `ST_EXTRA_MODELS` | — | Extra selectable models (no local pricing → cost unknown). |
 | `ST_PORT` | `8095` | Listening port. |
+| `ST_OPENSUBTITLES_API_KEY_FILE`, `ST_OPENSUBTITLES_PASSWORD_FILE`, `ST_OPENSUBTITLES_USERNAME`, `ST_OPENSUBTITLES_*` | — | Optional OpenSubtitles.com integration; see [docs/opensubtitles.md](docs/opensubtitles.md). |
 
 Compose-only variables (`ST_SOURCE_DIR`, `ST_BIND_ADDRESS`, `ST_UID`, …) are
 documented in `.env.example`.
@@ -152,6 +172,11 @@ documented in `.env.example`.
   logs (registered secrets are redacted), or the image. The browser cannot
   choose provider endpoints, filesystem roots, or anything outside the
   authorized library roots.
+- OpenSubtitles credentials are secret files as well. Provider requests go
+  only to allowlisted HTTPS hosts that resolve to public addresses, and
+  redirects are re-validated. Only the metadata listed in
+  [docs/opensubtitles.md](docs/opensubtitles.md) is sent: never paths or file
+  names.
 - The container runs as uid 1000, read-only root filesystem, all capabilities
   dropped, `no-new-privileges`, no Docker socket, no privileged mode.
 
@@ -164,10 +189,14 @@ documented in `.env.example`.
   symlinks. Just before the final rename the app checks that this is still the
   directory at that path. A folder swapped for a symlink after planning
   therefore cannot redirect a write outside the library.
-- Videos and existing subtitles are never modified. Outputs are written to a
-  temporary file, validated (entries, timestamps, order, no empty entries),
-  then published without overwriting. A file that appears after planning is
-  never replaced.
+- Videos are never modified. Translation, extraction and provider downloads
+  never modify existing subtitles: outputs are written to a temporary file,
+  validated (entries, timestamps, order, no empty entries), then published
+  without overwriting, and a file that appears after planning is never
+  replaced. The one deliberate exception is a confirmed timing adjustment or
+  restore of a single external SRT. It is hash-checked, backed up and
+  verified first, then renamed into place
+  ([docs/subtitle-timing.md](docs/subtitle-timing.md)).
 - Before scans and before every write, the app re-checks that
   `ST_NAS_MOUNT_POINT` is a mount of the expected type and source and that its
   device matches the mount table. A plain directory, another share or a stale
@@ -217,8 +246,9 @@ uv run pytest -q -m e2e                # browser end-to-end (Playwright)
 docker compose config --quiet && docker build -t subtitle-translator-web:dev .
 ```
 
-Tests use disposable fixtures, a fake OpenAI client and fake mount tables.
-They never touch the NAS, real media or the OpenAI API.
+Tests use disposable fixtures, a fake OpenAI client, a fake OpenSubtitles API
+(behind the real HTTP safety checks) and fake mount tables. They never touch
+the NAS, real media, OpenAI or OpenSubtitles.
 
 ## Known limitations
 
@@ -231,6 +261,13 @@ They never touch the NAS, real media or the OpenAI API.
   never from the subtitle text.
 - Cost figures are local estimates (see above).
 - Plain HTTP on the LAN (see Security model).
+- OpenSubtitles: only PT-BR and English, SRT, single-file subtitles;
+  synchronization is never verified automatically. Some provider behaviors
+  (exact quota status code, re-download counting) are assumptions; see
+  [docs/opensubtitles.md](docs/opensubtitles.md).
+- Timing adjustment is a constant offset only (no drift/FPS correction). On
+  CIFS, atomicity and durability depend on the NAS
+  ([docs/subtitle-timing.md](docs/subtitle-timing.md)).
 - If the CIFS share is remounted on the host while the container is running,
   the app detects it and stops NAS work; restart the container afterwards
   (see the runbook).

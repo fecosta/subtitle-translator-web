@@ -316,3 +316,24 @@ def test_concurrent_operations_on_one_subtitle_are_refused(api: Any, subtitle: P
     second = api.confirm(_timing_plan(api, item_id, 900))
     assert second.status_code == 409  # destination reserved by the first job
     assert "reserved" in second.json()["detail"]
+
+
+def test_data_backup_archive_includes_subtitle_backups(
+    api: Any, subtitle: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tarfile
+
+    from subtitle_web import __main__ as cli
+    from subtitle_web import config as config_module
+
+    item_id = _item_id(api)
+    api.confirm(_timing_plan(api, item_id, 1000))
+    api.run_jobs()
+    backup = api.get(f"/api/library/items/{item_id}/subtitle-history").json()["backups"][0]
+    monkeypatch.setattr(config_module, "load_config", lambda: api.services.config)
+    assert cli.main(["backup", str(tmp_path / "archive")]) == 0
+    archive = next((tmp_path / "archive").glob("subtitle-translator-data-*.tar.gz"))
+    with tarfile.open(archive) as tar:
+        names = tar.getnames()
+    assert "app.db" in names
+    assert f"subtitle-backups/{backup['backup_id']}.srt" in names

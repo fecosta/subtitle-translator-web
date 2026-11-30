@@ -56,7 +56,8 @@ def _hash_password(_args: argparse.Namespace) -> int:
 
 
 def _backup(args: argparse.Namespace) -> int:
-    """Consistent online backup: SQLite backup API + checkpoints/outputs/uploads."""
+    """Consistent online backup: SQLite backup API + checkpoints, outputs, uploads
+    and the subtitle backups kept by timing adjustments and restores."""
     from .config import load_config
     from .db import Database
 
@@ -71,10 +72,14 @@ def _backup(args: argparse.Namespace) -> int:
     archive.touch(mode=0o600, exist_ok=False)
     with tarfile.open(archive, "w:gz") as tar:
         tar.add(db_copy, arcname="app.db")
-        for name in ("checkpoints", "outputs", "uploads"):
-            path = config.data_dir / name
+        for path in (
+            config.data_dir / "checkpoints",
+            config.data_dir / "outputs",
+            config.data_dir / "uploads",
+            config.backups_dir,
+        ):
             if path.exists():
-                tar.add(path, arcname=name)
+                tar.add(path, arcname=path.name)
     db_copy.unlink()
     print(str(archive))
     return 0

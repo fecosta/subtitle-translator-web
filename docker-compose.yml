@@ -36,9 +36,14 @@ services:
       ST_TV_ROOT: ${ST_NAS_HOST_PATH:-/mnt/nas/data}/media/tv
       OPENAI_API_KEY_FILE: /run/secrets/openai_api_key
       ST_ADMIN_PASSWORD_HASH_FILE: /run/secrets/admin_password_hash
+      # OpenSubtitles.com (optional, v1.1). Empty files keep it disabled.
+      ST_OPENSUBTITLES_API_KEY_FILE: /run/secrets/opensubtitles_api_key
+      ST_OPENSUBTITLES_PASSWORD_FILE: /run/secrets/opensubtitles_password
     secrets:
       - openai_api_key
       - admin_password_hash
+      - opensubtitles_api_key
+      - opensubtitles_password
     volumes:
       # The NAS. No SELinux relabel (shared with Jellyfin and the ARR stack),
       # never created by Docker if missing, and rslave so a CIFS mount that
@@ -50,7 +55,8 @@ services:
         bind:
           create_host_path: false
           propagation: rslave
-      # Application data: database, checkpoints, uploads, outputs, temp files.
+      # Application data: database, checkpoints, uploads, outputs, temp files
+      # and (v1.1) subtitle backups, which are never deleted automatically.
       - type: bind
         source: ${ST_DATA_HOST_PATH:-./data}
         target: /app/data
@@ -69,3 +75,7 @@ secrets:
     file: ${ST_SECRETS_DIR:-./secrets}/openai_api_key
   admin_password_hash:
     file: ${ST_SECRETS_DIR:-./secrets}/admin_password_hash
+  opensubtitles_api_key:
+    file: ${ST_SECRETS_DIR:-./secrets}/opensubtitles_api_key
+  opensubtitles_password:
+    file: ${ST_SECRETS_DIR:-./secrets}/opensubtitles_password

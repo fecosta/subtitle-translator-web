@@ -231,6 +231,23 @@ no-overwrite publication as English extraction, and makes no OpenAI calls.
   version stay usable by the old one until they expire (one hour), and they
   carry only the decisions made under the new policy.
 
+## Integration with v1.1 recommendations and downloads
+
+Effective coverage is unchanged in v1.1; the new features read it:
+
+- The advisory **recommended action** is derived from the effective status
+  ([season-scope-and-recommendations.md](season-scope-and-recommendations.md)).
+  `NOT_INSPECTED` and `PROBE_FAILED` recommend inspection, never translation
+  or download. Existing PT-BR (external or embedded) recommends nothing.
+- OpenSubtitles batch search and download skip items whose effective status is
+  `PT_BR`, with a reason. A download is re-checked against
+  coverage just before it runs. Downloading for a covered item is possible only
+  as an explicit single-item alternative, and it never overwrites.
+- After a download, a timing change or a restore, the item is re-inventoried
+  so its coverage and recommendation update immediately.
+- Translation planning, the override and execution revalidation described
+  above are unchanged.
+
 ## Limits
 
 - Decisions use metadata only: tags, titles, dispositions and codecs. Subtitle
