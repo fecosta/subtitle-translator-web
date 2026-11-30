@@ -13,6 +13,7 @@ interruption can never lead to a silent second authorization:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -163,6 +164,19 @@ def _flag_uncertain(ctx: Any, label: str, reason: str) -> None:
         f"{label}: the download authorization outcome is unknown ({reason}); it may have used "
         "allowance. Resuming requires explicit acknowledgment.",
     )
+
+
+def _unexpected_authorization_error(ctx: Any, row_id: int, label: str, exc: Exception) -> None:
+    """Best effort: record an unexpected failure during authorization as uncertain."""
+    with contextlib.suppress(Exception):
+        _update(
+            ctx.deps,
+            row_id,
+            status="uncertain",
+            message=f"Unexpected error during authorization: {safe_error(exc)}",
+        )
+    with contextlib.suppress(Exception):
+        _flag_uncertain(ctx, label, "unexpected error")
 
 
 def _existing(deps: Any, job_id: int, item_id: int, file_id: int) -> dict[str, Any] | None:
@@ -333,6 +347,15 @@ def run_provider_download(ctx: Any) -> None:
             )
             try:
                 grant = client.request_download(file_id)
+                _update(
+                    deps,
+                    row_id,
+                    status="authorized",
+                    link=grant.link,
+                    link_expires_at=grant.expires_at,
+                    remaining=grant.remaining,
+                    authorized_at=grant.authorized_at,
+                )
             except ProviderError as exc:
                 if not exc.sent:
                     _update(deps, row_id, status="not_sent", message=str(exc))
@@ -348,16 +371,12 @@ def run_provider_download(ctx: Any) -> None:
                         f"OpenSubtitles failed {failures} times in a row; resume later"
                     ) from None
                 continue
+            except Exception as exc:
+                # Anything else (an unreadable reply, a database error) may have happened
+                # after the provider counted the download: never leave it looking unsent.
+                _unexpected_authorization_error(ctx, row_id, item["label"], exc)
+                raise
             link = grant.link
-            _update(
-                deps,
-                row_id,
-                status="authorized",
-                link=link,
-                link_expires_at=grant.expires_at,
-                remaining=grant.remaining,
-                authorized_at=grant.authorized_at,
-            )
             ctx.log(
                 "info",
                 f"{item['label']}: download authorized (file {file_id}); remaining allowance: "

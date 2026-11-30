@@ -1025,6 +1025,88 @@ def test_success_without_a_link_is_uncertain_not_rejected(
     assert opensubs.count("/api/v1/download") == 1  # never repeated on its own
 
 
+@pytest.mark.parametrize("failure", ["database_error", "nested_json"])
+def test_unexpected_error_after_authorizing_is_uncertain_and_warned(
+    papi: Any,
+    opensubs: FakeOpenSubtitles,
+    media: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    import sqlite3
+
+    _video, item, plan = _planned_matrix(papi, opensubs, media, 915)
+    if failure == "database_error":  # fails after POST /download was answered
+        status = papi.services.provider.client.status
+        original, calls = status.allowance, {"n": 0}
+
+        def flaky(**kwargs: Any) -> None:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            original(**kwargs)
+
+        monkeypatch.setattr(status, "allowance", flaky)
+    else:
+        opensubs.download_body = b"[" * 200_000  # 2xx, JSON too deeply nested to parse
+    job = papi.confirm(plan).json()["job"]
+    papi.run_jobs()
+    state = papi.get(f"/api/jobs/{job['id']}").json()
+    assert state["needs_uncertain_ack"], state["status"]
+    assert [r["status"] for r in _download_rows(papi)] == ["uncertain"]
+    assert opensubs.count("/api/v1/download") == 1
+    # A new plan for the same item says that allowance may already have been used.
+    again = papi.post(
+        "/api/plans/provider-download", json={"library": "movies", "item_ids": [item["id"]]}
+    ).json()
+    assert any("unknown result" in w and f"job {job['id']}" in w for w in again["warnings"])
+
+
+def test_deadline_passing_while_connecting_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A slow connect/handshake is not followed by a late request (or a hang)."""
+    import socket
+    import threading
+
+    from subtitle_web.provider import http as phttp
+
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    received: list[bytes] = []
+
+    def serve() -> None:
+        conn, _ = server.accept()
+        with conn:
+            conn.settimeout(2)
+            try:
+                received.append(conn.recv(65536))
+            except OSError:
+                return
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    def slow_connect(self) -> None:  # connect + handshake finish after the deadline
+        time.sleep(0.8)
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=self.timeout)
+
+    monkeypatch.setattr(phttp._PinnedHTTPSConnection, "connect", slow_connect)
+    target = phttp.Target(host="example.org", port=443, path="/x", address="127.0.0.1")
+    started = time.monotonic()
+    try:
+        with pytest.raises(phttp.TransportError) as caught:
+            phttp.network_opener(target, "POST", {}, b"{}", 0.6, 1_000_000)
+        thread.join(3)
+    finally:
+        server.close()
+    assert caught.value.timeout and not caught.value.sent
+    assert time.monotonic() - started < 3
+    assert received in ([], [b""])  # the request was never written
+
+
 def test_unrecorded_authorizing_row_blocks_a_silent_new_request(
     papi: Any, opensubs: FakeOpenSubtitles, media: Path
 ) -> None:

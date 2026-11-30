@@ -120,7 +120,12 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self) -> None:  # pragma: no cover - exercised against real servers only
         sock = socket.create_connection((self._address, 443), timeout=self.timeout)
-        self.sock = self._ctx.wrap_socket(sock, server_hostname=self.host)
+        # Handshake after ``self.sock`` is set, so the deadline watchdog can cut a
+        # slow handshake too (the certificate is still verified by do_handshake).
+        self.sock = self._ctx.wrap_socket(
+            sock, server_hostname=self.host, do_handshake_on_connect=False
+        )
+        self.sock.do_handshake()
 
 
 def network_opener(
@@ -154,8 +159,13 @@ def network_opener(
     watchdog.start()
     sent = False
     try:
-        conn.request(method, target.path, body=body, headers=headers)
+        conn.connect()
+        if expired.is_set():
+            # The deadline passed while connecting: nothing was sent.
+            raise TransportError("Connection took too long", sent=False, timeout=True)
+        # From the first byte on, the server may have received the request.
         sent = True
+        conn.request(method, target.path, body=body, headers=headers)
         response = conn.getresponse()
         chunks: list[bytes] = []
         total = 0

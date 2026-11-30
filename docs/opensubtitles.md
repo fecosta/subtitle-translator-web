@@ -8,8 +8,9 @@ extraction and translation work without it.
 
 ## Account, API key and secrets
 
-1. Create an OpenSubtitles.com account and an API consumer (API key) in the
-   account's API consumer settings.
+1. Create an OpenSubtitles.com account
+   (<https://www.opensubtitles.com/en/users/sign_up>), then, signed in, create
+   an API consumer (API key) at <https://www.opensubtitles.com/en/consumers>.
 2. On the server, write the key and the account password to secret files in
    the stack folder (never in `.env`, never in Git):
 
@@ -185,21 +186,63 @@ labelled *OpenSubtitles quota*, while translation jobs are *Paid · OpenAI*.
   later. Authentication failure: the job fails, nothing is retried. A login
   that fails before `POST /download` is sent is recorded as *not sent*: no
   allowance was used.
-- Server errors, timeouts, and success answers without a usable link or body
-  during an authorization are **uncertain**: the download may have been
-  counted. A definite refusal (`4xx`) is recorded as *rejected*.
+- Server errors, timeouts, success answers without a usable link or body, and
+  unexpected internal errors after the request was sent are **uncertain**: the
+  download may have been counted. A definite refusal (`4xx`) is recorded as
+  *rejected*. When the deadline passes before the connection is ready, nothing
+  is sent.
 - Uncertain authorizations, including a restart or a stop during one, set the
   job to require an acknowledgment before resuming or retrying ("continuing may
-  use the allowance again"). Jobs are never resumed automatically.
+  use the allowance again"). Jobs are never resumed automatically. A new
+  download plan that includes an item with an uncertain authorization from the
+  last 24 hours shows a warning that names the job.
 - A provider outage is reported as *search failed*, never as "no subtitles".
   Recommendations keep translation available as an option.
 
-API facts verified from the official OpenAPI document: endpoints, headers
-(`Api-Key`, `User-Agent`), login `base_url`, `remaining` in download responses,
-and language codes. Assumed but not verified against the live service: the
-exact status code for quota exhaustion (handled as `406` or a quota message),
-rate-limit headers beyond `Retry-After`, token lifetime (a `401` triggers one
-re-login), and whether re-downloading the same file counts again.
+## API contract
+
+Checked against the official OpenAPI document
+(<https://opensubtitles.stoplight.io/docs/opensubtitles-api>) and the
+OpenSubtitles help center. Documented, and followed by the client:
+
+- Every request sends `Api-Key` and `User-Agent: <app name> v<version>`.
+  Signed-in requests add `Authorization: Bearer <token>`. That header decides
+  whose download allowance is used.
+- `POST /login` returns a `token` and a `base_url` (`api.opensubtitles.com` or
+  `vip-api.opensubtitles.com`). Later requests go to that host. Login is rate
+  limited (1 per second, 10 per minute, 30 per hour). After a `401` the
+  documentation says to stop sending the same credentials, so the client stops
+  until **Test connection** or a restart.
+- Search parameters are sent sorted, in lower case, with `+` for spaces and
+  without default values, as the documentation asks, to avoid redirects.
+  `pt-br` is Brazilian Portuguese and `pt-pt` is European Portuguese. Result
+  languages are compared without regard to case, because the documentation
+  shows both `pt-br` and `pt-BR`. The moviehash is 16 lower-case hex digits.
+  When one is sent, results carry `moviehash_match`.
+- `POST /download`: "The download count is calculated on this action, not the
+  file download itself." Every authorization is therefore treated as counted,
+  and plans count every planned download. The link "cannot be used more than
+  3 hours" but can be fetched more than once. The application records the
+  expiry 5 minutes early and reuses an unexpired link instead of requesting a
+  new one. Responses include `remaining`, `requests` and `reset_time_utc`.
+- Download allowance (help center): 5 per 24 hours per IP without an account.
+  Registered accounts get 10 or 20 per day (the help pages disagree). VIP
+  accounts get up to 1000. The allowance reported by **Test connection** and
+  by each download is the one that counts.
+
+Not documented, so handled conservatively. Check these during the first live
+use:
+
+- The status code and message for an exhausted allowance. A `406`, or a
+  message about the download allowance, stops the job.
+- `429`, `Retry-After` and rate-limit headers outside login. A `429` interrupts
+  the job. Searches honour `Retry-After`. `POST /download` is never retried.
+- Token lifetime. The token is a JWT with an expiry, but no lifetime is
+  documented. A `401` on `POST /download` is treated as not counted: the client
+  logs in again once and retries that request once.
+- Whether a repeated authorization for the same file is counted again. The
+  documentation implies that it is, so the client never requests a new
+  authorization while a valid link exists.
 
 ## Limitations
 

@@ -385,6 +385,18 @@ class ProviderService:
             ).fetchone()
         return self._search_view(row) if row else None
 
+    def unknown_authorizations(self, library: str, item_keys: set[str]) -> dict[str, int]:
+        """Items whose recent download authorization has an unknown result (key → job)."""
+        if not item_keys:
+            return {}
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT item_key, job_id FROM provider_downloads WHERE library_key = ? AND "
+                "status IN ('authorizing', 'uncertain') AND created_at > ?",
+                (library, time.time() - 24 * 3600),
+            ).fetchall()
+        return {row["item_key"]: row["job_id"] for row in rows if row["item_key"] in item_keys}
+
     def searches_for(self, library: str, item_keys: list[str], language: str) -> dict[str, Any]:
         found: dict[str, Any] = {}
         with self.db.connect() as conn:
@@ -693,6 +705,17 @@ class ProviderService:
             blockers.append(
                 f"At most {self.pconfig.max_batch_downloads} downloads can be approved at once; "
                 "reduce the selection."
+            )
+        unknown = self.unknown_authorizations(
+            items[0]["library"] if items else "",
+            {e["item_key"] for e in entries if e.get("status") == "DOWNLOAD"},
+        )
+        if unknown:
+            jobs = ", ".join(str(j) for j in sorted(set(unknown.values())))
+            warnings.append(
+                f"{len(unknown)} planned item(s) had a download authorization with an unknown "
+                f"result in the last 24 hours (job {jobs}). It may already have used allowance; "
+                "confirming requests a new authorization."
             )
         allowance = self.refresh_allowance()
         remaining = allowance.get("remaining")

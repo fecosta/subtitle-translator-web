@@ -293,7 +293,7 @@ class OpenSubtitlesClient:
             ) from None
         try:
             data = json.loads(response.body.decode("utf-8")) if response.body else {}
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             data = None
         status = response.status
         if 200 <= status < 300:
