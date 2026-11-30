@@ -1,0 +1,390 @@
+"""Screenshot harness for visual review (not a pytest module).
+
+Starts the real application on disposable fixtures with a fake OpenAI client and
+a fake OpenSubtitles API, seeds representative jobs through the public API
+(scans, a provider search, a download, a mocked translation, a timing
+adjustment) and captures every page in light and dark themes at desktop,
+tablet and phone widths::
+
+    uv run python -m tests.screenshots /tmp/st-shots            # everything
+    uv run python -m tests.screenshots /tmp/st-shots --quick    # desktop light only
+
+Nothing touches real media, OpenAI or OpenSubtitles. Screenshots are review
+evidence: keep them out of the repository.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import socket
+import sys
+import tempfile
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+from playwright.sync_api import Page, sync_playwright
+
+from .devserver import (
+    PASSWORD,
+    ServerThread,
+    build_environment,
+    parks_results,
+    slow_fake,
+    with_fake_provider,
+)
+from .provider_fakes import FakeOpenSubtitles, result
+
+TERMINAL = {"completed", "partially_completed", "failed", "cancelled", "interrupted"}
+
+VIEWPORTS = {
+    "desktop": {"width": 1440, "height": 900},
+    "laptop": {"width": 1280, "height": 800},
+    "tablet": {"width": 768, "height": 1024},
+    "mobile": {"width": 390, "height": 844},
+}
+
+_API = """async ([method, path, body]) => {
+  const s = await (await fetch('/api/session')).json();
+  const r = await fetch(path, {method, headers: {'Content-Type': 'application/json',
+    'X-CSRF-Token': s.csrf_token}, body: body ? JSON.stringify(body) : undefined});
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(path + ' ' + r.status + ' ' + JSON.stringify(data));
+  return data;
+}"""
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def call(page: Page, method: str, path: str, body: dict | None = None):
+    return page.evaluate(_API, [method, path, body])
+
+
+def wait_job(page: Page, job_id: int, timeout: float = 60) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        job = call(page, "GET", f"/api/jobs/{job_id}")
+        if job["status"] in TERMINAL:
+            return job
+        time.sleep(0.3)
+    raise RuntimeError(f"job {job_id} did not finish")
+
+
+def confirm(page: Page, plan: dict, wait: bool = True) -> int:
+    created = call(
+        page,
+        "POST",
+        "/api/jobs",
+        {
+            "plan_id": plan["id"],
+            "plan_hash": plan["plan_hash"],
+            "confirm": True,
+            "idempotency_key": f"shots-{plan['id']}-{time.time_ns()}",
+        },
+    )
+    job_id = created["job"]["id"]
+    if wait:
+        wait_job(page, job_id)
+    return job_id
+
+
+def item_id(page: Page, library: str, query: str) -> dict:
+    items = call(page, "GET", f"/api/library/items?library={library}&q={query}")["items"]
+    return items[0]
+
+
+def seed(page: Page) -> dict:
+    """Representative history: scans, provider search/download, translation, timing."""
+    for library in ("movies", "tv"):
+        for kind in ("library", "coverage"):
+            job = call(page, "POST", "/api/scans", {"libraries": [library], "kind": kind})
+            wait_job(page, job["job_id"])
+    season = {"kind": "season", "show": "Parks and Recreation", "season": "5", "count": 4}
+    plan = call(
+        page,
+        "POST",
+        "/api/plans/provider-search",
+        {"library": "tv", "scope": season, "language": "pt-BR"},
+    )
+    confirm(page, plan)
+    e02 = item_id(page, "tv", "S05E02")
+    plan = call(
+        page,
+        "POST",
+        "/api/plans/provider-download",
+        {
+            "library": "tv",
+            "item_ids": [e02["id"]],
+            "item_keys": {str(e02["id"]): e02["item_key"]},
+            "choices": {str(e02["id"]): 7020},
+            "language": "pt-BR",
+            "mode": "alongside",
+        },
+    )
+    confirm(page, plan)
+    settings = call(page, "GET", "/api/settings")
+    english = item_id(page, "movies", "English Only")
+    plan = call(
+        page,
+        "POST",
+        "/api/plans/translation",
+        {
+            "source_type": "library",
+            "item_id": english["id"],
+            "filename": "English Only.en.srt",
+            "model": settings["defaults"]["model"],
+            "source_lang": "en",
+            "target_lang": "pt-BR",
+            "batch_size": 2,
+            "destination": "download_only",
+            "budget_usd": None,
+        },
+    )
+    translate_job = confirm(page, plan)
+    plan = call(
+        page,
+        "POST",
+        "/api/plans/timing",
+        {
+            "item_id": e02["id"],
+            "filename": "Parks.and.Recreation.S05E02.720p.pt-BR.srt",
+            "offset_ms": 1500,
+        },
+    )
+    confirm(page, plan)
+    return {"translate_job": translate_job, "e02": e02["id"]}
+
+
+Shot = Callable[[Page, str], None]
+
+
+def _goto(page: Page, url: str, ready: str = ".shell") -> None:
+    page.goto(url)
+    page.wait_for_selector(ready)
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(250)
+
+
+def _open_item(page: Page, url: str, query: str, lib: str = "tv") -> None:
+    _goto(page, f"{url}/#/library?lib={lib}&q={query.replace(' ', '%20')}")
+    page.locator("[data-open]").first.click()
+    page.wait_for_selector("dialog[open]")
+    page.wait_for_timeout(250)
+
+
+def _tab(page: Page, name: str) -> None:
+    tab = page.locator(f"dialog [data-detail-tab={name}]")
+    if tab.count():
+        tab.first.click()
+        page.wait_for_timeout(200)
+
+
+def shots(state: dict) -> dict[str, Shot]:
+    def dashboard(page, url):
+        _goto(page, f"{url}/#/dashboard")
+
+    def library_movies(page, url):
+        _goto(page, f"{url}/#/library?lib=movies")
+
+    def library_tv_season(page, url):
+        _goto(page, f"{url}/#/library?lib=tv&show=Parks%20and%20Recreation&season=5")
+
+    def library_selection(page, url):
+        library_tv_season(page, url)
+        boxes = page.locator("[data-select]")
+        for index in range(min(2, boxes.count())):
+            boxes.nth(index).check()
+        page.wait_for_timeout(200)
+
+    def detail_overview(page, url):
+        _open_item(page, url, "S01E02")
+
+    def detail_external(page, url):
+        _open_item(page, url, "S05E02")
+        _tab(page, "external")
+
+    def detail_embedded(page, url):
+        _open_item(page, url, "S01E02")
+        _tab(page, "embedded")
+
+    def find_results(page, url):
+        _open_item(page, url, "S05E03")
+        page.locator("dialog [data-find-subtitles], dialog [data-detail-tab=find]").first.click()
+        page.wait_for_selector("dialog [data-search-state], dialog [data-results]")
+        page.wait_for_timeout(300)
+
+    def download_plan(page, url):
+        find_results(page, url)
+        page.locator("dialog [data-download-file]").first.click()
+        page.wait_for_selector("dialog [data-confirm]")
+        page.wait_for_timeout(300)
+
+    def timing(page, url):
+        _open_item(page, url, "S05E02")
+        _tab(page, "external")
+        page.locator("dialog [data-timing-file]").first.click()
+        page.wait_for_selector("dialog [data-offset]")
+        page.locator("dialog [data-step='1000']").click()
+        page.wait_for_selector("dialog [data-timing-preview]")
+        page.wait_for_timeout(500)
+
+    def backups(page, url):
+        _open_item(page, url, "S05E02")
+        page.locator("dialog [data-history], dialog [data-detail-tab=history]").first.click()
+        page.wait_for_selector("dialog [data-backups]")
+        page.wait_for_timeout(300)
+
+    def translate(page, url):
+        _goto(page, f"{url}/#/translate")
+        page.fill("[data-pick-q]", "English Only")
+        page.wait_for_timeout(500)
+        page.locator("[data-pick]").first.click()
+        page.click("[data-preview]")
+        page.wait_for_selector("[data-right] [data-go], [data-right] .callout")
+        page.wait_for_timeout(300)
+
+    def jobs(page, url):
+        _goto(page, f"{url}/#/jobs")
+
+    def job_detail(page, url):
+        _goto(page, f"{url}/#/jobs/{state['translate_job']}")
+
+    def settings(page, url):
+        _goto(page, f"{url}/#/settings")
+
+    return {
+        "dashboard": dashboard,
+        "library-movies": library_movies,
+        "library-tv-season": library_tv_season,
+        "library-selection": library_selection,
+        "detail-overview": detail_overview,
+        "detail-external": detail_external,
+        "detail-embedded": detail_embedded,
+        "find-results": find_results,
+        "download-plan": download_plan,
+        "timing": timing,
+        "backups": backups,
+        "translate": translate,
+        "jobs": jobs,
+        "job-detail": job_detail,
+        "settings": settings,
+    }
+
+
+RESPONSIVE = {
+    "dashboard",
+    "library-tv-season",
+    "detail-overview",
+    "find-results",
+    "timing",
+    "jobs",
+    "settings",
+}
+
+
+def _context(browser, viewport: str, theme: str):
+    context = browser.new_context(viewport=VIEWPORTS[viewport], color_scheme=theme)
+    script = f"try {{ localStorage.setItem('st-theme', '{theme}'); }} catch (e) {{}}"
+    context.add_init_script(script)
+    return context
+
+
+def _login(page: Page, url: str) -> None:
+    page.goto(url)
+    page.fill("#password", PASSWORD)
+    page.keyboard.press("Enter")
+    page.wait_for_selector(".shell")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--quick", action="store_true", help="desktop light theme only")
+    parser.add_argument("--only", nargs="*", help="shot names to capture")
+    args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    results = [
+        *parks_results(),
+        result(
+            7031,
+            season=5,
+            episode=3,
+            title="Parks and Recreation",
+            year=2012,
+            release="Parks.and.Recreation.S05E03.1080p.WEB-DL",
+            hi=True,
+            trusted=True,
+            downloads=2400,
+        ),
+    ]
+    failures: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="st-shots-") as tmp:
+        config = with_fake_provider(build_environment(Path(tmp)))
+        provider = FakeOpenSubtitles(results=results)
+        server = ServerThread(config, slow_fake(0.02), _free_port(), provider).start()
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch()
+                context = _context(browser, "desktop", "light")
+                page = context.new_page()
+                _login(page, server.url)
+                state = seed(page)
+                context.close()
+                plan = []
+                for theme in ("light",) if args.quick else ("light", "dark"):
+                    for name in shots(state):
+                        plan.append(("desktop", theme, name))
+                if not args.quick:
+                    for viewport in ("tablet", "mobile"):
+                        for name in sorted(RESPONSIVE):
+                            plan.append((viewport, "light", name))
+                    plan.append(("mobile", "dark", "dashboard"))
+                    plan.append(("laptop", "light", "library-movies"))
+                if args.only:
+                    plan = [entry for entry in plan if entry[2] in args.only]
+                login_done = set()
+                for viewport, theme, name in plan:
+                    key = (viewport, theme)
+                    target = args.out / viewport / theme / f"{name}.png"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    context = _context(browser, viewport, theme)
+                    page = context.new_page()
+                    errors: list[str] = []
+                    page.on("pageerror", lambda e, errors=errors: errors.append(str(e)))
+                    try:
+                        if key not in login_done:
+                            login_page = context.new_page()
+                            login_page.goto(server.url)
+                            login_page.wait_for_selector("#password")
+                            login_page.wait_for_timeout(300)
+                            shot_dir = args.out / viewport / theme
+                            login_page.screenshot(path=shot_dir / "login.png", full_page=True)
+                            login_page.close()
+                            login_done.add(key)
+                        _login(page, server.url)
+                        shots(state)[name](page, server.url)
+                        page.screenshot(path=target, full_page=True)
+                        if errors:
+                            failures.append(f"{viewport}/{theme}/{name}: page errors {errors}")
+                    except Exception as exc:  # noqa: BLE001 - keep capturing the rest
+                        failures.append(f"{viewport}/{theme}/{name}: {exc}")
+                        with contextlib.suppress(Exception):
+                            page.screenshot(path=target.with_suffix(".failed.png"), full_page=True)
+                    finally:
+                        context.close()
+                browser.close()
+        finally:
+            server.stop()
+    for line in failures:
+        print("FAILED", line, file=sys.stderr)
+    print(f"Screenshots in {args.out}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
