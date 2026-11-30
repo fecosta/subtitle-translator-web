@@ -132,6 +132,10 @@ class Planner:
             ).lastrowid
         return self.get(plan_id)  # type: ignore[return-value]
 
+    def store_plan(self, kind: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Store an immutable plan built by another planner (timing, restore, provider)."""
+        return self._store(kind, body)
+
     def get(self, plan_id: int) -> dict[str, Any] | None:
         with self.db.connect() as conn:
             row = conn.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
@@ -475,6 +479,7 @@ class Planner:
         batch_size: int,
         include_variants: bool,
         budget_usd: Any,
+        scope: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         settings = self._settings(
             model, pricing.DEFAULT_SOURCE_LANG, pricing.DEFAULT_TARGET_LANG, batch_size
@@ -586,6 +591,7 @@ class Planner:
             "warnings": warnings,
             "notes": notes,
             "coverage_policy": is_brazilian_target(settings.target_lang),
+            "scope": scope,
             "executable": not blockers,
         }
         return self._store("batch_translate", body)
@@ -598,6 +604,7 @@ class Planner:
         item_ids: list[int] | None,
         track_overrides: dict[str, dict[str, int]] | None = None,
         language: str = "en",
+        scope: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if language not in EXTRACTION_LANGUAGES:
             raise PlanError("Extraction language must be 'en' or 'pt-BR'")
@@ -677,6 +684,7 @@ class Planner:
             },
             "blockers": blockers,
             "warnings": [],
+            "scope": scope,
             "executable": not blockers,
         }
         return self._store("extract", body)

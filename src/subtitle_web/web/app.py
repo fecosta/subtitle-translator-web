@@ -29,8 +29,12 @@ from ..jobs.store import JobError, JobStore
 from ..jobs.worker import InstanceLock, Worker
 from ..paths import is_within
 from ..planning import PlanError, Planner
+from ..provider.http import SafeHttp
+from ..provider.opensubtitles import OpenSubtitlesClient, ProviderError, ProviderStatus
+from ..provider.service import ProviderService
 from ..sanitize import safe_error
 from ..storage import StorageMonitor, TempJournal, ensure_app_dirs
+from ..subtitles import BackupStore, SubtitleOps, SubtitlePlanner
 from .middleware import SecurityMiddleware
 
 log = logging.getLogger(__name__)
@@ -51,9 +55,17 @@ class Services:
     worker: Worker
     lock: InstanceLock
     tools: dict[str, bool]
+    backups: BackupStore
+    ops: SubtitleOps
+    subtitles: SubtitlePlanner
+    provider: ProviderService
 
 
-def build_services(config: AppConfig, openai_factory: OpenAIFactory | None = None) -> Services:
+def build_services(
+    config: AppConfig,
+    openai_factory: OpenAIFactory | None = None,
+    provider_http: SafeHttp | None = None,
+) -> Services:
     ensure_app_dirs(config)
     db = Database(config.db_path)
     storage = StorageMonitor(config)
@@ -67,6 +79,23 @@ def build_services(config: AppConfig, openai_factory: OpenAIFactory | None = Non
     planner = Planner(db, config, storage, inventory, probe_cache)
     store = JobStore(db)
     journal = TempJournal(db)
+    backups = BackupStore(db, config, journal)
+    ops = SubtitleOps(db)
+    provider_status = ProviderStatus(db)
+    provider = ProviderService(
+        db=db,
+        config=config,
+        storage=storage,
+        inventory=inventory,
+        planner=planner,
+        client=OpenSubtitlesClient(
+            config.opensubtitles,
+            provider_http or SafeHttp(),
+            version=__version__,
+            status=provider_status,
+        ),
+        status=provider_status,
+    )
     deps = RunnerDeps(
         config=config,
         store=store,
@@ -76,6 +105,10 @@ def build_services(config: AppConfig, openai_factory: OpenAIFactory | None = Non
         journal=journal,
         openai_factory=openai_factory or make_openai_client,
         stop_event=threading.Event(),
+        db=db,
+        ops=ops,
+        backups=backups,
+        provider=provider,
     )
     return Services(
         config=config,
@@ -93,6 +126,10 @@ def build_services(config: AppConfig, openai_factory: OpenAIFactory | None = Non
         worker=Worker(deps),
         lock=InstanceLock(config.lock_path),
         tools={"ffmpeg": bool(shutil.which("ffmpeg")), "ffprobe": bool(shutil.which("ffprobe"))},
+        backups=backups,
+        ops=ops,
+        subtitles=SubtitlePlanner(planner, backups, ops),
+        provider=provider,
     )
 
 
@@ -131,12 +168,13 @@ def create_app(
     *,
     openai_factory: OpenAIFactory | None = None,
     start_worker: bool = True,
+    provider_http: SafeHttp | None = None,
 ) -> FastAPI:
     config = config or load_config()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        services = build_services(config, openai_factory)
+        services = build_services(config, openai_factory, provider_http)
         services.lock.acquire()
         try:
             recovered = services.store.recover_after_restart()
@@ -185,6 +223,21 @@ def create_app(
     @app.exception_handler(PlanError)
     async def plan_error(_request: Request, exc: PlanError) -> JSONResponse:
         return JSONResponse({"detail": safe_error(exc)}, status_code=400)
+
+    @app.exception_handler(ProviderError)
+    async def provider_error(_request: Request, exc: ProviderError) -> JSONResponse:
+        status = {
+            "not_configured": 409,
+            "auth_failed": 502,
+            "quota_exhausted": 429,
+            "rate_limited": 429,
+            "rejected": 400,
+            "not_found": 404,
+        }.get(exc.kind, 502)
+        return JSONResponse(
+            {"detail": f"OpenSubtitles: {safe_error(exc)}", "provider_error": exc.kind},
+            status_code=status,
+        )
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:

@@ -22,10 +22,12 @@ from subtranslate.srt import load_subtitles
 from .. import CLI_REFERENCE_COMMIT, __version__, installed_cli_commit
 from ..auth import SESSION_COOKIE, Session, verify_password
 from ..engine import pricing
-from ..inventory import CATEGORIES
+from ..inventory import CATEGORIES, parse_season, season_label
 from ..jobs import store as js
 from ..paths import PathRejected, is_within, safe_join
 from ..planning import public_plan
+from ..provider.opensubtitles import LANGUAGES as PROVIDER_LANGUAGES
+from ..recommend import recommend
 from ..spending import spending_summary
 from ..storage import publish_no_clobber
 
@@ -180,6 +182,8 @@ def _job_view(job: dict[str, Any]) -> dict[str, Any]:
         )
     }
     view["actions"] = _actions(job)
+    view["category"] = js.JOB_CATEGORIES.get(job["type"], "read_only")
+    view["quota"] = job["type"] in js.QUOTA_TYPES
     return view
 
 
@@ -236,6 +240,15 @@ def status(request: Request) -> dict[str, Any]:
         },
         "recent_errors": [dict(row) for row in errors],
         "spending": spending_summary(svc.db, days=14, months=6),
+        "provider": {
+            "configured": svc.provider.configured,
+            "enabled": svc.config.opensubtitles.enabled,
+            "searches": svc.provider.search_counts(),
+            "allowance": svc.provider.view()["allowance"],
+            "recent_downloads": svc.provider.recent_downloads(6),
+            "last_error": svc.provider.status.get().get("last_error"),
+        },
+        "subtitle_operations": svc.ops.recent(6),
     }
 
 
@@ -284,7 +297,10 @@ class FilterParams(BaseModel):
     discovery_incomplete: bool = False
     extract_ptbr: bool = False
     show: str | None = Field(default=None, max_length=500)
-    season: int | None = None
+    # A season number (0 = Specials) or "unknown" (episodes without a season).
+    season: str | None = Field(default=None, pattern=r"^(?:\d{1,4}|[Uu][Nn][Kk][Nn][Oo][Ww][Nn])$")
+    # Items with a recommended OpenSubtitles result (stored, unexpired search).
+    provider_match: bool = False
 
 
 def _filters(library: str, category: list[str] | None, flt: FilterParams) -> dict[str, Any]:
@@ -321,14 +337,48 @@ def library_items(
     _library(svc, library)
     params = _filters(library, category, flt)
     params.update(sort=sort, order=order, page=page, page_size=page_size)
-    return svc.inventory.list_items(params)
+    result = svc.inventory.list_items(params)
+    _attach_recommendations(svc, library, result["items"])
+    return result
+
+
+def _searching_keys(svc: Any, library: str) -> set[str]:
+    with svc.db.connect() as conn:
+        rows = conn.execute(
+            "SELECT i.item_key FROM job_items i JOIN jobs j ON j.id = i.job_id WHERE "
+            "j.type = 'provider_search' AND j.status IN ('pending','running') AND "
+            "i.status IN ('pending','running') AND i.library_key = ?",
+            (library,),
+        ).fetchall()
+    return {row["item_key"] for row in rows}
+
+
+def _attach_recommendations(svc: Any, library: str, items: list[dict[str, Any]]) -> None:
+    if not items:
+        return
+    keys = [item["item_key"] for item in items if item.get("item_key")]
+    searches = svc.provider.searches_for(library, keys, "pt-BR") if keys else {}
+    searching = _searching_keys(svc, library)
+    for item in items:
+        search = searches.get(item.get("item_key"))
+        item["provider_search"] = search
+        item["recommendation"] = recommend(
+            item,
+            search,
+            provider_configured=svc.provider.configured,
+            searching=item.get("item_key") in searching,
+        )
 
 
 @api.get("/library/items/{item_id}")
 def library_item(request: Request, item_id: int) -> dict[str, Any]:
-    item = services(request).inventory.get_item(item_id)
+    svc = services(request)
+    item = svc.inventory.get_item(item_id)
     if item is None:
         raise HTTPException(404, "Media item not found")
+    _attach_recommendations(svc, item["library"], [item])
+    item["season_label"] = season_label(item["season"]) if item["kind"] == "episode" else None
+    item["backups"] = len(svc.backups.for_item(item["library"], item["item_key"]))
     return item
 
 
@@ -337,6 +387,16 @@ def library_shows(request: Request, library: str) -> list[dict[str, Any]]:
     svc = services(request)
     _library(svc, library)
     return svc.inventory.shows(library)
+
+
+@api.get("/library/seasons")
+def library_seasons(
+    request: Request, library: str, show: str | None = Query(default=None, max_length=500)
+) -> list[dict[str, Any]]:
+    """Seasons present in the inventory (of one show, or of every show)."""
+    svc = services(request)
+    _library(svc, library)
+    return svc.inventory.seasons(library, show or None)
 
 
 @api.get("/library/export")
@@ -398,10 +458,22 @@ def library_subtitles(
     return result
 
 
+class ScopeBody(BaseModel):
+    """What the user sees as the operation scope; the server re-checks it."""
+
+    kind: Literal["selection", "all_matching", "season", "show", "library"] = "selection"
+    show: str | None = Field(default=None, max_length=500)
+    season: str | None = Field(default=None, pattern=r"^(?:\d{1,4}|[Uu][Nn][Kk][Nn][Oo][Ww][Nn])$")
+    count: int | None = Field(default=None, ge=0, le=100_000)
+
+
 class ScanBody(BaseModel):
     libraries: list[str] | None = Field(default=None, max_length=10)
     kind: Literal["library", "coverage"] = "library"
     reprobe: bool = False
+    # Coverage discovery limited to a show/season or to selected items.
+    scope: ScopeBody | None = None
+    item_ids: list[int] | None = Field(default=None, max_length=20_000)
 
 
 @api.post("/scans", status_code=202)
@@ -417,6 +489,42 @@ def start_scan(body: ScanBody, request: Request, response: Response) -> dict[str
     storage = svc.storage.check(force=True)
     if not storage.ok:
         raise HTTPException(409, f"Media storage is unavailable: {storage.message}")
+    if body.scope is not None or body.item_ids is not None:
+        if body.kind != "coverage" or len(keys) != 1:
+            raise HTTPException(400, "Scoped discovery needs kind 'coverage' and one library")
+        selection = SelectionBody(
+            library=keys[0],
+            item_ids=body.item_ids,
+            all_matching=None
+            if body.item_ids is not None
+            else FilterParams(show=body.scope.show, season=body.scope.season)
+            if body.scope
+            else None,
+            scope=body.scope,
+        )
+        ids, scope = _selection(svc, selection)
+        rows = svc.inventory.get_rows(keys[0], ids)
+        if not rows:
+            raise HTTPException(400, "No media items in this scope")
+        created = svc.store.create_scan_job(
+            kind="coverage",
+            libraries=keys,
+            reprobe=body.reprobe,
+            scope=scope,
+            scoped_items=[
+                (
+                    row["item_key"],
+                    f"{row['rel_dir']}/{row['display_name']}"
+                    if row["rel_dir"]
+                    else row["display_name"],
+                )
+                for row in rows
+            ],
+        )
+        svc.worker.wake()
+        if not created.created:
+            response.status_code = 200
+        return {"job_id": created.job_id, "created": created.created, "scope": scope}
     created = svc.store.create_scan_job(kind=body.kind, libraries=keys, reprobe=body.reprobe)
     svc.worker.wake()
     if not created.created:
@@ -448,6 +556,8 @@ class SelectionBody(BaseModel):
     library: str = Field(max_length=50)
     item_ids: list[int] | None = Field(default=None, max_length=20_000)
     all_matching: FilterParams | None = None
+    # The scope shown to the user (show/season filter in force when selecting).
+    scope: ScopeBody | None = None
 
 
 class BatchTranslationBody(SelectionBody):
@@ -462,16 +572,73 @@ class ExtractionBody(SelectionBody):
     language: Literal["en", "pt-BR"] = "en"
 
 
-def _selection(svc: Any, body: SelectionBody) -> list[int] | None:
-    _library(svc, body.library)
+def _norm_season(value: str | None) -> str | None:
+    season = parse_season(value)
+    return None if season is None else str(season)
+
+
+def _selection(svc: Any, body: SelectionBody) -> tuple[list[int] | None, dict[str, Any]]:
+    """Selected item ids and the scope record stored in the plan.
+
+    The server enforces the scope independently of the browser: explicitly
+    selected ids must all exist in the library and lie inside the declared
+    show/season (a stale or out-of-scope selection is refused, never silently
+    trimmed), and an "all matching" selection must use the declared scope.
+    """
+    root = _library(svc, body.library)
+    scope = body.scope
+    show = (scope.show if scope else None) or None
+    season = _norm_season(scope.season) if scope else None
+    if season is not None and root.kind != "tv":
+        raise HTTPException(400, "Season scope applies to TV libraries only")
+    record: dict[str, Any] = {
+        "library": body.library,
+        "kind": scope.kind if scope else ("selection" if body.item_ids else "library"),
+        "show": show,
+        "season": season,
+        "season_label": season_label(parse_season(season)) if season is not None else None,
+    }
     if body.item_ids is not None:
         if not body.item_ids:
             raise HTTPException(400, "Select at least one media item")
-        return body.item_ids
+        ids = list(dict.fromkeys(body.item_ids))
+        outside = svc.inventory.scope_mismatches(body.library, ids, show, season)
+        if outside:
+            raise HTTPException(
+                409,
+                f"{len(outside)} selected item(s) are no longer in "
+                + ("this scope" if show or season is not None else "the library")
+                + " (the inventory changed or the filter changed); refresh and select again",
+            )
+        record["count"] = len(ids)
+        _check_declared(scope, len(ids))
+        return ids, record
     if body.all_matching is not None:
-        params = {"library": body.library, **body.all_matching.model_dump()}
-        return svc.inventory.all_ids(params)
-    return None
+        flt = body.all_matching
+        if scope is not None and ((flt.show or None) != show or _norm_season(flt.season) != season):
+            raise HTTPException(409, "The filter does not match the declared scope; refresh")
+        params = {"library": body.library, **flt.model_dump()}
+        ids = svc.inventory.all_ids(params)
+        record["count"] = len(ids)
+        record["filtered"] = True
+        _check_declared(scope, len(ids))
+        return ids, record
+    if show or season is not None:
+        params = {"library": body.library, "show": show, "season": season}
+        ids = svc.inventory.all_ids(params)
+        record["count"] = len(ids)
+        _check_declared(scope, len(ids))
+        return ids, record
+    return None, record
+
+
+def _check_declared(scope: ScopeBody | None, count: int) -> None:
+    if scope is not None and scope.count is not None and scope.count != count:
+        raise HTTPException(
+            409,
+            f"The scope now contains {count} item(s), not the {scope.count} shown; review the "
+            "selection again",
+        )
 
 
 @api.post("/plans/translation", status_code=201)
@@ -498,13 +665,15 @@ def plan_translation(body: SingleTranslationBody, request: Request) -> dict[str,
 @api.post("/plans/batch-translation", status_code=201)
 def plan_batch_translation(body: BatchTranslationBody, request: Request) -> dict[str, Any]:
     svc = services(request)
+    ids, scope = _selection(svc, body)
     plan = svc.planner.batch_translation(
         library=body.library,
-        item_ids=_selection(svc, body),
+        item_ids=ids,
         model=body.model,
         batch_size=body.batch_size,
         include_variants=body.include_variants,
         budget_usd=body.budget_usd,
+        scope=scope,
     )
     return public_plan(plan)
 
@@ -512,11 +681,13 @@ def plan_batch_translation(body: BatchTranslationBody, request: Request) -> dict
 @api.post("/plans/extraction", status_code=201)
 def plan_extraction(body: ExtractionBody, request: Request) -> dict[str, Any]:
     svc = services(request)
+    ids, scope = _selection(svc, body)
     plan = svc.planner.extraction(
         library=body.library,
-        item_ids=_selection(svc, body),
+        item_ids=ids,
         track_overrides=body.track_overrides,
         language=body.language,
+        scope=scope,
     )
     return public_plan(plan)
 
@@ -633,7 +804,22 @@ def _item_view(item: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
     output = item.get("output_path")
     view["output_name"] = Path(output).name if output else None
     track = item.get("track")
-    if track:
+    if track and job["type"] == "provider_download":
+        view["provider"] = {
+            k: track.get(k)
+            for k in (
+                "file_id",
+                "language",
+                "variant",
+                "release",
+                "tier",
+                "tier_label",
+                "hash_match",
+                "explicit_choice",
+                "alternative",
+            )
+        }
+    elif track:
         view["track"] = {
             k: track.get(k)
             for k in ("stream_index", "subtitle_stream_index", "codec", "language_tag", "title")
@@ -665,6 +851,8 @@ def _paid_resume_checks(svc: Any, job: dict[str, Any]) -> None:
         storage = svc.storage.check(force=True)
         if not storage.ok:
             raise HTTPException(409, f"Media storage is unavailable: {storage.message}")
+    if job["type"] in ("provider_search", "provider_download") and not svc.provider.configured:
+        raise HTTPException(409, "OpenSubtitles is not configured on the server")
     if job["paid"]:
         if not svc.config.openai_configured:
             raise HTTPException(409, "OpenAI API key is not configured on the server")
@@ -861,6 +1049,8 @@ def get_settings(request: Request) -> dict[str, Any]:
             "allowed_hosts": list(config.allowed_hosts),
         },
         "limits": {"max_upload_mb": round(config.max_upload_bytes / 1024 / 1024, 2)},
+        "provider": svc.provider.view(),
+        "backups": {"location": "application data volume", **svc.backups.usage()},
         "about": {
             "version": __version__,
             "cli_reference_commit": CLI_REFERENCE_COMMIT,
@@ -885,6 +1075,7 @@ class SettingsBody(BaseModel):
     clear_budget: bool = False
     page_size: int | None = Field(default=None, ge=10, le=200)
     libraries: dict[str, LibraryPrefs] | None = None
+    provider_language: Literal["pt-BR", "en"] | None = None
 
 
 @api.put("/settings")
@@ -913,6 +1104,8 @@ def put_settings(body: SettingsBody, request: Request) -> dict[str, Any]:
         values["defaults.budget_usd"] = round(body.budget_usd, 4) or None
     if body.page_size is not None:
         values["prefs.page_size"] = body.page_size
+    if body.provider_language is not None:
+        svc.provider.set_default_language(body.provider_language)
     for key, prefs in (body.libraries or {}).items():
         root = _library(svc, key)
         subpath = prefs.subpath.strip().strip("/")
@@ -931,6 +1124,233 @@ def put_settings(body: SettingsBody, request: Request) -> dict[str, Any]:
     if values:
         svc.db.set_settings(values)
     return get_settings(request)
+
+
+# ---------------------------------------------------------------------------
+# Subtitle timing adjustment, backups and restoration
+# ---------------------------------------------------------------------------
+
+
+class TimingBody(BaseModel):
+    item_id: int
+    filename: str = Field(min_length=1, max_length=1000)
+    offset_ms: int = Field(ge=-600_000, le=600_000)
+
+
+class RestoreBody(BaseModel):
+    item_id: int
+    filename: str = Field(min_length=1, max_length=1000)
+    backup_id: str = Field(min_length=32, max_length=32, pattern=r"^[0-9a-f]{32}$")
+
+
+def _attachment(name: str, data: bytes) -> Response:
+    ascii_name = name.encode("ascii", "replace").decode().replace('"', "_")
+    return Response(
+        data,
+        media_type="application/x-subrip",
+        headers={
+            "content-disposition": f'attachment; filename="{ascii_name}"; '
+            f"filename*=UTF-8''{quote(name)}",
+            "cache-control": "no-store",
+        },
+    )
+
+
+@api.post("/subtitles/timing/preview")
+def timing_preview(body: TimingBody, request: Request) -> dict[str, Any]:
+    """Read-only preview; nothing is stored or written."""
+    return services(request).subtitles.preview(body.item_id, body.filename, body.offset_ms)
+
+
+@api.get("/subtitles/timing/download")
+def timing_download(
+    request: Request,
+    item_id: int,
+    filename: str = Query(min_length=1, max_length=1000),
+    offset_ms: int = Query(ge=-600_000, le=600_000),
+) -> Response:
+    """The adjusted subtitle as a browser download (the library file is not changed)."""
+    name, data = services(request).subtitles.adjusted_bytes(item_id, filename, offset_ms)
+    return _attachment(name, data)
+
+
+@api.post("/plans/timing", status_code=201)
+def plan_timing(body: TimingBody, request: Request) -> dict[str, Any]:
+    plan = services(request).subtitles.timing_plan(body.item_id, body.filename, body.offset_ms)
+    return public_plan(plan)
+
+
+@api.post("/plans/restore", status_code=201)
+def plan_restore(body: RestoreBody, request: Request) -> dict[str, Any]:
+    plan = services(request).subtitles.restore_plan(body.item_id, body.filename, body.backup_id)
+    return public_plan(plan)
+
+
+@api.get("/library/items/{item_id}/subtitle-history")
+def subtitle_history(item_id: int, request: Request) -> dict[str, Any]:
+    return services(request).subtitles.history(item_id)
+
+
+@api.get("/backups/{backup_id}/download")
+def backup_download(backup_id: str, request: Request) -> Response:
+    """A recorded backup by id (never a browser-supplied path)."""
+    svc = services(request)
+    backup = svc.backups.get(backup_id)
+    if backup is None:
+        raise HTTPException(404, "Backup not found")
+    try:
+        data = svc.backups.read(backup)
+    except Exception as exc:  # noqa: BLE001 - BackupError/OSError
+        raise HTTPException(409, f"Backup unavailable: {str(exc)[:200]}") from None
+    return _attachment(backup["filename"], data)
+
+
+# ---------------------------------------------------------------------------
+# OpenSubtitles
+# ---------------------------------------------------------------------------
+
+
+class RefineBody(BaseModel):
+    title: str | None = Field(default=None, max_length=200)
+    year: int | None = Field(default=None, ge=1870, le=2100)
+    season: int | None = Field(default=None, ge=0, le=9999)
+    episode: int | None = Field(default=None, ge=0, le=99999)
+    use_moviehash: bool = True
+
+
+class ProviderSearchBody(BaseModel):
+    item_id: int
+    language: Literal["pt-BR", "en"] | None = None
+    refine: RefineBody | None = None
+
+
+class ProviderSearchPlanBody(SelectionBody):
+    language: Literal["pt-BR", "en"] | None = None
+    include_covered: bool = False
+
+
+class ProviderDownloadPlanBody(SelectionBody):
+    language: Literal["pt-BR", "en"] | None = None
+    # item id -> provider file id (explicit choices; others use the recommendation)
+    choices: dict[int, int] | None = Field(default=None, max_length=5000)
+    mode: Literal["alongside", "app"] = "alongside"
+    # Explicit request for an alternative although suitable subtitles exist.
+    alternative: bool = False
+
+
+def _provider_language(svc: Any, language: str | None) -> str:
+    value = language or svc.provider.default_language()
+    if value not in PROVIDER_LANGUAGES:
+        raise HTTPException(422, "Unsupported language")
+    return value
+
+
+def _provider_items(svc: Any, library: str, ids: list[int] | None) -> list[dict[str, Any]]:
+    rows = svc.inventory.get_rows(library, ids)
+    from ..inventory import item_detail
+
+    return [item_detail(row) for row in rows]
+
+
+@api.get("/provider/status")
+def provider_status(request: Request) -> dict[str, Any]:
+    return services(request).provider.view()
+
+
+@api.post("/provider/test")
+def provider_test(request: Request) -> dict[str, Any]:
+    """Explicit connection test (authenticates when an account is configured; no download)."""
+    return services(request).provider.test_connection()
+
+
+@api.post("/provider/search")
+def provider_search(body: ProviderSearchBody, request: Request) -> dict[str, Any]:
+    """Search one item now (does not download and does not use download allowance)."""
+    svc = services(request)
+    if not svc.provider.configured:
+        raise HTTPException(409, "OpenSubtitles is not configured on the server")
+    item = svc.inventory.get_item(body.item_id)
+    if item is None:
+        raise HTTPException(404, "Media item not found")
+    language = _provider_language(svc, body.language)
+    refine = body.refine.model_dump(exclude_none=True) if body.refine else None
+    result = svc.provider.search(item, language, refine=refine)
+    result["item"] = _item_brief(item)
+    result["covered"] = svc.provider.covered(item, language)
+    return result
+
+
+@api.get("/provider/search")
+def provider_search_result(
+    request: Request, item_id: int, language: Literal["pt-BR", "en"] | None = None
+) -> dict[str, Any]:
+    svc = services(request)
+    item = svc.inventory.get_item(item_id)
+    if item is None:
+        raise HTTPException(404, "Media item not found")
+    language = _provider_language(svc, language)
+    result = svc.provider.latest(item["library"], item["item_key"], language)
+    return {
+        "item": _item_brief(item),
+        "language": language,
+        "configured": svc.provider.configured,
+        "covered": svc.provider.covered(item, language),
+        "search": result,
+    }
+
+
+def _item_brief(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: item.get(key)
+        for key in (
+            "id",
+            "kind",
+            "title",
+            "display_name",
+            "rel_path",
+            "show_name",
+            "season",
+            "episode",
+            "episode_code",
+            "coverage_status",
+        )
+    }
+
+
+@api.post("/plans/provider-search", status_code=201)
+def plan_provider_search(body: ProviderSearchPlanBody, request: Request) -> dict[str, Any]:
+    svc = services(request)
+    ids, scope = _selection(svc, body)
+    items = _provider_items(svc, body.library, ids)
+    plan = svc.provider.search_plan(
+        items,
+        _provider_language(svc, body.language),
+        scope=scope,
+        include_covered=body.include_covered,
+    )
+    return public_plan(plan)
+
+
+@api.post("/plans/provider-download", status_code=201)
+def plan_provider_download(body: ProviderDownloadPlanBody, request: Request) -> dict[str, Any]:
+    svc = services(request)
+    ids, scope = _selection(svc, body)
+    if body.alternative and (ids is None or len(ids) != 1):
+        raise HTTPException(400, "An alternative subtitle can be requested for one item at a time")
+    if body.choices:
+        chosen = set(body.choices)
+        if ids is None or not chosen <= set(ids):
+            raise HTTPException(409, "A chosen subtitle belongs to an item outside the selection")
+    items = _provider_items(svc, body.library, ids)
+    plan = svc.provider.download_plan(
+        items,
+        _provider_language(svc, body.language),
+        scope=scope,
+        choices=body.choices or {},
+        mode=body.mode,
+        alternative=body.alternative,
+    )
+    return public_plan(plan)
 
 
 router.include_router(public)

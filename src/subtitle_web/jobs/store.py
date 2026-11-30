@@ -38,8 +38,47 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     CANCELLED: frozenset(),
 }
 
-JOB_TYPES = ("library_scan", "coverage_scan", "extract", "translate", "batch_translate")
+JOB_TYPES = (
+    "library_scan",
+    "coverage_scan",
+    "extract",
+    "translate",
+    "batch_translate",
+    "timing_adjust",
+    "subtitle_restore",
+    "provider_search",
+    "provider_download",
+)
 PAID_TYPES = frozenset({"translate", "batch_translate"})
+# Provider download authorizations count against the OpenSubtitles allowance
+# (never against OpenAI spending).
+QUOTA_TYPES = frozenset({"provider_download"})
+
+# What a job can affect, shown on every job.
+JOB_CATEGORIES: dict[str, str] = {
+    "library_scan": "read_only",
+    "coverage_scan": "read_only",
+    "provider_search": "read_only",
+    "extract": "local_write",
+    "timing_adjust": "local_write",
+    "subtitle_restore": "local_write",
+    "provider_download": "provider_quota",
+    "translate": "openai_paid",
+    "batch_translate": "openai_paid",
+}
+
+# Runnable plan entry statuses per plan kind.
+_RUNNABLE: dict[str, frozenset[str]] = {
+    "extract": frozenset({ExtractionStatus.WOULD_EXTRACT}),
+    "batch_translate": frozenset({ScanStatus.TRANSLATE}),
+    "translate": frozenset({ScanStatus.TRANSLATE}),
+    "timing_adjust": frozenset({"READY"}),
+    "subtitle_restore": frozenset({"READY"}),
+    "provider_search": frozenset({"SEARCH"}),
+    "provider_download": frozenset({"DOWNLOAD"}),
+}
+
+MAX_SCOPED_SCAN_ITEMS = 5000
 
 # Item statuses
 ITEM_PENDING = "pending"
@@ -83,6 +122,20 @@ class CreatedJob:
 
 def _now() -> float:
     return time.time()
+
+
+def uncertain_message(job_type: str, count: int) -> str:
+    if job_type in QUOTA_TYPES:
+        return (
+            f"{count} OpenSubtitles download authorization(s) may have been accepted (and "
+            "counted against the download allowance) without a recorded link. Resuming "
+            "requests a new authorization, which may use allowance again. Confirm "
+            "acknowledgment to continue."
+        )
+    return (
+        f"{count} OpenAI request(s) may have completed (and been billed) without a recorded "
+        "result. Resuming may repeat that work. Confirm acknowledgment to continue."
+    )
 
 
 class JobStore:
@@ -263,11 +316,39 @@ class JobStore:
         return float(row["spent"])
 
     # ------------------------------------------------------------ creation
-    def create_scan_job(self, *, kind: str, libraries: list[str], reprobe: bool) -> CreatedJob:
+    def create_scan_job(
+        self,
+        *,
+        kind: str,
+        libraries: list[str],
+        reprobe: bool,
+        scope: dict[str, Any] | None = None,
+        scoped_items: list[tuple[str, str]] | None = None,
+    ) -> CreatedJob:
+        """Library scan / coverage discovery.
+
+        With ``scope`` (coverage discovery only) the job inspects exactly the
+        listed ``(item_key, label)`` items of one library instead of the whole
+        library: one job item per media item.
+        """
         job_type = "coverage_scan" if kind == "coverage" else "library_scan"
         title = ("Coverage discovery" if kind == "coverage" else "Library scan") + (
             ": " + ", ".join(libraries)
         )
+        if scope is not None:
+            if kind != "coverage" or len(libraries) != 1 or not scoped_items:
+                raise JobError(
+                    "A scoped scan needs one library and at least one item", status_code=400
+                )
+            if len(scoped_items) > MAX_SCOPED_SCAN_ITEMS:
+                raise JobError(
+                    f"Scoped discovery is limited to {MAX_SCOPED_SCAN_ITEMS} items; narrow the "
+                    "scope or discover the whole library",
+                    status_code=400,
+                )
+            title = (
+                f"Coverage discovery: {scope.get('label') or libraries[0]} ({len(scoped_items)})"
+            )
         with self.db.transaction() as conn:
             rows = conn.execute(
                 "SELECT id, params_json FROM jobs WHERE type IN ('library_scan','coverage_scan') "
@@ -277,23 +358,36 @@ class JobStore:
                 active = set(json.loads(row["params_json"]).get("libraries", []))
                 if active & set(libraries):
                     return CreatedJob(row["id"], False)
+            params: dict[str, Any] = {"libraries": libraries, "reprobe": bool(reprobe)}
+            if scope is not None:
+                params["scope"] = scope
             job_id = self._insert_job(
                 conn,
                 job_type=job_type,
-                title=title,
-                params={"libraries": libraries, "reprobe": bool(reprobe)},
+                title=title[:300],
+                params=params,
                 plan_id=None,
                 paid=False,
                 requires_storage=True,
                 budget=None,
             )
-            for seq, key in enumerate(libraries):
-                conn.execute(
-                    "INSERT INTO job_items(job_id, seq, label, library_key, source_kind, status) "
-                    "VALUES (?, ?, ?, ?, 'library', 'pending')",
-                    (job_id, seq, key, key),
-                )
-            conn.execute("UPDATE jobs SET total_items = ? WHERE id = ?", (len(libraries), job_id))
+            if scope is not None and scoped_items:
+                for seq, (item_key, label) in enumerate(scoped_items):
+                    conn.execute(
+                        "INSERT INTO job_items(job_id, seq, label, library_key, item_key, "
+                        "source_kind, status) VALUES (?, ?, ?, ?, ?, 'library', 'pending')",
+                        (job_id, seq, label[:500], libraries[0], item_key),
+                    )
+                total_items = len(scoped_items)
+            else:
+                for seq, key in enumerate(libraries):
+                    conn.execute(
+                        "INSERT INTO job_items(job_id, seq, label, library_key, source_kind, "
+                        "status) VALUES (?, ?, ?, ?, 'library', 'pending')",
+                        (job_id, seq, key, key),
+                    )
+                total_items = len(libraries)
+            conn.execute("UPDATE jobs SET total_items = ? WHERE id = ?", (total_items, job_id))
             self._event(conn, job_id, "info", f"Job created: {title}")
         return CreatedJob(job_id, True)
 
@@ -384,19 +478,35 @@ class JobStore:
                 raise JobError("OpenAI API key is not configured on the server")
 
             entries = body["entries"]
+            if kind not in _RUNNABLE:
+                raise JobError(f"Unknown plan kind {kind}", status_code=400)
+            runnable = _RUNNABLE[kind]
             if kind == "extract":
                 which = "PT-BR" if body.get("language") == "pt-BR" else "English"
                 title = (
                     f"Extract embedded {which} subtitles "
                     f"({body['totals']['would_extract']} track(s))"
                 )
-                runnable = {ExtractionStatus.WOULD_EXTRACT}
             elif kind == "batch_translate":
                 title = f"Batch translation ({body['totals']['eligible']} file(s))"
-                runnable = {ScanStatus.TRANSLATE}
+            elif kind == "timing_adjust":
+                title = f"Adjust timing: {body['subtitle']['filename']} ({body['offset_text']})"
+            elif kind == "subtitle_restore":
+                title = f"Restore subtitle: {body['subtitle']['filename']}"
+            elif kind == "provider_search":
+                title = (
+                    f"OpenSubtitles search ({body['totals']['search']} item(s), "
+                    f"{body.get('language_label') or body.get('language')})"
+                )
+            elif kind == "provider_download":
+                count = body["totals"]["download"]
+                title = (
+                    f"OpenSubtitles download: {entries[0]['label']}"
+                    if len(entries) == 1
+                    else f"OpenSubtitles download ({count} file(s))"
+                )
             else:
                 title = f"Translate {entries[0]['label']}"
-                runnable = {ScanStatus.TRANSLATE}
 
             requires_storage = any(
                 e.get("source_kind", "library") == "library" or e.get("output_mode") == "alongside"
@@ -419,6 +529,8 @@ class JobStore:
                         if body.get("override")
                         else None
                     ),
+                    "scope": body.get("scope"),
+                    "job": body.get("job_params"),
                 },
                 plan_id=plan["id"],
                 paid=paid,
@@ -429,6 +541,7 @@ class JobStore:
             for entry in entries:
                 status = ITEM_PENDING if entry["status"] in runnable else ITEM_SKIPPED
                 total += status == ITEM_PENDING
+                track = entry.get("track") or entry.get("provider")
                 conn.execute(
                     "INSERT INTO job_items(job_id, seq, label, library_key, item_key, source_kind, "
                     "source_path, source_sha256, video_path, track_json, output_path, output_mode, "
@@ -444,7 +557,7 @@ class JobStore:
                         entry.get("source_path"),
                         entry.get("source_sha256"),
                         entry.get("video_path"),
-                        json.dumps(entry["track"]) if entry.get("track") else None,
+                        json.dumps(track) if track else None,
                         entry.get("output_path"),
                         entry.get("output_mode", "alongside"),
                         status,
@@ -539,6 +652,17 @@ class JobStore:
             updates.setdefault("finished_at", now)
             updates["control"] = None
             conn.execute("DELETE FROM active_destinations WHERE job_id = ?", (job_id,))
+            # A timing/restore operation that never reached the replacement step left
+            # the subtitle untouched; one stopped while publishing needs a manual check.
+            conn.execute(
+                "UPDATE subtitle_operations SET status = CASE WHEN status = 'publishing' "
+                "THEN 'recovery_needed' ELSE 'cancelled' END, updated_at = ?, finished_at = ?, "
+                "message = CASE WHEN status = 'publishing' THEN 'Stopped while replacing the "
+                "subtitle; compare the current file with the backup before acting' ELSE "
+                "'Stopped before the subtitle was changed' END WHERE job_id = ? AND status IN "
+                "('pending','backing_up','publishing')",
+                (now, now, job_id),
+            )
         assignments = ", ".join(f"{key} = ?" for key in updates)
         cursor = conn.execute(
             f"UPDATE jobs SET {assignments} WHERE id = ? AND status = ?",
@@ -614,10 +738,7 @@ class JobStore:
                 )
             if row["needs_uncertain_ack"] and not acknowledge_uncertain:
                 raise JobError(
-                    f"{row['uncertain_requests']} OpenAI request(s) may have completed (and been "
-                    "billed) without a recorded result. Resuming may repeat that work. "
-                    "Confirm acknowledgment to continue.",
-                    status_code=409,
+                    uncertain_message(row["type"], row["uncertain_requests"]), status_code=409
                 )
             item_statuses = ["interrupted", "running", "pending"]
             if retry:
@@ -667,7 +788,9 @@ class JobStore:
                     conn,
                     job_id,
                     "warning",
-                    "User acknowledged possible repeated paid work before resuming",
+                    "User acknowledged possible repeated download authorizations before resuming"
+                    if row["type"] in QUOTA_TYPES
+                    else "User acknowledged possible repeated paid work before resuming",
                 )
             self._event(conn, job_id, "info", "Resume requested (explicit user action)")
 
@@ -825,6 +948,19 @@ class JobStore:
                     ),
                 )
             conn.execute("DELETE FROM inflight_requests")
+            # Download authorizations in flight may have consumed allowance.
+            lost = conn.execute(
+                "SELECT job_id, COUNT(*) AS n FROM provider_downloads WHERE status = "
+                "'authorizing' AND job_id IS NOT NULL GROUP BY job_id"
+            ).fetchall()
+            conn.execute(
+                "UPDATE provider_downloads SET status = 'uncertain', updated_at = ?, message = "
+                "'Authorization was in progress when the application stopped' WHERE status = "
+                "'authorizing'",
+                (_now(),),
+            )
+            for row in lost:
+                per_job[row["job_id"]] = per_job.get(row["job_id"], 0) + row["n"]
             running = conn.execute("SELECT id FROM jobs WHERE status = 'running'").fetchall()
             for row in running:
                 job_id = row["id"]
@@ -850,11 +986,17 @@ class JobStore:
                     "needs_uncertain_ack = 1 WHERE id = ?",
                     (count, job_id),
                 )
+                job_type = conn.execute("SELECT type FROM jobs WHERE id = ?", (job_id,)).fetchone()
+                quota = job_type is not None and job_type["type"] in QUOTA_TYPES
                 self._event(
                     conn,
                     job_id,
                     "warning",
-                    f"{count} OpenAI request(s) were in flight when the application stopped. "
+                    f"{count} OpenSubtitles download authorization(s) were in progress when the "
+                    "application stopped. They may have used download allowance; no link was "
+                    "recorded. Resuming requires explicit acknowledgment."
+                    if quota
+                    else f"{count} OpenAI request(s) were in flight when the application stopped. "
                     "They may have completed and been billed; their results were not recorded. "
                     "Resuming requires explicit acknowledgment.",
                 )

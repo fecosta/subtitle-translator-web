@@ -84,6 +84,33 @@ class ScanFailed(Exception):
     pass
 
 
+UNKNOWN_SEASON = "unknown"
+
+
+def parse_season(value: Any) -> int | str | None:
+    """A season filter value: ``None`` (all), an int (0 = specials) or ``"unknown"``."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value < 0:
+            raise ValueError("Season must be zero or positive")
+        return value
+    text = str(value).strip().lower()
+    if text == UNKNOWN_SEASON:
+        return UNKNOWN_SEASON
+    if text.isdigit() and len(text) <= 4:
+        return int(text)
+    raise ValueError("Season must be a number or 'unknown'")
+
+
+def season_label(season: int | None) -> str:
+    if season is None:
+        return "Unknown season"
+    if season == 0:
+        return "Specials"
+    return f"Season {season}"
+
+
 class Inventory:
     def __init__(
         self,
@@ -496,30 +523,45 @@ class Inventory:
             updated = len(changes)
         return updated
 
-    def refresh_item(self, library_key: str, item_key: str) -> None:
-        """Re-evaluate one item after the app wrote a subtitle next to it."""
+    def refresh_item(
+        self, library_key: str, item_key: str, *, probe: bool = False, reprobe: bool = False
+    ) -> bool:
+        """Re-evaluate one item after the app wrote a subtitle next to it.
+
+        With ``probe`` the item's videos are inspected (scoped coverage
+        discovery). Returns False when the item could not be refreshed.
+        """
         try:
             root = self.config.root(library_key)
             rel_dir, _, stem = item_key.rpartition("/")
             directory = safe_join(root.path, rel_dir) if rel_dir else root.path
             state = read_directory(directory)
         except (KeyError, OSError, PathRejected):
-            return
+            return False
         if stem not in state.videos:
-            return
-        item, _ = self._build_item(root, state, stem, probe=False, reprobe=False)
+            return False
+        item, _ = self._build_item(root, state, stem, probe=probe, reprobe=reprobe)
         with self.db.transaction() as conn:
             row = conn.execute(
                 "SELECT scan_id FROM media_items WHERE library_key = ? AND item_key = ?",
                 (library_key, item_key),
             ).fetchone()
             if row is None:
-                return
+                return False
             conn.execute(
                 "DELETE FROM media_items WHERE library_key = ? AND item_key = ?",
                 (library_key, item_key),
             )
             _insert_item(conn, library_key, item, row["scan_id"], time.time())
+        return True
+
+    def item_by_key(self, library_key: str, item_key: str) -> dict[str, Any] | None:
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM media_items WHERE library_key = ? AND item_key = ?",
+                (library_key, item_key),
+            ).fetchone()
+        return item_detail(row) if row else None
 
     # ------------------------------------------------------------------ query
     def _filters(self, params: dict[str, Any]) -> tuple[str, list[Any]]:
@@ -577,10 +619,70 @@ class Inventory:
         if params.get("show"):
             clauses.append("show_name = ?")
             args.append(params["show"])
-        if params.get("season") is not None:
+        season = parse_season(params.get("season"))
+        if season == UNKNOWN_SEASON:
+            clauses.append("season IS NULL")
+        elif season is not None:
             clauses.append("season = ?")
-            args.append(int(params["season"]))
+            args.append(season)
+        if params.get("provider_match"):
+            # Items with a known, current provider download recommendation.
+            clauses.append(
+                "EXISTS (SELECT 1 FROM provider_searches p WHERE p.library_key = "
+                "media_items.library_key AND p.item_key = media_items.item_key AND "
+                "p.language = ? AND p.status = 'ok' AND p.recommended_file_id IS NOT NULL "
+                "AND p.expires_at > ?)"
+            )
+            args += [DEFAULT_TARGET_LANG, time.time()]
         return " AND ".join(clauses), args
+
+    def seasons(self, library_key: str, show: str | None) -> list[dict[str, Any]]:
+        """Seasons present in the inventory (optionally for one show), unknown last."""
+        clauses = ["library_key = ?"]
+        args: list[Any] = [library_key]
+        if show:
+            clauses.append("show_name = ?")
+            args.append(show)
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT season, COUNT(*) AS episodes, SUM(coverage_status = ?) AS pt_br "
+                f"FROM media_items WHERE {' AND '.join(clauses)} GROUP BY season "
+                "ORDER BY season IS NULL, season",
+                [Effective.PT_BR, *args],
+            ).fetchall()
+        return [
+            {
+                "season": row["season"],
+                "key": UNKNOWN_SEASON if row["season"] is None else str(row["season"]),
+                "label": season_label(row["season"]),
+                "episodes": row["episodes"],
+                "pt_br": row["pt_br"] or 0,
+            }
+            for row in rows
+        ]
+
+    def scope_mismatches(
+        self, library_key: str, item_ids: list[int], show: str | None, season: Any
+    ) -> list[int]:
+        """Ids among ``item_ids`` that are missing or outside the given show/season."""
+        wanted = parse_season(season)
+        rows = {row["id"]: row for row in self.get_rows(library_key, item_ids)}
+        outside: list[int] = []
+        for item_id in item_ids:
+            row = rows.get(item_id)
+            if row is None:
+                outside.append(item_id)
+                continue
+            if (
+                show
+                and row["show_name"] != show
+                or wanted == UNKNOWN_SEASON
+                and row["season"] is not None
+                or isinstance(wanted, int)
+                and row["season"] != wanted
+            ):
+                outside.append(item_id)
+        return outside
 
     def list_items(self, params: dict[str, Any]) -> dict[str, Any]:
         where, args = self._filters(params)
@@ -910,6 +1012,7 @@ def item_summary(row: Any) -> dict[str, Any]:
     return {
         "id": row["id"],
         "library": row["library_key"],
+        "item_key": row["item_key"],
         "kind": row["kind"],
         "display_name": row["display_name"],
         "title": row["title"],

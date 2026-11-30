@@ -65,6 +65,10 @@ class RunnerDeps:
     journal: TempJournal
     openai_factory: OpenAIFactory
     stop_event: threading.Event
+    db: Any = None
+    ops: Any = None
+    backups: Any = None
+    provider: Any = None
 
 
 class JobContext:
@@ -167,6 +171,9 @@ def _finish(
 
 
 def run_job(deps: RunnerDeps, job: dict[str, Any]) -> None:
+    from .provider_jobs import JobInterrupt, run_provider_download, run_provider_search
+    from .subtitle_jobs import run_subtitle_change
+
     ctx = JobContext(deps, job)
     runner = {
         "library_scan": run_scan,
@@ -174,6 +181,10 @@ def run_job(deps: RunnerDeps, job: dict[str, Any]) -> None:
         "extract": run_extraction,
         "translate": run_translation,
         "batch_translate": run_translation,
+        "timing_adjust": run_subtitle_change,
+        "subtitle_restore": run_subtitle_change,
+        "provider_search": run_provider_search,
+        "provider_download": run_provider_download,
     }.get(job["type"])
     if runner is None:
         _finish(ctx, error=f"Unknown job type {job['type']}")
@@ -182,6 +193,9 @@ def run_job(deps: RunnerDeps, job: dict[str, Any]) -> None:
         runner(ctx)
     except JobStop as stop:
         _finish(ctx, stop=stop)
+    except JobInterrupt as exc:
+        ctx.log("warning", str(exc))
+        _finish(ctx, interrupted=str(exc))
     except StorageUnavailable as exc:
         ctx.log("error", f"Media storage unavailable: {safe_error(exc)}")
         _finish(
@@ -206,6 +220,9 @@ def run_scan(ctx: JobContext) -> None:
     deps = ctx.deps
     probe = ctx.job["type"] == "coverage_scan"
     reprobe = bool(ctx.job["params"].get("reprobe"))
+    if probe and ctx.job["params"].get("scope"):
+        _run_scoped_discovery(ctx, reprobe=reprobe)
+        return
     items = deps.store.pending_items(ctx.job_id)
     for index, item in enumerate(items):
         ctx.check_control()
@@ -258,6 +275,42 @@ def run_scan(ctx: JobContext) -> None:
             f"probed, {summary['errors']} problems",
         )
         ctx.progress(force=True, processed_items=index + 1)
+
+
+def _run_scoped_discovery(ctx: JobContext, *, reprobe: bool) -> None:
+    """Coverage discovery limited to the approved items (one job item per media item)."""
+    deps = ctx.deps
+    items = deps.store.pending_items(ctx.job_id)
+    total = ctx.job["total_items"]
+    done_before = total - len(items)
+    ctx.log("info", f"Inspecting embedded subtitles of {len(items)} item(s) in scope")
+    for offset, item in enumerate(items):
+        ctx.check_control()
+        deps.storage.require_ok()
+        deps.store.update_item(item["id"], status=js.ITEM_RUNNING, started_at=time.time())
+        ctx.progress(current_item=item["label"], processed_items=done_before + offset)
+        ok = deps.inventory.refresh_item(
+            item["library_key"], item["item_key"], probe=True, reprobe=reprobe
+        )
+        if not ok:
+            status = deps.storage.check(force=True)
+            if not status.ok:
+                raise StorageUnavailable(status.message)
+            deps.store.update_item(
+                item["id"],
+                status=js.ITEM_SKIPPED,
+                reason="Item is no longer present; rescan the library",
+                finished_at=time.time(),
+            )
+            continue
+        refreshed = deps.inventory.item_by_key(item["library_key"], item["item_key"])
+        deps.store.update_item(
+            item["id"],
+            status=js.ITEM_DONE,
+            reason=f"Coverage: {refreshed['coverage_status']}" if refreshed else "Inspected",
+            finished_at=time.time(),
+        )
+    ctx.progress(force=True, processed_items=total, current_item=None)
 
 
 # ---------------------------------------------------------------------------
