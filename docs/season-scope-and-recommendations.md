@@ -47,7 +47,11 @@ translation, OpenSubtitles search and download) runs on an explicit scope:
 - Plans and job pages show the scope and count (for example *Entire season
   (4) — Parks and Recreation · Season 5*). The plan stays the single source of
   truth after confirmation.
-- **Discover embedded** in the selection bar inspects only the scope, and
+- v1.2 selection bar: it always states what an action will cover (*N items
+  selected*, *all N matching*, *entire Season 5 (N)*), and widening the scope
+  is a separate, explicit button. It is never implied by a checkbox. Changing
+  the show, season, search or any filter clears the selection.
+- **Discover embedded** (selection bar → *More*) inspects only the scope, and
   never the rest of the library. The **Discover embedded** button in the page
   header still scans the whole library.
 
