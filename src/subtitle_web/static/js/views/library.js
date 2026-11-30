@@ -1,11 +1,31 @@
 import { api } from "../api.js";
 import {
-  CATEGORY, CATEGORY_ORDER, actionBadge, badge, callout, categoryBadge, confirmPlan,
+  CATEGORY, CATEGORY_ORDER, PROVIDER_STATE, actionBadge, badge, callout, categoryBadge, confirmPlan,
   coverageBadge, decisionBadge, emptyState, errorBox, freshnessBadge, modelOptions, modelPriceHint,
-  openModal, toast, trackVariantBadges,
+  openModal, recommendationBadge, scopeText, toast, trackVariantBadges,
 } from "../components.js";
 import { $, $all, debounce, fmtDate, fmtInt, html, navigate, on, setHTML } from "../dom.js";
 import { icon } from "../icons.js";
+import { findSubtitlesDialog, historyDialog, providerBatchDialog, timingDialog } from "./subtitle_tools.js";
+
+// Filters survive navigation to job and plan pages within the browser session.
+const STORAGE_KEY = "library.filters";
+
+function savedQuery() {
+  try {
+    return sessionStorage.getItem(STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function saveQuery(query) {
+  try {
+    sessionStorage.setItem(STORAGE_KEY, query);
+  } catch {
+    // Storage unavailable (private mode): the URL still carries the filters.
+  }
+}
 
 // [URL/state key, API filter, label, hint]. Coverage filters use effective coverage
 // (external subtitles and embedded tracks); "External" chips use the CLI categories.
@@ -22,6 +42,7 @@ const QUICK_FILTERS = [
   ["discovery_incomplete", "discovery_incomplete", "Discovery incomplete", "Embedded subtitles not inspected yet, or inspection failed"],
   ["ambiguous", "ambiguous", "Ambiguous", "External subtitles match more than one video"],
   ["probe_error", "probe_error", "Probe errors", "Embedded subtitle inspection failed"],
+  ["provider_match", "provider_match", "OpenSubtitles match", "A recommended OpenSubtitles PT-BR result is known (searched, not expired)"],
 ];
 
 function stateFromParams(params, libraries, settings) {
@@ -32,6 +53,7 @@ function stateFromParams(params, libraries, settings) {
     categories: params.getAll("cat"),
     ...Object.fromEntries(QUICK_FILTERS.map(([key]) => [key, params.get(key) === "1"])),
     show: params.get("show") || "",
+    season: params.get("season") || "",
     sort: params.get("sort") || (libraries.find((l) => l.key === lib)?.kind === "tv" ? "episode" : "title"),
     order: params.get("order") || "asc",
     page: Number(params.get("page") || 1),
@@ -52,6 +74,7 @@ function apiFilters(state) {
     category: state.categories,
     ...quickFilterValues(state),
     show: state.show || undefined,
+    season: state.season || undefined,
   };
 }
 
@@ -61,6 +84,7 @@ function filterBody(state) {
     categories: state.categories.length ? state.categories : null,
     ...quickFilterValues(state),
     show: state.show || null,
+    season: state.season || null,
   };
 }
 
@@ -71,16 +95,24 @@ function syncUrl(state) {
   state.categories.forEach((c) => q.append("cat", c));
   for (const [key] of QUICK_FILTERS) if (state[key]) q.set(key, "1");
   if (state.show) q.set("show", state.show);
+  if (state.season) q.set("season", state.season);
   q.set("sort", state.sort);
   if (state.order !== "asc") q.set("order", state.order);
   if (state.page > 1) q.set("page", state.page);
   history.replaceState(null, "", `#/library?${q}`);
+  saveQuery(q.toString());
+}
+
+function seasonName(key) {
+  if (key === "unknown") return "Unknown season";
+  if (key === "0") return "Specials";
+  return `Season ${key}`;
 }
 
 function itemName(item) {
   if (item.kind === "episode") {
     return html`<div class="cell-title">${item.episode_code ? html`<span class="ep">${item.episode_code}</span>` : ""}
-      ${item.display_name}</div><div class="muted small">${item.show_name}${item.season !== null ? ` · Season ${item.season}` : ""}</div>`;
+      ${item.display_name}</div><div class="muted small">${item.show_name} · ${item.season === null ? "Unknown season" : item.season === 0 ? "Specials" : `Season ${item.season}`}</div>`;
   }
   return html`<div class="cell-title">${item.title}</div>
     <div class="muted small truncate" title="${item.rel_path}">${item.display_name}</div>`;
@@ -104,7 +136,8 @@ function rows(items, state) {
       <div>${item.external_tags.length ? item.external_tags.map((t) => html`<code class="tag">${t}</code>`) : ""}</div></td>
     <td class="small" data-label="Embedded">${embeddedLanguages(item)}
       ${item.probe_status === "error" ? badge("probe error", "danger") : ""}</td>
-    <td data-label="Next action">${actionBadge(item.coverage_action)}</td>
+    <td data-label="Recommended" data-recommendation="${item.recommendation?.code || ""}">${recommendationBadge(item.recommendation, { short: true })}
+      ${item.recommendation?.code === "none" ? "" : html`<div class="small muted">${actionBadge(item.coverage_action)}</div>`}</td>
     <td data-label="Translation">${decisionBadge(item.translate_status)}</td>
   </tr>`);
 }
@@ -116,6 +149,7 @@ function exportHref(state, fmt) {
   f.category.forEach((c) => q.append("category", c));
   for (const [, key] of QUICK_FILTERS) if (f[key]) q.set(key, "true");
   if (f.show) q.set("show", f.show);
+  if (f.season) q.set("season", f.season);
   return `/api/library/export?${q}`;
 }
 
@@ -209,10 +243,14 @@ function detailBody(item) {
       <span class="muted small">External: ${categoryBadge(item.category)}</span>
       <span class="muted small">Updated ${fmtDate(item.updated_at)}</span></div>
     ${coverageSection(item)}
+    ${item.recommendation ? html`<section class="recommendation" data-item-recommendation>
+      <p><strong>Recommended:</strong> ${recommendationBadge(item.recommendation)} <span class="small">${item.recommendation.detail}</span></p>
+      <p class="muted small">${PROVIDER_STATE[item.recommendation.provider] || ""}. Recommendations are advisory: nothing runs
+        until you review and confirm a plan.</p></section>` : ""}
     <dl class="kv">
       <dt>Folder</dt><dd><code>${item.rel_dir || "(library root)"}</code></dd>
       <dt>Video files</dt><dd>${item.video_files.map((v) => html`<code class="block">${v}</code>`)}</dd>
-      ${item.kind === "episode" ? html`<dt>Episode</dt><dd>${item.show_name} · ${item.episode_code || "no episode code"}</dd>` : ""}
+      ${item.kind === "episode" ? html`<dt>Episode</dt><dd>${item.show_name} · ${item.season_label || ""} · ${item.episode_code || "no episode code"}</dd>` : ""}
       <dt>Translation</dt><dd>${decisionBadge(item.translate_status)} ${item.translate_reason}</dd>
       <dt>Extraction</dt><dd>${decisionBadge(item.extract_status)} ${item.extract_reason}</dd>
     </dl>
@@ -227,13 +265,16 @@ function detailBody(item) {
         <td>${s.attributes.length ? s.attributes.map((a) => badge(a, "warning")) : "—"}</td>
         <td class="small">${s.is_brazilian_portuguese ? "PT-BR" : s.is_generic_portuguese ? "Generic PT" : s.is_english ? "English" : s.is_unlabeled ? "Unlabeled" : "Other"}
           ${s.is_specialized_variant ? html` <span class="muted">(specialized, not full coverage)</span>` : ""}</td>
-        <td><button class="btn btn-xs" data-translate-file="${s.filename}">Translate…</button></td>
+        <td class="actions-cell"><button class="btn btn-xs" data-translate-file="${s.filename}">Translate…</button>
+          ${s.filename.toLowerCase().endsWith(".srt") ? html`<button class="btn btn-xs" data-timing-file="${s.filename}" title="Shift every timestamp by a constant offset (preview first)">${icon("clock", { size: 14 })} Adjust timing…</button>` : ""}</td>
       </tr>`)}</tbody></table></div>` : html`<p class="muted">No external subtitles are associated with this video.</p>`}
+    ${item.backups ? html`<p class="small"><button class="link-button link-inline" data-history>${fmtInt(item.backups)} backup(s) and timing history…</button></p>` : ""}
     <h3 class="subhead">Embedded subtitles</h3>
     ${trackTable(item)}
     ${blocked && item.coverage.blocker ? callout("info", html`Translation is not offered: ${item.coverage.blocker.reason}.
       To retranslate anyway, use <strong>Translate…</strong> on an English subtitle and confirm the override explicitly.`) : ""}
     <div class="form-actions">
+      <button class="btn" data-find-subtitles title="Search OpenSubtitles (free) and choose a subtitle to download">${icon("search")} Find subtitles…</button>
       <button class="btn" data-plan-extract-ptbr ${defaultPtbr ? "" : "disabled"}
         title="${defaultPtbr ? "Write the embedded Brazilian Portuguese track as a .pt-BR.srt file (no OpenAI calls)" : "No standard embedded PT-BR text track to extract by default; pick a track above"}">${icon("extract")} Extract PT-BR</button>
       <button class="btn" data-plan-extract ${item.extract_status === "ELIGIBLE" ? "" : "disabled"}>${icon("extract")} Extract English</button>
@@ -309,8 +350,17 @@ export async function libraryView(root, params, ctx) {
     setHTML(root, emptyState("No libraries configured", "Set ST_MOVIES_ROOT / ST_TV_ROOT on the server."));
     return () => {};
   }
+  // Coming back to the library (from a job or plan) restores the last filters.
+  if (![...params.keys()].length) {
+    const saved = savedQuery();
+    if (saved) {
+      const restored = new URLSearchParams(saved);
+      if (libraries.some((l) => l.key === restored.get("lib"))) params = restored;
+    }
+  }
   const state = stateFromParams(params, libraries, settings);
   let shows = [];
+  let seasons = [];
   let listing = null;
   let controller = null;
   const library = () => libraries.find((l) => l.key === state.lib) || libraries[0];
@@ -337,6 +387,7 @@ export async function libraryView(root, params, ctx) {
       </select>
       <button class="btn btn-ghost btn-icon" data-order aria-label="Toggle sort order" title="Toggle sort order">${state.order === "asc" ? "↑" : "↓"}</button>
       <select data-show aria-label="Show" ${library().kind === "tv" ? "" : "hidden"}><option value="">All shows</option></select>
+      <select data-season aria-label="Season" ${library().kind === "tv" ? "" : "hidden"}><option value="">All seasons</option></select>
       <div class="chips" role="group" aria-label="Quick filters">${QUICK_FILTERS.map(([k, , l, hint]) => html`<button class="chip"
         data-quick="${k}" title="${hint}" aria-pressed="${String(state[k])}">${l}</button>`)}</div>
       <div class="chips" role="group" aria-label="External subtitle category filter"><span class="muted small chip-label">External files:</span>
@@ -366,16 +417,39 @@ export async function libraryView(root, params, ctx) {
     for (const a of $all("[data-export]", root)) a.href = exportHref(state, a.dataset.export);
   };
 
+  const filtersActive = () => Boolean(state.q || state.categories.length || QUICK_FILTERS.some(([k]) => state[k]));
+  const seasonInfo = () => seasons.find((s) => s.key === state.season);
+  // "season" = the whole show/season regardless of other filters.
+  const scopeKind = () => (state.wholeSeason ? "season" : state.allMatching ? "all_matching" : "selection");
+
   const renderSelection = () => {
-    const count = state.allMatching ? listing?.total || 0 : state.selected.size;
+    const season = seasonInfo();
+    const count = state.wholeSeason ? season?.episodes || 0 : state.allMatching ? listing?.total || 0 : state.selected.size;
     selectionBar.hidden = count === 0 && !(listing && listing.total);
-    setHTML(selectionBar, html`<span><strong>${fmtInt(count)}</strong> selected</span>
-      ${listing && listing.total ? html`<button class="btn btn-xs btn-ghost" data-select-all>${state.allMatching ? "Select page items only" : `Select all ${fmtInt(listing.total)} matching`}</button>` : ""}
+    const where = [state.show, state.season ? seasonName(state.season) : ""].filter(Boolean).join(" · ");
+    const what = state.wholeSeason ? "in the entire season" : state.allMatching
+      ? (filtersActive() || where ? "matching the filters" : "in the entire library")
+      : "selected";
+    setHTML(selectionBar, html`<span data-scope-summary><strong>${fmtInt(count)}</strong> ${count === 1 ? "item" : "items"} ${what}${where ? html` · <strong>${where}</strong>` : ""}</span>
+      ${listing && listing.total ? html`<button class="btn btn-xs btn-ghost" data-select-all>${state.allMatching ? "Select individual items" : `Select all ${fmtInt(listing.total)} matching`}</button>` : ""}
+      ${state.show && state.season && season ? html`<button class="btn btn-xs btn-ghost" data-whole-season aria-pressed="${String(state.wholeSeason)}"
+        title="Every episode of this season, ignoring the other filters">${state.wholeSeason ? "Use filters again" : `Entire ${seasonName(state.season)} (${fmtInt(season.episodes)})`}</button>` : ""}
       ${count ? html`<button class="btn btn-xs btn-ghost" data-clear>Clear</button>
         <span class="spacer"></span>
+        <button class="btn btn-sm" data-bulk-find title="Search OpenSubtitles (no downloads, no allowance used)">${icon("search")} Find subtitles</button>
+        <button class="btn btn-sm" data-bulk-download title="Plan downloads from stored search results (uses allowance after confirmation)">${icon("download")} Download subtitles</button>
+        <button class="btn btn-sm" data-bulk-discover title="Inspect embedded subtitles of this scope only">${icon("search")} Discover embedded</button>
         <button class="btn btn-sm" data-bulk-extract-ptbr title="Extract embedded Brazilian Portuguese tracks (no OpenAI calls)">${icon("extract")} Extract PT-BR</button>
         <button class="btn btn-sm" data-bulk-extract>${icon("extract")} Extract English</button>
         <button class="btn btn-sm btn-primary" data-bulk-translate>${icon("translate")} Plan translation</button>` : ""}`);
+  };
+
+  // Any filter change invalidates the selection: ids chosen under other filters
+  // must never be carried into a batch operation unnoticed.
+  const resetSelection = () => {
+    state.selected.clear();
+    state.allMatching = false;
+    state.wholeSeason = false;
   };
 
   const load = async () => {
@@ -399,7 +473,7 @@ export async function libraryView(root, params, ctx) {
       setHTML(table, html`<div class="table-wrap"><table class="table stack">
         <thead><tr><th class="col-check"><input type="checkbox" data-select-page aria-label="Select page"></th>
           <th>${library().kind === "tv" ? "Episode" : "Movie"}</th><th>PT-BR coverage</th><th>External</th><th>Embedded</th>
-          <th>Next action</th><th>Translation</th></tr></thead>
+          <th>Recommended</th><th>Translation</th></tr></thead>
         <tbody>${rows(listing.items, state)}</tbody></table></div>`);
     }
     setHTML(pages, listing.pages > 1 ? html`<button class="btn btn-sm" data-page="${state.page - 1}" ${state.page <= 1 ? "disabled" : ""}>Previous</button>
@@ -416,16 +490,47 @@ export async function libraryView(root, params, ctx) {
       return;
     }
     shows = await api.get("/api/library/shows", { library: state.lib });
+    if (state.show && !shows.some((s) => s.show_name === state.show)) state.show = "";
     select.hidden = false;
     setHTML(select, html`<option value="">All shows</option>${shows.map((s) => html`<option value="${s.show_name}"
       ${s.show_name === state.show ? "selected" : ""}>${s.show_name} (${s.episodes})</option>`)}`);
   };
 
-  const selectionPayload = () => {
-    if (state.allMatching) {
-      return { label: `${fmtInt(listing.total)} matching items`, body: { all_matching: filterBody(state) } };
+  // Season options come from the inventory of the selected show (or of all shows).
+  const loadSeasons = async () => {
+    const select = $("[data-season]", root);
+    if (library().kind !== "tv") {
+      select.hidden = true;
+      state.season = "";
+      return;
     }
-    return { label: `${fmtInt(state.selected.size)} selected items`, body: { item_ids: [...state.selected] } };
+    seasons = await api.get("/api/library/seasons", { library: state.lib, show: state.show || undefined });
+    if (state.season && !seasons.some((s) => s.key === state.season)) state.season = "";
+    select.hidden = false;
+    setHTML(select, html`<option value="">All seasons</option>${seasons.map((s) => html`<option value="${s.key}"
+      ${s.key === state.season ? "selected" : ""}>${s.label} (${s.episodes})</option>`)}`);
+  };
+
+  const selectionPayload = () => {
+    const scope = {
+      kind: scopeKind(),
+      show: state.show || null,
+      season: state.season || null,
+    };
+    if (state.wholeSeason) {
+      const count = seasonInfo()?.episodes ?? null;
+      const label = scopeText({ ...scope, count, season_label: seasonName(state.season) });
+      return { label, body: { scope: { ...scope, count } } };
+    }
+    if (state.allMatching) {
+      const count = listing.total;
+      const label = scopeText({ ...scope, kind: filtersActive() || scope.show || scope.season ? "all_matching" : "library", count,
+        season_label: state.season ? seasonName(state.season) : null });
+      return { label, body: { all_matching: filterBody(state), scope: { ...scope, count } } };
+    }
+    const count = state.selected.size;
+    const label = scopeText({ ...scope, count, season_label: state.season ? seasonName(state.season) : null });
+    return { label, body: { item_ids: [...state.selected], scope: { ...scope, count } } };
   };
 
   const started = (job) => navigate(`/jobs/${job.id}`);
@@ -470,6 +575,18 @@ export async function libraryView(root, params, ctx) {
       modal.close();
       batchTranslateDialog({ library: item.library, selection: { label: "1 item", body: { item_ids: [item.id] } }, settings, onStarted: started });
     });
+    on(modal.content, "click", "[data-find-subtitles]", () => {
+      modal.close();
+      findSubtitlesDialog(item, { onStarted: started });
+    });
+    on(modal.content, "click", "[data-timing-file]", (_ev, el) => {
+      modal.close();
+      timingDialog(item, el.dataset.timingFile, { onStarted: started });
+    });
+    on(modal.content, "click", "[data-history]", () => {
+      modal.close();
+      historyDialog(item, { onStarted: started });
+    });
   };
 
   const reload = debounce(() => {
@@ -480,15 +597,24 @@ export async function libraryView(root, params, ctx) {
   const offs = [
     on(root, "input", "[data-search]", (_ev, el) => {
       state.q = el.value.trim();
+      resetSelection();
       reload();
     }),
     on(root, "change", "[data-sort]", (_ev, el) => {
       state.sort = el.value;
       load();
     }),
-    on(root, "change", "[data-show]", (_ev, el) => {
+    on(root, "change", "[data-show]", async (_ev, el) => {
       state.show = el.value;
       state.page = 1;
+      resetSelection();
+      await loadSeasons().catch(() => {});
+      load();
+    }),
+    on(root, "change", "[data-season]", (_ev, el) => {
+      state.season = el.value;
+      state.page = 1;
+      resetSelection();
       load();
     }),
     on(root, "click", "[data-order]", (_ev, el) => {
@@ -501,6 +627,7 @@ export async function libraryView(root, params, ctx) {
       state.categories = state.categories.includes(c) ? state.categories.filter((x) => x !== c) : [...state.categories, c];
       el.setAttribute("aria-pressed", state.categories.includes(c));
       state.page = 1;
+      resetSelection();
       load();
     }),
     on(root, "click", "[data-quick]", (_ev, el) => {
@@ -508,6 +635,7 @@ export async function libraryView(root, params, ctx) {
       state[key] = !state[key];
       el.setAttribute("aria-pressed", state[key]);
       state.page = 1;
+      resetSelection();
       load();
     }),
     on(root, "click", "[data-lib]", (_ev, el) => {
@@ -538,11 +666,17 @@ export async function libraryView(root, params, ctx) {
     }),
     on(root, "click", "[data-select-all]", () => {
       state.allMatching = !state.allMatching;
+      state.wholeSeason = false;
+      load();
+    }),
+    on(root, "click", "[data-whole-season]", () => {
+      state.wholeSeason = !state.wholeSeason;
+      state.allMatching = false;
+      state.selected.clear();
       load();
     }),
     on(root, "click", "[data-clear]", () => {
-      state.selected.clear();
-      state.allMatching = false;
+      resetSelection();
       load();
     }),
     on(root, "click", "[data-open]", (_ev, el) => openDetail(Number(el.dataset.open))),
@@ -554,6 +688,29 @@ export async function libraryView(root, params, ctx) {
     }),
     on(root, "click", "[data-bulk-extract-ptbr]", () => {
       planExtraction(state.lib, { ...selectionPayload().body, language: "pt-BR" }, started);
+    }),
+    on(root, "click", "[data-bulk-find]", () => {
+      providerBatchDialog({ library: state.lib, selection: selectionPayload(), mode: "search", onStarted: started });
+    }),
+    on(root, "click", "[data-bulk-download]", () => {
+      providerBatchDialog({ library: state.lib, selection: selectionPayload(), mode: "download", onStarted: started });
+    }),
+    on(root, "click", "[data-bulk-discover]", async (_ev, el) => {
+      const selection = selectionPayload();
+      if (!confirm(`Inspect embedded subtitles for: ${selection.label}? This reads the videos (read-only).`)) return;
+      el.disabled = true;
+      try {
+        const body = { kind: "coverage", libraries: [state.lib], scope: selection.body.scope };
+        if (selection.body.item_ids) body.item_ids = selection.body.item_ids;
+        if (selection.body.all_matching) body.all_matching = selection.body.all_matching;
+        const result = await api.post("/api/scans", body);
+        toast(result.created ? `Discovery job #${result.job_id} queued` : `A scan is already running (job #${result.job_id})`, "success");
+        navigate(`/jobs/${result.job_id}`);
+      } catch (error) {
+        toast(error.message, "danger");
+      } finally {
+        el.disabled = false;
+      }
     }),
     on(root, "click", "[data-scan]", async (_ev, el) => {
       el.disabled = true;
@@ -570,6 +727,7 @@ export async function libraryView(root, params, ctx) {
   ];
 
   await loadShows().catch(() => {});
+  await loadSeasons().catch(() => {});
   await load();
   return () => {
     if (controller) controller.abort();

@@ -474,6 +474,7 @@ class ScanBody(BaseModel):
     # Coverage discovery limited to a show/season or to selected items.
     scope: ScopeBody | None = None
     item_ids: list[int] | None = Field(default=None, max_length=20_000)
+    all_matching: FilterParams | None = None
 
 
 @api.post("/scans", status_code=202)
@@ -489,17 +490,13 @@ def start_scan(body: ScanBody, request: Request, response: Response) -> dict[str
     storage = svc.storage.check(force=True)
     if not storage.ok:
         raise HTTPException(409, f"Media storage is unavailable: {storage.message}")
-    if body.scope is not None or body.item_ids is not None:
+    if body.scope is not None or body.item_ids is not None or body.all_matching is not None:
         if body.kind != "coverage" or len(keys) != 1:
             raise HTTPException(400, "Scoped discovery needs kind 'coverage' and one library")
         selection = SelectionBody(
             library=keys[0],
             item_ids=body.item_ids,
-            all_matching=None
-            if body.item_ids is not None
-            else FilterParams(show=body.scope.show, season=body.scope.season)
-            if body.scope
-            else None,
+            all_matching=body.all_matching if body.item_ids is None else None,
             scope=body.scope,
         )
         ids, scope = _selection(svc, selection)
@@ -749,12 +746,18 @@ def list_jobs(
     request: Request,
     status: list[str] | None = Query(default=None),
     type: list[str] | None = Query(default=None),  # noqa: A002
+    category: list[str] | None = Query(default=None),
     page: int = Query(default=1, ge=1, le=100_000),
     page_size: int = Query(default=25, ge=5, le=100),
 ) -> dict[str, Any]:
     svc = services(request)
     statuses = [s for s in (status or []) if s in js.ALL_STATUSES] or None
     types = [t for t in (type or []) if t in js.JOB_TYPES] or None
+    if category:
+        by_category = [t for t in sorted(js.JOB_TYPES) if js.JOB_CATEGORIES.get(t) in category]
+        types = [t for t in types if t in by_category] if types else by_category
+        if not types:
+            return {"jobs": [], "total": 0, "page": page, "page_size": page_size}
     result = svc.store.list(
         statuses=statuses, types=types, limit=page_size, offset=(page - 1) * page_size
     )
@@ -835,6 +838,14 @@ def get_job(job_id: int, request: Request) -> dict[str, Any]:
     items = svc.store.items(job_id)
     view = _job_view(job)
     view["items"] = [_item_view(item, job) for item in items]
+    if job["type"] in js.QUOTA_TYPES:
+        downloads = svc.provider.job_downloads(job_id)
+        view["quota"] = downloads["summary"]
+        for entry in view["items"]:
+            record = downloads["items"].get(entry["id"])
+            if record and entry.get("provider") is not None:
+                entry["provider"]["download_status"] = record["status"]
+                entry["provider"]["download_message"] = record["message"]
     view["item_counts"] = svc.store.item_counts(job_id)
     view["coverage_skips"] = svc.store.coverage_skips(job_id)
     view["events"] = svc.store.events(job_id)

@@ -1,7 +1,7 @@
 import { api } from "../api.js";
 import {
-  COVERAGE, JOB_TYPE, badge, callout, coverageBar, coverageLegend, emptyState, errorBox, freshnessBadge,
-  progressBar, statusBadge, toast,
+  COVERAGE, JOB_TYPE, badge, callout, coverageBar, coverageLegend, emptyState, errorBox, fmtOffset, freshnessBadge,
+  jobCategoryBadge, progressBar, statusBadge, toast,
 } from "../components.js";
 import { fmtDate, fmtInt, fmtRelative, fmtUSD, html, on, setHTML } from "../dom.js";
 import { icon } from "../icons.js";
@@ -19,7 +19,7 @@ export function jobRow(job) {
     </div>
     <div class="job-row-side">${statusBadge(job.status)}
       ${job.paid ? html`<span class="small muted" title="Paid OpenAI work (estimate)">${fmtUSD(job.cost_usd)}</span>`
-        : html`<span class="small muted" title="No OpenAI requests">no cost</span>`}</div>
+        : jobCategoryBadge(job)}</div>
   </a>`;
 }
 
@@ -68,6 +68,45 @@ function libraryCard(lib) {
       <button class="btn btn-sm" data-action="scan" data-lib="${lib.key}" data-kind="coverage">${icon("search")} Discover embedded</button>
       <a class="btn btn-sm btn-ghost" href="#/library?lib=${lib.key}">Open library</a>
     </footer>
+  </section>`;
+}
+
+const DOWNLOAD_TONE = { completed: "success", failed: "danger", skipped: "muted", uncertain: "warning", expired: "warning" };
+const OP_TONE = { completed: "success", failed: "danger", cancelled: "muted", recovery_needed: "warning" };
+
+function providerCard(p) {
+  const counts = p.searches || {};
+  const allowance = p.allowance || {};
+  return html`<section class="card" data-provider-card><header class="card-header"><h2>OpenSubtitles</h2>
+      ${badge(p.configured ? "Configured" : p.enabled ? "Not configured" : "Disabled", p.configured ? "success" : "muted")}</header>
+    ${p.configured ? html`<div class="stat-row tight">
+        <a class="stat link" href="#/library?provider_match=1" title="Items with a recommended PT-BR result (search not expired)"><span>PT-BR matches</span><strong data-stat="provider_match">${fmtInt(counts.match)}</strong></a>
+        <div class="stat"><span>Need a choice</span><strong>${fmtInt(counts.ambiguous)}</strong></div>
+        <div class="stat"><span>No result</span><strong>${fmtInt(counts.none)}</strong></div>
+        <div class="stat"><span>Search failed</span><strong>${fmtInt(counts.error)}</strong></div>
+        <div class="stat"><span>Expired</span><strong>${fmtInt(counts.expired)}</strong></div>
+        <div class="stat"><span>Downloads left</span><strong data-stat="allowance">${allowance.known ? fmtInt(allowance.remaining) : "unknown"}</strong></div>
+      </div>
+      ${p.last_error ? callout("warning", html`Last provider error: ${p.last_error}`) : ""}
+      <h3 class="subhead">Recent downloads</h3>
+      ${p.recent_downloads?.length ? html`<ul class="plain-list small">${p.recent_downloads.map((d) => html`<li>
+          ${badge(d.status, DOWNLOAD_TONE[d.status] || "muted")} <span class="wrap">${d.label}</span>
+          <span class="muted">${d.language}${d.variant ? ` · ${d.variant}` : ""} · ${fmtRelative(d.updated_at)}</span>
+          ${d.job_id ? html` <a href="#/jobs/${d.job_id}">#${d.job_id}</a>` : ""}</li>`)}</ul>`
+        : html`<p class="muted small">No downloads yet.</p>`}`
+      : html`<p class="muted small">Set <code>ST_OPENSUBTITLES_API_KEY</code> (and optionally an account) on the server
+        to search and download subtitles. Coverage and translation work without it.</p>`}
+  </section>`;
+}
+
+function operationsCard(ops) {
+  return html`<section class="card"><header class="card-header"><h2>Subtitle changes</h2>
+      <span class="muted small">timing adjustments and restorations</span></header>
+    ${ops?.length ? html`<ul class="plain-list small">${ops.map((op) => html`<li>
+        ${badge(op.status.replace("_", " "), OP_TONE[op.status] || "info")}
+        ${op.kind === "timing_adjust" ? `Timing ${fmtOffset(op.offset_ms)}` : "Restore"} · <code>${op.filename}</code>
+        <span class="muted">${fmtRelative(op.created_at)}</span>${op.job_id ? html` <a href="#/jobs/${op.job_id}">#${op.job_id}</a>` : ""}</li>`)}</ul>`
+      : html`<p class="muted small">No subtitle files changed yet. Every change keeps a verified backup.</p>`}
   </section>`;
 }
 
@@ -126,6 +165,10 @@ function render(data) {
             <a href="#/jobs/${e.job_id}">#${e.job_id}</a> <span class="muted small">${fmtRelative(e.ts)}</span>
             <div class="small wrap">${e.message}</div></li>`)}</ul>` : html`<p class="muted">No recent errors.</p>`}
       </section>
+    </div>
+    <div class="grid grid-2">
+      ${data.provider ? providerCard(data.provider) : ""}
+      ${operationsCard(data.subtitle_operations)}
     </div>
     <p class="muted small">Version ${data.version} · updated ${fmtDate(Date.now() / 1000)}</p>`;
 }

@@ -1,6 +1,7 @@
 import { api } from "../api.js";
 import {
-  ITEM_STATUS, JOB_TYPE, badge, callout, errorBox, openModal, progressBar, statusBadge, toast,
+  ITEM_STATUS, JOB_CATEGORY, JOB_TYPE, badge, callout, errorBox, jobCategoryBadge, openModal, progressBar, scopeText, statusBadge,
+  toast,
 } from "../components.js";
 import { $, fmtDate, fmtDuration, fmtInt, fmtUSD, html, navigate, on, setHTML } from "../dom.js";
 import { icon } from "../icons.js";
@@ -16,21 +17,27 @@ const FILTERS = {
 const LIVE = new Set(["pending", "running"]);
 
 async function listView(root, params) {
-  const filter = params.get("filter") || "all";
+  const filter = FILTERS[params.get("filter")] ? params.get("filter") : "all";
+  const category = JOB_CATEGORY[params.get("category")] ? params.get("category") : "";
   let page = Number(params.get("page") || 1);
+  const link = (f, c) => `#/jobs?filter=${f}${c ? `&category=${c}` : ""}`;
   let timer = null;
   let stopped = false;
   setHTML(root, html`<div class="page-header"><div><h1>Jobs</h1>
       <p class="muted">Background work keeps running when the browser is closed. Paid jobs never resume automatically.</p></div></div>
-    <nav class="tabs" role="tablist">${Object.keys(FILTERS).map((key) => html`<a role="tab" class="tab" href="#/jobs?filter=${key}"
+    <nav class="tabs" role="tablist">${Object.keys(FILTERS).map((key) => html`<a role="tab" class="tab" href="${link(key, category)}"
       aria-selected="${String(key === filter)}">${key[0].toUpperCase() + key.slice(1)}</a>`)}</nav>
+    <div class="chips chips-bar" role="group" aria-label="Job category"><span class="muted small chip-label">Category:</span>
+      <a class="chip" href="${link(filter, "")}" aria-pressed="${String(!category)}">All</a>
+      ${Object.entries(JOB_CATEGORY).map(([key, meta]) => html`<a class="chip tone-${meta.tone}" href="${link(filter, key)}"
+        data-category="${key}" title="${meta.hint}" aria-pressed="${String(key === category)}">${meta.label}</a>`)}</div>
     <section class="card"><div data-list aria-live="polite"><div class="loading">Loading…</div></div></section>
     <div class="pagination" data-pages></div>`);
   const list = $("[data-list]", root);
   const pages = $("[data-pages]", root);
   const load = async () => {
     try {
-      const result = await api.get("/api/jobs", { status: FILTERS[filter], page, page_size: 25 });
+      const result = await api.get("/api/jobs", { status: FILTERS[filter], category: category || undefined, page, page_size: 25 });
       if (stopped) return;
       setHTML(list, result.jobs.length ? html`<div class="job-list">${result.jobs.map(jobRow)}</div>`
         : html`<p class="muted">No jobs in this view.</p>`);
@@ -76,9 +83,35 @@ function coverageReason(reason) {
 }
 
 export function costKindBadge(job) {
-  return job.paid ? badge("Paid · OpenAI", "warning", "Uses OpenAI API requests (estimated cost)")
-    : badge("No cost", "success", "Local work only: no OpenAI requests");
+  if (job.paid) return badge("Paid · OpenAI", "warning", "Uses OpenAI API requests (estimated cost)");
+  return html`${badge("No cost", "success", "No OpenAI requests")} ${job.category && job.category !== "openai_paid" ? jobCategoryBadge(job) : ""}`;
 }
+
+function providerDetail(provider) {
+  if (!provider) return "";
+  return html`<div class="muted">OpenSubtitles file ${provider.file_id} · ${provider.tier_label || provider.tier || ""}
+    ${provider.release ? ` · ${provider.release}` : ""}</div>
+    ${provider.download_status ? html`<div>${badge(provider.download_status, provider.download_status === "completed" ? "success" : provider.download_status === "uncertain" ? "warning" : "muted")}
+      ${provider.download_message || ""}</div>` : ""}`;
+}
+
+const UNCERTAIN = {
+  provider_download: {
+    title: "Acknowledge uncertain downloads",
+    body: (job) => `${job.uncertain_requests || "Some"} OpenSubtitles download authorization(s) were in flight when the work stopped.
+      They may have been counted against the download allowance without the file being saved. Continuing may use the allowance again.`,
+    ack: "I understand that continuing may use OpenSubtitles download allowance again.",
+    banner: "Uncertain downloads.",
+  },
+  default: {
+    title: "Acknowledge uncertain paid work",
+    body: (job) => `${job.uncertain_requests} OpenAI request(s) may already have been executed and billed, but their results were not
+      recorded. Continuing may send the same work again.`,
+    ack: "I understand the work may be repeated and billed again.",
+    banner: "Uncertain paid work.",
+  },
+};
+const uncertainText = (job) => UNCERTAIN[job.type] || UNCERTAIN.default;
 
 function itemsTable(job) {
   const paid = job.paid;
@@ -89,7 +122,7 @@ function itemsTable(job) {
       <td class="muted">${item.seq + 1}</td>
       <td class="wrap">${item.label}${item.output_name ? html`<div class="muted small">→ <code>${item.output_name}</code></div>` : ""}</td>
       <td>${badge(item.status.replace("_", " "), ITEM_STATUS[item.status] || "muted")}</td>
-      <td class="small wrap">${coverageReason(item.reason)}
+      <td class="small wrap">${coverageReason(item.reason)}${providerDetail(item.provider)}
         ${item.validation ? html`<div class="${item.validation.passed ? "text-success" : "text-danger"}">Validation ${item.validation.passed ? "passed" : "failed"}: ${item.validation.message}</div>` : ""}
         ${item.uncertain_requests ? html`<div class="text-warning">${item.uncertain_requests} uncertain request(s)</div>` : ""}</td>
       ${paid ? html`<td class="num">${fmtInt(item.batches_done)}/${fmtInt(item.batches_total)}</td>
@@ -108,9 +141,9 @@ function detail(job) {
       <h1>#${job.id} ${job.title}</h1>
       <p class="muted">${JOB_TYPE[job.type] || job.type} · attempt ${job.attempt} · ${costKindBadge(job)}</p></div>
       <div class="header-side">${statusBadge(job.status)}${controls(job)}</div></div>
-    ${job.needs_uncertain_ack ? callout("warning", html`<strong>Uncertain paid work.</strong> ${fmtInt(job.uncertain_requests)}
-      OpenAI request(s) were in flight when the application stopped. They may have completed and been billed without the result
-      being recorded. Resuming will ask you to acknowledge that the work may be repeated.`) : ""}
+    ${job.needs_uncertain_ack ? callout("warning", html`<strong>${uncertainText(job).banner}</strong> ${uncertainText(job).body(job)}
+      Resuming will ask you to acknowledge this.`) : ""}
+    ${job.params?.scope ? html`<p class="small" data-job-scope><strong>Scope:</strong> ${scopeText(job.params.scope)}</p>` : ""}
     ${job.error ? callout(job.status === "interrupted" ? "warning" : "danger", job.error) : ""}
     ${job.coverage_skips ? callout("info", html`<strong>${fmtInt(job.coverage_skips)} item(s) not translated</strong>
       because Portuguese subtitles already exist (external or embedded), need review, or could not be ruled out.
@@ -131,7 +164,12 @@ function detail(job) {
           <dt>Finished</dt><dd>${fmtDate(job.finished_at)}</dd>
           <dt>Execution time</dt><dd>${fmtDuration(job.duration_seconds)}</dd>
         </dl></section>
-      <section class="card"><h3>Cost (estimates)</h3>${job.paid ? html`<dl class="kv small">
+      <section class="card"><h3>${job.category === "provider_quota" ? "Provider allowance" : "Cost (estimates)"}</h3>${job.category === "provider_quota"
+        ? html`<p class="small">Each completed or uncertain item may have used one OpenSubtitles download. No OpenAI requests.</p>
+          ${job.quota ? html`<dl class="kv small"><dt>Downloads authorized</dt><dd>${fmtInt(job.quota.authorized)}</dd>
+            <dt>Uncertain</dt><dd>${fmtInt(job.quota.uncertain)}</dd>
+            <dt>Remaining (last reported)</dt><dd>${job.quota.remaining ?? "unknown"}</dd></dl>` : ""}`
+        : job.paid ? html`<dl class="kv small">
           <dt>Input tokens</dt><dd>${fmtInt(job.input_tokens)}</dd>
           <dt>Output tokens</dt><dd>${fmtInt(job.output_tokens)}</dd>
           <dt>Requests</dt><dd>${fmtInt(job.requests)}</dd>
@@ -177,12 +215,12 @@ async function detailView(root, jobId) {
     load();
   };
   const ackDialog = (action) => {
+    const text = uncertainText(job);
     const modal = openModal({
-      title: "Acknowledge uncertain paid work",
-      body: html`${callout("warning", job.needs_uncertain_ack ? `${job.uncertain_requests} OpenAI request(s) may already have been
-        executed and billed, but their results were not recorded. Continuing may send the same work again.` : "Confirm to continue.")}
+      title: text.title,
+      body: html`${callout("warning", job.needs_uncertain_ack ? text.body(job) : "Confirm to continue.")}
         <form data-ack><label class="check"><input type="checkbox" required name="ack">
-          <span>I understand the work may be repeated and billed again.</span></label>
+          <span>${text.ack}</span></label>
           <div class="form-actions"><button type="button" class="btn btn-ghost" data-close>Cancel</button>
           <button class="btn btn-primary" type="submit">${icon("play")} ${action === "retry" ? "Retry" : "Resume"}</button></div></form>`,
     });

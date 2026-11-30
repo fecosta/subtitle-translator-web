@@ -1,11 +1,12 @@
-"""Test-only server: the real application on disposable fixtures with a fake OpenAI.
+"""Test-only server: the real application on disposable fixtures with fake providers.
 
 Used by the browser end-to-end tests and for manual UI review::
 
     uv run python -m tests.devserver /tmp/st-dev 8765
 
-Nothing here is part of the shipped package. It never touches real media and
-never calls OpenAI.
+Nothing here is part of the shipped package. It never touches real media, never
+calls OpenAI and never contacts OpenSubtitles (a local fake answers behind the
+application's real SafeHttp checks).
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import ipaddress
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import subtranslate.coverage as cli_coverage
@@ -21,7 +23,7 @@ import subtranslate.translator as cli_translator
 import uvicorn
 
 from subtitle_web.auth import hash_password
-from subtitle_web.config import AppConfig, LibraryRoot, StorageIdentity
+from subtitle_web.config import AppConfig, LibraryRoot, OpenSubtitlesConfig, StorageIdentity
 from subtitle_web.engine import library as web_library
 from subtitle_web.web.app import create_app
 
@@ -36,6 +38,7 @@ from .helpers import (
     write_srt,
 )
 from .library_fixtures import build_movies, build_tv
+from .provider_fakes import FAKE_KEY, FAKE_PASSWORD, FakeOpenSubtitles, result
 
 PASSWORD = "correct horse battery"
 
@@ -121,10 +124,45 @@ def _patch_prober() -> None:
     cli_translator.time = NoBackoffTime()
 
 
+def with_fake_provider(config: AppConfig) -> AppConfig:
+    """Enable OpenSubtitles with the fake credentials (served by FakeOpenSubtitles)."""
+    return replace(
+        config,
+        opensubtitles=OpenSubtitlesConfig(
+            api_key=FAKE_KEY, username="tester", password=FAKE_PASSWORD, min_request_interval=0.0
+        ),
+    )
+
+
+def parks_results() -> list[dict]:
+    """Fake PT-BR results for the Parks and Recreation season 5 fixture episodes."""
+    return [
+        result(
+            7000 + number * 10,
+            season=5,
+            episode=number,
+            title="Parks and Recreation",
+            year=2012,
+            release=f"Parks.and.Recreation.S05E{number:02d}.720p",
+        )
+        for number in range(1, 5)
+    ]
+
+
 class ServerThread:
-    def __init__(self, config: AppConfig, fake: FakeOpenAI, port: int) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        fake: FakeOpenAI,
+        port: int,
+        provider: FakeOpenSubtitles | None = None,
+    ) -> None:
         _patch_prober()
-        app = create_app(config, openai_factory=lambda _k, _t: fake)
+        app = create_app(
+            config,
+            openai_factory=lambda _k, _t: fake,
+            provider_http=provider.http() if provider else None,
+        )
         self.server = uvicorn.Server(
             uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", workers=1)
         )
@@ -152,8 +190,9 @@ def slow_fake(delay: float = 0.25) -> FakeOpenAI:
 if __name__ == "__main__":
     base = Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/st-dev")
     port = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
-    config = build_environment(base)
-    server = ServerThread(config, slow_fake(), port).start()
+    provider = FakeOpenSubtitles(results=parks_results())
+    config = with_fake_provider(build_environment(base))
+    server = ServerThread(config, slow_fake(), port, provider).start()
     print(f"Dev server on {server.url} (admin / {PASSWORD}); data in {base}", flush=True)
     try:
         while True:

@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import { badge, callout, errorBox, modelOptions, modelPriceHint, toast } from "../components.js";
-import { $, fmtDate, html, on, setHTML } from "../dom.js";
+import { $, fmtDate, fmtInt, html, on, setHTML } from "../dom.js";
 import { icon } from "../icons.js";
 import { applyTheme, currentTheme } from "../theme.js";
 
@@ -18,6 +18,37 @@ function storageBlock(storage) {
         <td>${r.available ? "✓" : html`<span class="text-danger">✗ ${r.error || ""}</span>`}</td>
         <td>${r.readable ? "✓" : "✗"}</td><td>${r.writable ? "✓" : "✗"}</td></tr>`)}</tbody></table></div>
     ${storage.verification_required ? "" : callout("warning", "Storage identity verification is disabled (development mode).")}`;
+}
+
+const AUTH = {
+  ok: ["Authenticated", "success"],
+  failed: ["Authentication failed", "danger"],
+  not_used: ["No account (search only)", "muted"],
+  not_checked: ["Not checked yet", "muted"],
+};
+
+function fmtBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MiB`;
+}
+
+export function providerBlock(p) {
+  const [authLabel, authTone] = AUTH[p.auth] || [p.auth, "muted"];
+  const a = p.allowance;
+  return html`<dl class="kv small">
+      <dt>Status</dt><dd>${badge(p.configured ? "Configured" : p.enabled ? "Not configured" : "Disabled", p.configured ? "success" : "warning")}
+        ${p.api_key_configured ? "" : html` <span class="muted">API key missing (<code>secrets/opensubtitles_api_key</code>)</span>`}</dd>
+      <dt>Account</dt><dd>${badge(authLabel, authTone)}${p.level ? html` <span class="muted">${p.level}${p.vip ? " · VIP" : ""}</span>` : ""}</dd>
+      <dt>Downloads remaining</dt><dd data-allowance>${a.known ? html`<strong>${fmtInt(a.remaining)}</strong>${a.allowed !== null ? ` of ${fmtInt(a.allowed)}` : ""}
+          ${a.reset_time_utc ? html` <span class="muted">· resets ${a.reset_time_utc}</span>` : ""}
+          <div class="muted">as reported ${fmtDate(a.updated_at)}</div>`
+        : html`unknown <span class="muted">(${p.account_configured ? "test the connection to refresh" : "needs an account"})</span>`}</dd>
+      <dt>Last success</dt><dd>${fmtDate(p.last_success_at)}</dd>
+      <dt>Last error</dt><dd>${p.last_error ? html`<span class="text-danger">${p.last_error}</span> <span class="muted">${fmtDate(p.last_error_at)}</span>` : "—"}</dd>
+      <dt>Limits</dt><dd>${fmtInt(p.limits.max_batch_items)} items per search job · ${fmtInt(p.limits.max_batch_downloads)} downloads per job ·
+        ${fmtInt(p.limits.max_download_kb)} KiB per file · results kept ${p.limits.search_ttl_hours} h</dd>
+    </dl>`;
 }
 
 function render(s) {
@@ -51,6 +82,28 @@ function render(s) {
           <dt>Retries</dt><dd>CLI retry loop (${s.openai.cli_max_retries} retries with backoff); SDK retries disabled</dd>
           <dt>Pricing</dt><dd>${s.models.filter((m) => m.pricing_known).map((m) => html`<div><code>${m.name}</code> $${m.input_per_million} in / $${m.output_per_million} out per 1M tokens</div>`)}</dd></dl>
       </section>
+
+      <section class="card" data-provider-settings><header class="card-header"><h2>OpenSubtitles</h2>
+          <button class="btn btn-sm" data-provider-test ${s.provider.configured ? "" : "disabled"}>${icon("refresh")} Test connection</button></header>
+        <p class="small">Official OpenSubtitles.com REST API. Credentials are server-side secrets and are never sent to the browser.
+          Searching is free; each download uses one from the account's daily allowance and always needs confirmation.</p>
+        <div data-provider>${providerBlock(s.provider)}</div>
+        <form class="form-grid" data-provider-form>
+          <div class="field"><label for="s-plang">Default subtitle language</label><select id="s-plang" name="provider_language">
+            ${s.provider.languages.map((l) => html`<option value="${l.code}" ${l.code === s.provider.default_language ? "selected" : ""}>${l.name}</option>`)}</select></div>
+          <div class="form-actions"><button class="btn btn-primary" type="submit">Save</button></div>
+        </form>
+        <p class="muted small">Sent to OpenSubtitles: language, media type, title (from the folder name), year, season/episode,
+          explicit IMDb/TMDB ids in folder names and, when enabled, the video's moviehash. File names, paths and release names
+          stay on this server.</p>
+      </section>
+
+      <section class="card"><header class="card-header"><h2>Subtitle backups</h2></header>
+        <dl class="kv small"><dt>Backups</dt><dd data-backups-count>${fmtInt(s.backups.count)} (${fmtBytes(s.backups.bytes)})</dd>
+          <dt>Location</dt><dd>${s.backups.location}, outside the media folders</dd>
+          <dt>Retention</dt><dd>Never deleted automatically</dd></dl>
+        <p class="muted small">A verified backup is taken before every timing adjustment or restoration. Restore from the item's
+          history in the library.</p></section>
 
       <section class="card"><header class="card-header"><h2>Libraries</h2></header>
         <form data-libraries>
@@ -130,6 +183,33 @@ export async function settingsView(root, _params, ctx) {
         toast(status.ok ? "Storage verified" : `Storage unavailable: ${status.message}`, status.ok ? "success" : "danger");
       } catch (error) {
         setHTML($("[data-storage]", root), errorBox(error.message));
+      }
+    }),
+    on(root, "submit", "[data-provider-form]", async (ev, form) => {
+      ev.preventDefault();
+      try {
+        settings = await api.put("/api/settings", { provider_language: form.provider_language.value });
+        ctx.invalidateSettings();
+        toast("Default subtitle language saved", "success");
+      } catch (error) {
+        toast(error.message, "danger");
+      }
+    }),
+    on(root, "click", "[data-provider-test]", async (_ev, el) => {
+      el.disabled = true;
+      try {
+        const result = await api.post("/api/provider/test");
+        setHTML($("[data-provider]", root), providerBlock(result));
+        toast(result.message, "success");
+      } catch (error) {
+        toast(error.message, "danger");
+        try {
+          setHTML($("[data-provider]", root), providerBlock(await api.get("/api/provider/status")));
+        } catch {
+          // keep the previous status
+        }
+      } finally {
+        el.disabled = false;
       }
     }),
     on(root, "click", "[data-theme-choice]", (_ev, el) => {

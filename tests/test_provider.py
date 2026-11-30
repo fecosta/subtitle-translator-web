@@ -590,6 +590,11 @@ def test_individual_search_and_download(
     assert not (media / "etc").exists()  # the remote file name is never used
     assert opensubs.count("/api/v1/download") == 1
     _no_secrets(json.dumps(done))
+    assert done["quota"] == {"authorized": 1, "uncertain": 0, "remaining": 19}
+    assert done["items"][0]["provider"]["download_status"] == "completed"
+    by_category = papi.get("/api/jobs", params={"category": "provider_quota"}).json()
+    assert [j["id"] for j in by_category["jobs"]] == [job["id"]]
+    assert papi.get("/api/jobs", params={"category": "nonsense"}).json()["total"] == 0
     after = _item(papi)
     assert after["ptbr_external"] and after["recommendation"]["code"] == "none"
     with papi.services.db.connect() as conn:

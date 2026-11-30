@@ -150,7 +150,11 @@ async function route() {
   }
   if (cleanup) cleanup();
   cleanup = null;
-  const root = $("#view");
+  // Each navigation renders into its own container: a slower, superseded view
+  // can only write into a detached node, never over the current page.
+  const root = document.createElement("div");
+  root.className = "view-root";
+  $("#view").replaceChildren(root);
   setHTML(root, html`<div class="loading">Loading…</div>`);
   document.title = `${label} · Subtitle Translator`;
   try {

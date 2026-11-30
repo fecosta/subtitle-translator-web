@@ -224,6 +224,30 @@ class ProviderService:
             for row in rows
         ]
 
+    def job_downloads(self, job_id: int) -> dict[str, Any]:
+        """Per-item download records and the allowance used by one job."""
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT job_item_id, status, message, remaining, authorized_at FROM "
+                "provider_downloads WHERE job_id = ? ORDER BY id",
+                (job_id,),
+            ).fetchall()
+        items: dict[int, dict[str, Any]] = {}
+        authorized = uncertain = 0
+        remaining = None
+        for row in rows:
+            items[row["job_item_id"]] = {"status": row["status"], "message": row["message"]}
+            if row["authorized_at"] is not None:
+                authorized += 1
+            if row["status"] in ("uncertain", "authorizing"):
+                uncertain += 1
+            if row["remaining"] is not None:
+                remaining = row["remaining"]
+        return {
+            "items": items,
+            "summary": {"authorized": authorized, "uncertain": uncertain, "remaining": remaining},
+        }
+
     # ------------------------------------------------------- identification
     def video_path(self, item: dict[str, Any]) -> Path:
         root = self.config.root(item["library"])
