@@ -189,6 +189,15 @@ def _change(ctx: Any, kind: str, params: dict[str, Any], item: dict[str, Any], p
         data: bytes = result.data  # type: ignore[assignment]
         reason = f"before timing adjustment ({params['offset_ms']:+d} ms)"
     elif kind == "sync_apply":
+        # The plan checked these when it was built; the job may run much later.
+        why = (
+            deps.sync.apply_blocker(params["analysis_id"])
+            if deps.sync is not None
+            else "Auto Sync is unavailable"
+        )
+        if why:
+            fail(op_id, why)
+            return None
         try:
             original = read_library_file(path)
             result = transform_srt(original, int(params["offset_ms"]), float(params["scale"]))

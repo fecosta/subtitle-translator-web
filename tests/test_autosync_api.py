@@ -181,6 +181,18 @@ def test_embedded_reference_method(api: Any, media: Path, real_probe: None) -> N
     # Nothing was extracted into the library.
     assert sorted(p.name for p in folder.iterdir()) == ["Emb.2021.mkv", "Emb.2021.pt-BR.srt"]
 
+    # The video is replaced (no subtitle track now) and not rescanned: the stale
+    # inventory still lists the track, but the analysis re-identifies it first.
+    make_video(folder / "Emb.2021.mkv")
+    stale = analyze(
+        api,
+        iid,
+        {"type": "embedded", "video": "Emb.2021.mkv", "stream": embedded[0]["stream"]},
+        filename="Emb.2021.pt-BR.srt",
+    )
+    assert stale["outcome"] == "unsupported", stale
+    assert "embedded subtitle track differs" in stale["message"]
+
 
 def test_in_sync_and_unrelated_are_not_applicable(api: Any, movie: Path) -> None:
     (movie / TARGET).write_bytes(srt_bytes())
@@ -235,6 +247,71 @@ def test_subtitle_changed_after_confirmation_is_never_replaced(api: Any, movie: 
     assert done["status"] == "failed", done
     assert target.read_bytes() == edited
     assert list(api.services.config.backups_dir.iterdir()) == []
+
+
+def test_a_copy_of_the_subtitle_is_not_evidence(api: Any, movie: Path) -> None:
+    # The CRLF target saved again with LF line endings: still a copy, not a reference.
+    (movie / REFERENCE).write_bytes((movie / TARGET).read_bytes().replace(b"\r\n", b"\n"))
+    analysis = analyze(api, item_id(api), {"type": "external", "filename": REFERENCE})
+    assert analysis["outcome"] == "unsupported", analysis
+    assert "copy of the subtitle" in analysis["message"]
+    assert not analysis["applicable"] and not analysis["has_candidate"]
+
+
+def _confirm_then(api: Any, movie: Path, reference: dict[str, Any], change: Any) -> tuple:
+    """Confirm an apply plan, run ``change`` before the job starts, then run the job."""
+    analysis = analyze(api, item_id(api), reference)
+    assert analysis["outcome"] == "candidate", analysis
+    plan, _ = apply(api, analysis["analysis_id"])
+    assert plan["executable"], plan
+    job = api.confirm(plan).json()["job"]
+    change(analysis["analysis_id"])
+    before = (movie / TARGET).read_bytes()
+    api.run_jobs()
+    done = api.get(f"/api/jobs/{job['id']}").json()
+    return done, before, analysis["analysis_id"]
+
+
+@pytest.mark.parametrize(
+    "case, reason",
+    [
+        ("reference", "reference subtitle changed"),
+        ("video", "video changed"),
+        ("discarded", "was discarded"),
+        ("expired", "has expired"),
+        ("tampered", "failed verification"),
+    ],
+)
+def test_apply_job_rechecks_the_analysis_after_confirmation(
+    api: Any, movie: Path, case: str, reason: str
+) -> None:
+    sync = api.services.sync
+
+    def change(analysis_id: str) -> None:
+        if case == "reference":
+            (movie / REFERENCE).write_bytes(srt_bytes(offset=40.0))
+        elif case == "video":
+            video = movie / "Clip.2020.mkv"
+            stat = video.stat()
+            os.utime(video, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+        elif case == "discarded":
+            response = api.client.delete(
+                f"/api/sync/analyses/{analysis_id}", headers=api._headers(None)
+            )
+            assert response.json()["status"] == "discarded"
+        elif case == "expired":
+            sync._update(analysis_id, expires_at=time.time() - 1)
+        else:
+            stored = sync.config.sync_dir / f"{analysis_id}.srt"
+            stored.write_bytes(stored.read_bytes() + b"\n")
+
+    reference = {"type": "external", "filename": REFERENCE} if case == "reference" else AUDIO
+    done, before, analysis_id = _confirm_then(api, movie, reference, change)
+    assert done["status"] == "failed", done
+    assert reason in done["items"][0]["reason"], done["items"][0]
+    assert (movie / TARGET).read_bytes() == before
+    assert list(api.services.config.backups_dir.iterdir()) == []
+    assert sync.get_row(analysis_id)["status"] != "applied"
 
 
 def test_discard_and_expiry_remove_only_candidates(api: Any, movie: Path) -> None:

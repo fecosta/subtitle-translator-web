@@ -9,9 +9,11 @@ last entries.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -153,6 +155,35 @@ def test_subtitle_reference_is_exact(tmp_path: Path) -> None:
     assert raw["vad"] is None
 
 
+def test_cues_longer_than_ten_seconds_keep_their_end(tmp_path: Path) -> None:
+    # FFsubsync caps cues at 10 s in its own output; that is not a disagreement.
+    entries = list(dialogue())
+    start, _end, text = entries[10]
+    entries[10] = (start, start + 14.0, text)  # a long lyric or narration cue
+    raw, verdict, candidate = analyze(
+        tmp_path, srt_bytes(entries, offset=-2.0), mode="subtitle", reference=srt_bytes()
+    )
+    assert verdict.outcome == "candidate", verdict.reasons
+    assert candidate is not None and candidate.data is not None
+    ends = re.findall(rb"--> (\d\d):(\d\d):(\d\d),(\d\d\d)", candidate.data)
+    h, m, sec, ms = (int(x) for x in ends[10])
+    assert abs((h * 3600 + m * 60 + sec + ms / 1000) - (start + 14.0)) < 0.01  # uncapped
+
+
+def test_entries_pushed_before_zero_are_explained_for_auto_sync() -> None:
+    # A correction that would move whole entries before 00:00:00 is never applied.
+    data = srt_bytes(dialogue())
+    candidate = transform_srt(data, -10_000, 1.0, samples=True)
+    assert candidate.before_zero and not candidate.ok
+    raw = {"scale": 1.0, "score": 100.0, "sync_was_successful": True, "evidence": {}}
+    verdict = engine.assess(
+        raw, entries=37, candidate=candidate, offset_ms=-10_000, max_offset_seconds=60.0
+    )
+    assert verdict.outcome != "candidate"  # all findings are listed; the worst one wins
+    assert any("before the start of the video" in r for r in verdict.reasons)
+    assert not any("smaller negative offset" in r for r in verdict.reasons)
+
+
 def test_embedded_text_track_reference(tmp_path: Path, videos: dict[str, Path]) -> None:
     raw, verdict, candidate = analyze(
         tmp_path,
@@ -229,6 +260,21 @@ def test_missing_audio_stream_fails_cleanly(tmp_path: Path, videos: dict[str, Pa
     with pytest.raises(engine.EngineError) as caught:
         analyze(tmp_path, srt_bytes(), video=videos["plain"], stream=3)
     assert caught.value.outcome == "failed"
+
+
+def test_audio_of_unknown_length_is_never_truncated_silently(
+    tmp_path: Path, videos: dict[str, Path]
+) -> None:
+    # No duration from ffprobe (media_seconds absent) and a 3-minute clip over a 1-minute cap.
+    with pytest.raises(engine.EngineError) as caught:
+        analyze(tmp_path, srt_bytes(), video=videos["plain"], max_media_seconds=60)
+    assert caught.value.outcome == "unsupported"
+    assert "longer than the 1-minute limit" in str(caught.value)
+    # A known duration was checked beforehand, so the cap only bounds the read.
+    _raw, verdict, _c = analyze(
+        tmp_path, srt_bytes(offset=-1.5), video=videos["plain"], media_seconds=180.0
+    )
+    assert verdict.outcome == "candidate", verdict.reasons
 
 
 def test_timeout_kills_the_analysis(tmp_path: Path, videos: dict[str, Path]) -> None:
@@ -377,6 +423,84 @@ def test_probe_reports_audio_streams_and_dispositions(tmp_path: Path) -> None:
     no_default = [{**a, "default": False} for a in audio]
     chosen, why = engine.choose_audio(no_default)
     assert chosen is None and "choose one" in why
+
+
+@pytest.mark.parametrize(
+    "title, expected",
+    [
+        ("Director's Commentary", True),
+        ("Comentários do diretor", True),
+        ("Comentario", True),
+        ("Audiodescrição", True),
+        ("Audio Description", True),
+        ("English AD", True),
+        ("Director's Cut 5.1", False),
+        ("Português 5.1", False),
+        ("Dolby Digital Stereo", False),
+        ("Headroom", False),
+        ("", False),
+    ],
+)
+def test_commentary_and_description_titles(title: str, expected: bool) -> None:
+    assert engine.descriptive_title(title) is expected
+
+
+def test_embedded_reference_stream_is_reidentified() -> None:
+    listed = {"index": 0, "stream_index": 2, "tag": "eng", "codec": "subrip"}
+    probed = {"index": 0, "stream_index": 2, "tag": "eng", "codec": "subrip", "forced": False}
+    assert engine.same_subtitle_stream(probed, listed)
+    assert engine.same_subtitle_stream(probed, {"index": 0, "codec": "SubRip"})  # older plans
+    assert not engine.same_subtitle_stream(None, listed)
+    for change in ({"forced": True}, {"codec": "ass"}, {"stream_index": 3}, {"tag": "por"}):
+        assert not engine.same_subtitle_stream({**probed, **change}, listed), change
+
+
+def test_worker_messages_do_not_reveal_internal_paths(tmp_path: Path) -> None:
+    work = tmp_path / "data" / "tmp" / "sync-abc123"
+    text = f"failed to sync {work}/target.srt (see {work.parent}/other)"
+    redacted = engine._redact(text, work)
+    assert str(tmp_path) not in redacted
+    assert "<analysis directory>/target.srt" in redacted and "<data/tmp>/other" in redacted
+
+
+def _alive(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, IndexError):
+        return False
+    return state != "Z"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux parent-death signal")
+def test_worker_dies_with_the_application() -> None:
+    read_end, write_end = os.pipe()  # kept open here, so the worker waits for its request
+    script = (
+        "import subprocess, sys, time\n"
+        "p = subprocess.Popen([sys.executable, '-m', 'subtitle_web.engine.sync_worker'], "
+        f"stdin={read_end}, pass_fds=({read_end},))\n"
+        "print(p.pid, flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    app = subprocess.Popen(
+        [sys.executable, "-c", script], stdout=subprocess.PIPE, pass_fds=(read_end,)
+    )
+    os.close(read_end)
+    try:
+        assert app.stdout is not None
+        worker = int(app.stdout.readline())
+        time.sleep(1.5)  # the worker has started and armed the signal
+        assert _alive(worker)
+        os.kill(app.pid, signal.SIGKILL)  # a hard-killed application
+        app.wait()
+        deadline = time.monotonic() + 5
+        while _alive(worker) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _alive(worker)
+    finally:
+        os.close(write_end)
+        if app.poll() is None:
+            app.kill()
+            app.wait()
 
 
 def test_engine_status_reports_the_installed_engine() -> None:

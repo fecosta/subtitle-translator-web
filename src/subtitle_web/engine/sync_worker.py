@@ -190,6 +190,14 @@ def audio_speech(request: dict[str, Any], work: Path) -> Any:
         )
     if not parts:
         raise AnalysisError("insufficient_data", "The selected audio stream contains no audio")
+    if not total and processed >= limit - 1.0:
+        # The container reported no duration, so the length check could not run
+        # beforehand; never analyze silently truncated audio.
+        raise AnalysisError(
+            "unsupported",
+            f"The audio is longer than the {limit / 60:.0f}-minute limit "
+            "(ST_SYNC_MAX_MEDIA_MINUTES); its duration was not known in advance",
+        )
     speech = np.concatenate(parts)
     np.savez_compressed(work / "speech.npz", speech=speech)
     return speech
@@ -479,9 +487,28 @@ def check() -> int:
     return 0
 
 
+def _die_with_parent(parent: int) -> None:
+    """Linux: end this analysis if the application dies (no orphan keeps running).
+
+    In the container the init process already ends everything when the app
+    exits; this covers a hard-killed app run directly on a host.
+    """
+    if not sys.platform.startswith("linux"):
+        return
+    import ctypes
+    import signal
+
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL(None, use_errno=True).prctl(1, int(signal.SIGKILL))  # PR_SET_PDEATHSIG
+    if os.getppid() != parent:  # the parent died before the signal was armed
+        os._exit(1)
+
+
 def main() -> int:
+    parent = os.getppid()
     if sys.argv[1:] == ["--check"]:
         return check()
+    _die_with_parent(parent)
     raw = sys.stdin.read(65536)
     try:
         request = json.loads(raw)

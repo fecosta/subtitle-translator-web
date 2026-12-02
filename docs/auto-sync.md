@@ -50,8 +50,16 @@ alignment instead.
 
 The dialog lists every audio stream with its language, codec, channel layout,
 title and dispositions. Commentary and audio-description tracks are listed
-but marked *not dialogue*. You choose the stream. The default selection is
-picked as follows:
+but marked *not dialogue*. A track counts as one of these when:
+
+- its disposition is commentary or visual impaired, or
+- its title says so, in English, Portuguese, Spanish or German, with or
+  without accents. Examples: *Director's Commentary*, *Comentários do
+  diretor*, *Audiodescrição*, *English AD*.
+
+*Director's Cut* alone does not count.
+
+You choose the stream. The default selection is picked as follows:
 
 1. Commentary and audio-description streams are never chosen automatically.
 2. If one stream remains, it is used.
@@ -72,6 +80,15 @@ synchronized, forced subtitles (they cover only part of the dialogue),
 commentary tracks, and image-based tracks (PGS, VobSub). The reference's
 language does not matter, because only its timing is used. A reference
 subtitle is useful only if it is correctly timed for **this** video.
+
+A reference that is a copy of the subtitle itself, even in another encoding
+or with other line endings, proves nothing. The analysis reports it as
+*unsupported* instead of *already synchronized*.
+
+Before an embedded track is used, it is identified again in the video. Its
+position, codec and language tag must still match and it must not be forced.
+If the video was replaced and not rescanned yet, the analysis stops rather
+than reading another track.
 
 Embedded tracks appear after **Discover embedded** (or a coverage scan) has
 inspected the item. The dialog says so when they have not been discovered
@@ -278,6 +295,11 @@ Leave 1024 MB unless analyses fail with memory errors: 768 MB was too little
 for FFsubsync's correlation on a 2-hour film. The container limit (1 GiB in
 the compose file) covers the application and one analysis.
 
+If the container reports no duration, the length limit is applied while
+decoding. Audio that reaches the limit is reported as *unsupported* and is
+never analyzed truncated. On Linux the analysis process also ends if the
+application process dies.
+
 ## Dependencies and licensing
 
 Added: `ffsubsync==0.5.1` (MIT), locked in `uv.lock` with its dependencies:
@@ -374,3 +396,9 @@ these clean fixtures.
 - A subtitle shown slightly before or after the speech by convention (most
   professional subtitles) moves by tens of milliseconds at most. That is
   below what is visible.
+- **Very long cues** (lyrics, narration, SDH notes over 10 s) count as at
+  most 10 s of speech when FFsubsync aligns. The synchronized file keeps
+  their real end times.
+- **Embedded references** are extracted by reading the whole video. On a
+  large remux over the NAS this takes longer than an audio analysis and is
+  bounded by `ST_SYNC_TIMEOUT_SECONDS`.

@@ -115,6 +115,15 @@ def _parse_entries(data: bytes) -> tuple[str, int]:
     return text, len(subs.events)
 
 
+def _same_content(a: str, b: str) -> bool:
+    """Whether two decoded subtitles are the same file (encoding and line endings aside)."""
+
+    def norm(text: str) -> str:
+        return text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
+
+    return norm(a) == norm(b)
+
+
 class SyncService:
     def __init__(
         self,
@@ -220,6 +229,8 @@ class SyncService:
                 {
                     "video": track["video_file"],
                     "stream": track["subtitle_stream_index"],
+                    "stream_index": track.get("stream_index"),
+                    "tag": track.get("raw_language_tag"),
                     "codec": track.get("codec"),
                     "language": norm.get("language") or track.get("language_tag"),
                     "title": track.get("title") or None,
@@ -364,7 +375,13 @@ class SyncService:
             return "embedded", {
                 "type": "embedded",
                 "video": engine.identity(video, rel, st),
-                "stream": {"index": index, "codec": ref["codec"], "language": ref["language"]},
+                "stream": {
+                    "index": index,
+                    "stream_index": ref["stream_index"],
+                    "tag": ref["tag"],
+                    "codec": ref["codec"],
+                    "language": ref["language"],
+                },
                 "label": (
                     f"Embedded subtitle {index + 1} ({ref['language'] or 'unknown'}){title}"
                     f" — {video}"
@@ -628,6 +645,8 @@ class SyncService:
                 "video": {"name": video, "rel": rel},
                 "stream": {
                     "index": ref["stream"],
+                    "stream_index": ref["stream_index"],
+                    "tag": ref["tag"],
                     "codec": ref["codec"],
                     "language": ref["language"],
                 },
@@ -761,6 +780,13 @@ class SyncService:
                     return settle("unsupported", "The reference subtitle no longer exists")
                 except TimingError as exc:
                     return settle("unsupported", f"Reference subtitle: {exc}")
+                if _same_content(ref_text, target_text):
+                    return settle(
+                        "unsupported",
+                        "The reference subtitle is a copy of the subtitle being synchronized, "
+                        "so it cannot show whether the timing is right. Choose another "
+                        "reference or the video audio.",
+                    )
                 reference["sha256"] = sha256(ref_bytes)
                 (work / "reference.srt").write_text(ref_text, encoding="utf-8")
                 request["reference"] = "reference.srt"
@@ -819,7 +845,18 @@ class SyncService:
                     reference["label"] = f"{engine.audio_label(chosen)} — {video['name']}"
                     request["stream"] = chosen["index"]
                 else:
-                    request["stream"] = int(reference["stream"]["index"])
+                    wanted = reference["stream"]
+                    found = next(
+                        (t for t in media_info["subtitles"] if t["index"] == int(wanted["index"])),
+                        None,
+                    )
+                    if not engine.same_subtitle_stream(found, wanted):
+                        return settle(
+                            "unsupported",
+                            "The embedded subtitle track differs from the one listed (was the "
+                            "video replaced?); rescan the library and open Auto Sync again",
+                        )
+                    request["stream"] = int(wanted["index"])
                     request["reference"] = "reference.srt"
             self._update(analysis_id, reference_json=reference)
 
@@ -1215,14 +1252,9 @@ class SyncService:
             entry["reason"] = reason
             return entry
 
-        if row["status"] == APPLIED:
-            return skip("This synchronized version was already applied")
-        if row["status"] != FINISHED:
-            return skip(f"The analysis is {row['status']}")
-        if row["outcome"] != "candidate":
-            return skip(f"{engine.OUTCOMES.get(row['outcome'], row['outcome'])}: not applicable")
-        if row["expires_at"] < time.time():
-            return skip("The analysis has expired; analyze the subtitle again")
+        why = self._state_blocker(row)
+        if why:
+            return skip(why)
         key = (row["library_key"], row["subtitle_rel"])
         if key in seen:
             return skip("Another selected analysis replaces the same subtitle")
@@ -1251,12 +1283,9 @@ class SyncService:
             if current_sha == row["candidate_sha256"]:
                 return skip("The subtitle already has this synchronized version")
             return skip("The subtitle changed since it was analyzed; analyze it again")
-        try:
-            stored = self._read_candidate_file(row["candidate_name"])
-        except (OSError, SyncError):
-            return skip("The synchronized version is no longer stored; analyze again")
-        if sha256(stored) != row["candidate_sha256"]:
-            return skip("The stored synchronized version failed verification; analyze again")
+        why = self._candidate_blocker(row)
+        if why:
+            return skip(why)
         try:
             recomputed = transform_srt(current, int(row["offset_ms"]), float(row["scale"]))
         except TimingError as exc:
@@ -1296,6 +1325,48 @@ class SyncService:
             },
         )
         return entry
+
+    @staticmethod
+    def _state_blocker(row: dict[str, Any]) -> str | None:
+        """Why the analysis itself can no longer be applied (status, outcome, expiry)."""
+        if row["status"] == APPLIED:
+            return "This synchronized version was already applied"
+        if row["status"] == DISCARDED:
+            return "The analysis was discarded; analyze the subtitle again"
+        if row["status"] != FINISHED:
+            return f"The analysis is {row['status']}"
+        if row["outcome"] != "candidate":
+            return f"{engine.OUTCOMES.get(row['outcome'], row['outcome'])}: not applicable"
+        if row["expires_at"] < time.time():
+            return "The analysis has expired; analyze the subtitle again"
+        return None
+
+    def _candidate_blocker(self, row: dict[str, Any]) -> str | None:
+        """Why the stored synchronized copy can no longer be trusted, or None."""
+        try:
+            stored = self._read_candidate_file(row["candidate_name"])
+        except (OSError, SyncError):
+            return "The synchronized version is no longer stored; analyze again"
+        if sha256(stored) != row["candidate_sha256"]:
+            return "The stored synchronized version failed verification; analyze again"
+        return None
+
+    def apply_blocker(self, analysis_id: str) -> str | None:
+        """Why a confirmed apply must not replace the subtitle now, or None.
+
+        The apply job calls this right before replacing, after the plan was
+        confirmed: the analysis may have been discarded or have expired, the
+        stored copy may be gone, or the reference may have changed meanwhile.
+        """
+        row = self._row(analysis_id)
+        if row is None:
+            return "The analysis is no longer recorded; analyze the subtitle again"
+        reference = json.loads(row["reference_json"] or "{}")
+        return (
+            self._state_blocker(row)
+            or self._candidate_blocker(row)
+            or self._reference_changed(row["library_key"], reference)
+        )
 
     def _reference_changed(self, library: str, reference: dict[str, Any]) -> str | None:
         """Why the analyzed reference is no longer the same, or None."""

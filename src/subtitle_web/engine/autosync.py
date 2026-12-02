@@ -41,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -70,6 +71,11 @@ MIN_PEAK_MARGIN = 2.0
 IN_SYNC_MS = 100
 # FFsubsync's own output must agree with the application's transformation.
 CROSSCHECK_TOLERANCE_MS = 2
+# FFsubsync caps each cue at 10 s when it parses a subtitle (its default
+# --max-subtitle-seconds), so its output shortens longer cues; the
+# application keeps their real end. Ends are compared only for cues that are
+# never capped: 10 s times the smallest allowed scale (0.959) is 9.59 s.
+CROSSCHECK_MAX_END_MS = 9_500
 
 OUTCOMES = {
     "candidate": "Synchronization candidate available",
@@ -268,15 +274,23 @@ def run_engine(
             proc.wait(timeout=5)
         thread.join(timeout=5)
     if final is None:
-        tail = _tail(stderr_path, log_limit)
+        tail = _redact(_tail(stderr_path, log_limit), work_dir)
         raise EngineError(
             "failed",
             f"The analysis process ended without a result (exit code {proc.returncode})"
             + (f": {tail[-300:]}" if tail else ""),
         )
     if final.get("event") == "error":
-        raise EngineError(str(final.get("kind") or "failed"), str(final.get("message") or ""))
+        message = _redact(str(final.get("message") or ""), work_dir)
+        raise EngineError(str(final.get("kind") or "failed"), message)
     return final
+
+
+def _redact(text: str, work_dir: Path) -> str:
+    """Hide the private working directory (and the data directory around it) from messages."""
+    for path, label in ((work_dir, "<analysis directory>"), (work_dir.parent, "<data/tmp>")):
+        text = text.replace(str(path), label)
+    return text
 
 
 def _tail(path: Path, limit: int) -> str:
@@ -311,11 +325,24 @@ ALLOWED_FORMATS = frozenset(
         "ogg",
     }
 )
+# Track titles that mean "not the dialogue" (matched without accents, so
+# "Comentários" and "Audiodescrição" count). A bare "Director" is not enough:
+# "Director's Cut 5.1" is a normal main track. "AD" counts only as an
+# upper-case word ("English AD").
 _DESCRIPTIVE_TITLE = re.compile(
-    r"\b(?:commentar(?:y|ies)|comentarios?|director|descriptive|audio description|"
-    r"described|audiodescri[cç][aã]o|ad)\b",
+    r"\b(?:commentar(?:y|ies)|comentarios?|kommentar(?:e)?|descriptive|described video|"
+    r"audio ?descri(?:ption|cao|pcion))\b",
     re.IGNORECASE,
 )
+_AD_WORD = re.compile(r"(?<![A-Za-z])AD(?![A-Za-z])")
+
+
+def descriptive_title(title: str) -> bool:
+    """Whether an audio track title marks commentary or audio description."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", title) if not unicodedata.combining(c))
+    return bool(_DESCRIPTIVE_TITLE.search(plain) or _AD_WORD.search(plain))
+
+
 PROBE_TIMEOUT_SECONDS = 60.0
 
 
@@ -418,13 +445,27 @@ def probe_media(fd: int, *, timeout: float = PROBE_TIMEOUT_SECONDS) -> dict[str,
         names = [n for n in str(fmt.get("format_name") or "").split(",") if n]
         duration = _float(fmt.get("duration"))
         audio: list[dict[str, Any]] = []
+        subtitles: list[dict[str, Any]] = []
         for stream in data.get("streams") or []:
+            if stream.get("codec_type") == "subtitle":
+                tags = stream.get("tags") or {}
+                disp = stream.get("disposition") or {}
+                subtitles.append(
+                    {
+                        "index": len(subtitles),
+                        "stream_index": int(stream.get("index", -1)),
+                        "codec": str(stream.get("codec_name") or "").lower()[:40],
+                        "tag": str(tags.get("language") or "")[:20] or None,
+                        "forced": bool(disp.get("forced")),
+                    }
+                )
+                continue
             if stream.get("codec_type") != "audio":
                 continue
             tags = stream.get("tags") or {}
             disp = stream.get("disposition") or {}
             title = str(tags.get("title") or "")[:200]
-            commentary = bool(disp.get("comment")) or bool(_DESCRIPTIVE_TITLE.search(title))
+            commentary = bool(disp.get("comment")) or descriptive_title(title)
             descriptive = bool(disp.get("visual_impaired")) or bool(disp.get("descriptions"))
             audio.append(
                 {
@@ -444,7 +485,21 @@ def probe_media(fd: int, *, timeout: float = PROBE_TIMEOUT_SECONDS) -> dict[str,
             )
     except (ValueError, TypeError, AttributeError) as exc:
         raise MediaError(f"ffprobe output has an unexpected shape ({exc})") from exc
-    return {"format": names, "duration": duration, "audio": audio}
+    return {"format": names, "duration": duration, "audio": audio, "subtitles": subtitles}
+
+
+def same_subtitle_stream(found: dict[str, Any] | None, wanted: dict[str, Any]) -> bool:
+    """Whether a probed subtitle stream is still the embedded reference that was listed.
+
+    Inventory data can be stale (a replaced video not rescanned yet), so the
+    stream at that position must still have the same codec, absolute index and
+    raw language tag, and must not be forced.
+    """
+    if found is None or found["forced"] or found["codec"] != (wanted.get("codec") or "").lower():
+        return False
+    if "stream_index" in wanted and found["stream_index"] != wanted["stream_index"]:
+        return False
+    return "tag" not in wanted or found["tag"] == wanted["tag"]
 
 
 def _float(value: Any) -> float | None:
@@ -580,7 +635,9 @@ def crosscheck(engine_srt: bytes, candidate: TimingResult) -> tuple[bool | None,
     for a, b in zip(engine.events, ours.events, strict=True):
         if b.start == 0:  # clamped at zero by the application's boundary rule
             continue
-        worst = max(worst, abs(a.start - b.start), abs(a.end - b.end))
+        worst = max(worst, abs(a.start - b.start))
+        if b.end - b.start <= CROSSCHECK_MAX_END_MS:  # longer cues are capped by FFsubsync
+            worst = max(worst, abs(a.end - b.end))
     if worst > CROSSCHECK_TOLERANCE_MS:
         return False, f"FFsubsync's output differs from the reported correction by {worst} ms"
     return True, None
@@ -620,10 +677,16 @@ def assess(
             f"Scale factor {scale:.6f} is not one of the supported frame-rate corrections"
         )
     if candidate is None or candidate.data is None:
-        found["unsupported"].append(
-            (candidate.blocked if candidate is not None else None)
-            or "The corrected subtitle would not be valid"
-        )
+        blocked = candidate.blocked if candidate is not None else None
+        if candidate is not None and candidate.before_zero:
+            # The shared message advises a smaller manual offset; Auto Sync has none.
+            count = candidate.before_zero
+            blocked = (
+                f"The correction would move {count} entr{'y' if count == 1 else 'ies'} to "
+                "before the start of the video, and entries are never deleted. Check that "
+                "the subtitle and the reference belong together."
+            )
+        found["unsupported"].append(blocked or "The corrected subtitle would not be valid")
     if entries < MIN_TARGET_ENTRIES:
         found["insufficient"].append(
             f"The subtitle has only {entries} entr{'y' if entries == 1 else 'ies'}; at least "
