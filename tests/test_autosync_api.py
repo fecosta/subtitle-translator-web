@@ -98,11 +98,24 @@ def test_sources_list_audio_and_references(api: Any, movie: Path) -> None:
     assert str(movie) not in json.dumps(sources)  # never an absolute path
 
 
-def test_analyze_review_download_apply_and_restore(api: Any, movie: Path) -> None:
+def test_analyze_review_download_apply_and_restore(
+    api: Any, movie: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     target = movie / TARGET
     original = target.read_bytes()
     iid = item_id(api)
+    requests: list[dict[str, Any]] = []
+    real = engine.run_engine
+
+    def recorded(request: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        requests.append(dict(request))
+        return real(request, **kwargs)
+
+    monkeypatch.setattr(engine, "run_engine", recorded)
     analysis = analyze(api, iid, AUDIO)
+    monkeypatch.setattr(engine, "run_engine", real)
+    # The sections are measured with the tolerance they are judged on.
+    assert requests[0]["section_window_seconds"] == engine.SECTION_TOLERANCE_MS / 1000
     assert analysis["outcome"] == "candidate", analysis
     assert analysis["applicable"] and analysis["has_candidate"]
     assert analysis["scale"] == pytest.approx(25 / 23.976)
@@ -116,6 +129,8 @@ def test_analyze_review_download_apply_and_restore(api: Any, movie: Path) -> Non
     assert [s["section"] for s in sections] == ["beginning", "middle", "end"]
     assert all(s["retained"] >= analysis["min_section_retained"] for s in sections)
     assert analysis["section_tolerance_ms"] == engine.SECTION_TOLERANCE_MS
+    spread = engine.edge_spread(sections)
+    assert spread is not None and spread[0] * 1000 <= analysis["max_edge_spread_ms"]
     assert analysis["evidence"]["overlap_seconds"] > 0
     assert analysis["current"] == {"changed": False}
     # Analysis is read-only: no library change, no backup.

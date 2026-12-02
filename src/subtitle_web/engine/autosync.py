@@ -79,6 +79,10 @@ MIN_PEAK_MARGIN = 2.0
 # above-chance fit (docs/auto-sync.md, "Quality assessment").
 SECTION_TOLERANCE_MS = 300
 MIN_SECTION_RETAINED = 0.9
+# ... and the three must line up with the start of the speech at most this far
+# apart: their plateaus' latest edges (correct alignments of real media: at most
+# 0.23 s; one part off by 0.8 s or a 1.5 s drift: 0.37-1.1 s).
+MAX_EDGE_SPREAD_MS = 400
 # A correction whose largest displacement is at most this is "already in sync".
 IN_SYNC_MS = 100
 # Audio method: subtitles shown up to about 0.3 s before the speech on purpose
@@ -720,9 +724,11 @@ def _assess_audio(ev: dict[str, Any], offset_ms: int, found: dict[str, list[str]
 
     The peak margin is not required here: subtitles stay on screen after the
     speech ends, which flattens the alignment peak, so correct alignments of
-    real films measure about 2 (docs/auto-sync.md). The sections are the
-    stronger check against "another offset fits as well": each third of the
-    subtitle must find, on its own, the same correction.
+    real films measure about 2 (docs/auto-sync.md). The sections check instead
+    that each third of the subtitle, aligned on its own, keeps its best fit at
+    the correction and lines up with the start of the speech where the others
+    do. Misfits smaller than that, or confined to a small part of one third
+    (a cut affecting only the last tenth), can still pass.
     """
     share, agreement = audio_agreement(ev)
     speech_shorter = float(ev.get("reference_speech_seconds") or 0.0) <= float(
@@ -749,10 +755,16 @@ def _assess_audio(ev: dict[str, Any], offset_ms: int, found: dict[str, list[str]
     for part in parts:
         retained = part.get("retained")
         if retained is None:
-            found["insufficient"].append(
-                f"The {part['section']} of the subtitle has too little detected speech under it "
-                "to confirm the correction"
-            )
+            if not float(part.get("speech_seconds_at_best") or 0.0):
+                found["insufficient"].append(
+                    f"No detected speech falls under the {part['section']} of the subtitle at any "
+                    "offset searched, so the correction cannot be confirmed there"
+                )
+            else:
+                found["low_quality"].append(
+                    f"The {part['section']} of the subtitle fits no offset better than unrelated "
+                    "offsets do"
+                )
         elif retained < MIN_SECTION_RETAINED:
             delta = round(float(part["best_offset_seconds"]) * 1000) - offset_ms
             found["ambiguous"].append(
@@ -761,7 +773,30 @@ def _assess_audio(ev: dict[str, Any], offset_ms: int, found: dict[str, list[str]
                 f"proposed correction (the correction keeps {max(retained, 0):.0%} of that fit), "
                 "so one correction does not fit the whole subtitle"
             )
+    spread = edge_spread(parts)
+    if spread is not None and spread[0] * 1000 > MAX_EDGE_SPREAD_MS:
+        gap, first, last = spread
+        found["ambiguous"].append(
+            f"The {first} and the {last} of the subtitle line up with the speech {gap:.2f} s "
+            f"apart (at most {MAX_EDGE_SPREAD_MS / 1000:.1f} s), so one correction does not fit "
+            "the whole subtitle"
+        )
     return agreement
+
+
+def edge_spread(parts: list[dict[str, Any]]) -> tuple[float, str, str] | None:
+    """How far apart the sections line up with the start of the speech.
+
+    ``(seconds, earliest section, latest section)`` from each section's
+    ``edge_offset_seconds``, or None when a section has none (analyses
+    recorded before the edge was measured, or a section without speech).
+    """
+    edges = [(p.get("edge_offset_seconds"), p.get("section", "")) for p in parts]
+    if len(edges) < 2 or any(edge is None for edge, _ in edges):
+        return None
+    edges.sort(key=lambda item: float(item[0]))
+    (low, first), (high, last) = edges[0], edges[-1]
+    return round(float(high) - float(low), 2), first, last
 
 
 def assess(

@@ -13,7 +13,10 @@ is the "unrelated subtitle" control. CASE limits the run to cases whose names st
 
 Positive cases are the subtitle's own timing moved by a known amount. They are scored
 against the correction found for the unchanged subtitle, whose own accuracy is not known
-without watching the video. Negative cases must never become candidates.
+without watching the video. Negative cases must never become candidates. Boundary cases
+are smaller misfits that one correction cannot fix (part of the subtitle off by under a
+second, a short cut near the end); they measure where detection stops, and some are
+accepted by design (docs/auto-sync.md, "Known limitations").
 """
 
 from __future__ import annotations
@@ -57,6 +60,19 @@ def _cut(at: float, extra_ms: int) -> Callable[[list], list]:
     return change
 
 
+def _move(start: float, end: float, ms: int) -> Callable[[list], list]:
+    """Entries whose index lies in [start, end) of the subtitle move by ``ms``."""
+
+    def change(events: list) -> list:
+        n = len(events)
+        for i, e in enumerate(events):
+            if start * n <= i < end * n:
+                e.start, e.end = max(0, e.start + ms), max(0, e.end + ms)
+        return events
+
+    return change
+
+
 def _drift(factor: float) -> Callable[[list], list]:
     def change(events: list) -> list:
         for e in events:
@@ -66,8 +82,11 @@ def _drift(factor: float) -> Callable[[list], list]:
     return change
 
 
-def cases(data: bytes, other: bytes) -> list[dict]:
-    """(name, kind, subtitle bytes, (scale, offset) applied to the subtitle's own timing)."""
+def cases(data: bytes, other: bytes, seconds: float = 7200.0) -> list[dict]:
+    """(name, kind, subtitle bytes, (scale, offset) applied to the subtitle's own timing).
+
+    ``seconds`` is the running time, for the boundary drift of 1.5 s over the whole video.
+    """
     out = [{"case": "original", "kind": "positive", "data": data, "applied": (1.0, 0)}]
     for ms in (1500, -2000, 5000, -5000):
         out.append(
@@ -98,6 +117,17 @@ def cases(data: bytes, other: bytes) -> list[dict]:
         ),
     }
     out += [{"case": k, "kind": "negative", "data": v} for k, v in negatives.items()]
+    boundary = {
+        "cut: last 10 % +4 s": _cut(0.9, 4000),
+        "cut: last 15 % +4 s": _cut(0.85, 4000),
+        "block of 8 % mid-way +4 s": _move(0.46, 0.54, 4000),
+        "last third 0.8 s earlier": _move(2 / 3, 1.01, -800),
+        "last third 0.5 s later": _move(2 / 3, 1.01, 500),
+        "first third 1.0 s earlier": _move(0.0, 1 / 3, -1000),
+        "middle third 1.0 s later": _move(1 / 3, 2 / 3, 1000),
+        "drift 1.5 s over the running time": _drift(1 + 1.5 / seconds),
+    }
+    out += [{"case": k, "kind": "boundary", "data": _edit(data, v)} for k, v in boundary.items()]
     return out
 
 
@@ -178,6 +208,7 @@ def run_case(reference: object, data: bytes | None, work: Path) -> dict:
         "agreement": verdict.agreement,
         "speech_fraction": proof["reference_speech_fraction"],
         "sections": [(s["section"], s["retained"]) for s in proof["sections"]],
+        "edge_spread_seconds": (engine.edge_spread(proof["sections"]) or (None,))[0],
         "seconds": proof.get("reference_seconds"),
     }
 
@@ -202,8 +233,9 @@ def main() -> None:
         work = Path(tempfile.mkdtemp(prefix="st-eval-"))
         try:
             reference = speech(Path(video), work)
+            seconds = len(reference) / 100  # speech activity: 100 samples per second
             base = None
-            for case in cases(Path(subtitle).read_bytes(), other):
+            for case in cases(Path(subtitle).read_bytes(), other, seconds):
                 if only and not case["case"].startswith(tuple(only)):
                     continue
                 row = {"key": key, "case": case["case"], "kind": case["kind"]}
@@ -216,6 +248,9 @@ def main() -> None:
                     fh.write(json.dumps(row) + "\n")
                 if "error" in row:
                     totals["not run"] += 1
+                elif case["kind"] == "boundary":
+                    accepted = row["outcome"] in ACCEPTED
+                    totals[f"boundary {'accepted' if accepted else 'rejected'}"] += 1
                 else:
                     good = (row["outcome"] in ACCEPTED) == (case["kind"] == "positive")
                     totals[f"{case['kind']} {'as expected' if good else 'WRONG'}"] += 1

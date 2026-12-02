@@ -230,7 +230,10 @@ def test_scenario_a_audio_synchronization(page, env: Env, monkeypatch) -> None:
     expect(result.locator("[data-stat=sections]")).to_have_text("All three agree")
     expect(result.locator("[data-stat=agreement]")).to_be_visible()
     result.locator("[data-sync-evidence] summary").click()
-    expect(result.locator("[data-sync-sections]")).to_contain_text("agrees · agrees · agrees")
+    expect(result.locator("[data-sync-sections]")).to_contain_text(
+        "beginning agrees · middle agrees · end agrees"
+    )
+    expect(result.locator("[data-sync-sections]")).to_contain_text("line up with the start")
     expect(result.locator("[data-sync-evidence]")).to_contain_text("shown for information")
     expect(result).to_contain_text("not a probability")
     samples = result.locator("[data-sync-samples]")

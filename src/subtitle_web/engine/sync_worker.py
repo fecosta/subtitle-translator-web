@@ -51,6 +51,8 @@ WINDOWS_PER_CHUNK = 10000  # 100 s of audio per read (FFsubsync's buffer size)
 RUNNER_UP_EXCLUSION_SECONDS = 2.0
 # Audio method: the subtitle is also aligned in three parts of equal display time.
 SECTIONS = ("beginning", "middle", "end")
+# A section's edge: the latest offset keeping this share of its best above-baseline fit.
+EDGE_SHARE = 0.9
 MAX_REFERENCE_SUBTITLE_BYTES = 20 * 1024 * 1024
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 
@@ -340,17 +342,24 @@ def sections(
     the whole analysis, how much detected speech falls under that section's
     entries at every offset, and reports:
 
-    * ``speech_seconds`` at the proposed correction and ``chance_seconds``,
-      what unrelated timing would put under it given the speech density;
+    * ``speech_seconds`` at the proposed correction and ``baseline_seconds``,
+      the median over all offsets: what the section overlaps at unrelated
+      offsets, measured where its own entries fall (dense music or effects
+      raise it);
     * ``best_offset_seconds`` and ``speech_seconds_at_best``: the offset that
       fits the section best (of equally good ones, the nearest to the
       correction), and ``near_speech_seconds``, the best within ``window``
       samples of the correction;
-    * ``retained``: the share of the section's best above-chance fit that is
+    * ``retained``: the share of the section's best above-baseline fit that is
       reached within ``window`` of the correction. Subtitles stay on screen
-      after the speech ends, so a section's best fit is often a plateau a
+      after the speech ends, so a section's best fit is a plateau up to a
       second wide; ``retained`` stays near 1 on such a plateau and drops when
-      another offset fits the section clearly better (a cut, an edit, drift).
+      another offset fits the section clearly better (a cut, an edit, drift);
+    * ``edge_offset_seconds``: the latest offset that keeps ``EDGE_SHARE`` of
+      that fit, where the section's subtitles start losing the beginning of
+      the speech. On a plateau it marks where the speech starts, so the edges
+      of the three sections show whether they need the same correction even
+      when each plateau contains the proposed one.
 
     It reuses the speech already detected: nothing is decoded again.
     """
@@ -364,8 +373,8 @@ def sections(
     on = np.nonzero(sub)[0]
     if len(ref) == 0 or len(on) < len(SECTIONS):
         return []
-    density = float(ref.mean())
-    size = 1 << math.ceil(math.log2(len(sub) + len(ref) + 1))
+    # Long enough that no shift within +-max_offset wraps around the circular correlation.
+    size = 1 << math.ceil(math.log2(max(len(sub), len(ref)) + max_offset + 1))
     ref_ft = np.fft.rfft(ref, size)
     shifts = np.arange(-max_offset, max_offset + 1)
     near = np.abs(shifts - offset_samples) <= window
@@ -378,9 +387,15 @@ def sections(
         top = float(hits.max())
         ties = np.flatnonzero(hits == top)
         best = int(ties[np.argmin(np.abs(shifts[ties] - offset_samples))])
-        chance = len(part) * density
+        baseline = float(np.median(hits))
         close = float(hits[near].max())
         at = offset_samples + max_offset
+        above = top > baseline
+        edge = (
+            int(shifts[np.flatnonzero(hits >= baseline + EDGE_SHARE * (top - baseline)).max()])
+            if above
+            else None
+        )
         found.append(
             {
                 "section": name,
@@ -388,11 +403,12 @@ def sections(
                 "speech_seconds": round(float(hits[at]) / SAMPLE_RATE, 2)
                 if 0 <= at < len(hits)
                 else None,
-                "chance_seconds": round(chance / SAMPLE_RATE, 2),
+                "baseline_seconds": round(baseline / SAMPLE_RATE, 2),
                 "best_offset_seconds": round(int(shifts[best]) / SAMPLE_RATE, 2),
                 "speech_seconds_at_best": round(top / SAMPLE_RATE, 2),
                 "near_speech_seconds": round(close / SAMPLE_RATE, 2),
-                "retained": round((close - chance) / (top - chance), 4) if top > chance else None,
+                "retained": round((close - baseline) / (top - baseline), 4) if above else None,
+                "edge_offset_seconds": None if edge is None else round(edge / SAMPLE_RATE, 2),
             }
         )
     return found

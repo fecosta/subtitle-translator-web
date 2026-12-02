@@ -317,6 +317,44 @@ def test_sparse_surround_speech_with_display_tails(
     assert verdict.agreement is not None and verdict.agreement >= 0.9
     assert [s["section"] for s in ev["sections"]] == ["beginning", "middle", "end"]
     assert all(s["retained"] >= engine.MIN_SECTION_RETAINED for s in ev["sections"])
+    spread = engine.edge_spread(ev["sections"])
+    assert spread is not None and spread[0] * 1000 <= engine.MAX_EDGE_SPREAD_MS / 2
+
+
+def _move(entries: list, start: float, end: float, seconds: float) -> list:
+    """Entries whose index lies in [start, end) of the subtitle move by ``seconds``."""
+    n = len(entries)
+    return [
+        (s + seconds, e + seconds, t) if start * n <= i < end * n else (s, e, t)
+        for i, (s, e, t) in enumerate(entries)
+    ]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(lambda entries: _move(entries, 2 / 3, 1.01, -0.8), id="end third 0.8 s early"),
+        pytest.param(lambda entries: _move(entries, 0.0, 1 / 3, -1.0), id="first third 1 s early"),
+        pytest.param(
+            lambda entries: [(s * 1.004, e * 1.004, t) for s, e, t in entries], id="drift x1.004"
+        ),
+    ],
+)
+def test_sparse_speech_part_off_by_a_second_is_not_a_candidate(
+    tmp_path: Path, sparse: dict[str, Path], change: Any
+) -> None:
+    """Within each third's display-time plateau, but not where the other thirds start.
+
+    The first v1.3.1 check (each third keeps its best fit near the correction)
+    accepted these: subtitles shown after the speech make that fit about a
+    second wide. The thirds' onset edges are about a second apart instead.
+    """
+    target = srt_bytes(change(sparse_entries()), offset=-2.5)
+    raw, verdict, _c = analyze(tmp_path, target, video=sparse["surround"])
+    assert verdict.outcome == "ambiguous", verdict.reasons
+    assert any("line up with the speech" in r for r in verdict.reasons)
+    spread = engine.edge_spread(raw["evidence"]["sections"])
+    assert spread is not None and spread[0] >= 0.5
 
 
 @pytest.mark.parametrize(("offset", "outcome"), [(0.0, "in_sync"), (-2.5, "candidate")])
@@ -646,7 +684,8 @@ def test_real_media_evaluation_tool(
     monkeypatch.setattr(tool.worker, "_emit", lambda event: None)
     subtitle = srt_bytes(sparse_entries(), offset=-2.5)
     cases = {c["case"]: c for c in tool.cases(subtitle, srt_bytes(unrelated_entries()))}
-    assert len(cases) == 15
+    assert len(cases) == 23
+    assert sum(c["kind"] == "boundary" for c in cases.values()) == 8
     assert cases["shift -5000 ms"]["data"] is not None
     reference = tool.speech(sparse["surround"], tmp_path)
     late = tool.run_case(reference, cases["original"]["data"], tmp_path)
@@ -657,3 +696,29 @@ def test_real_media_evaluation_tool(
         reference, cases["different cut (+4 s for the last 30 %)"]["data"], tmp_path
     )
     assert cut["outcome"] not in tool.ACCEPTED
+    early = tool.run_case(reference, cases["last third 0.8 s earlier"]["data"], tmp_path)
+    assert early["outcome"] == "ambiguous" and early["edge_spread_seconds"] >= 0.5
+
+
+def test_sections_do_not_wrap_around_on_short_media() -> None:
+    """A search window longer than the media must not alias far offsets onto near ones."""
+    import numpy as np
+
+    from subtitle_web.engine import sync_worker as worker
+
+    lines = [(10, 21), (42, 9), (67, 9), (113, 22), (164, 6), (181, 12), (217, 17), (259, 11)]
+    lines += [(283, 19), (337, 6), (355, 14), (391, 22), (440, 13), (476, 18), (523, 9)]
+    lines += [(567, 20), (630, 20), (668, 12), (711, 18)]
+    speech = np.zeros(800)
+    subtitle = np.zeros(800)
+    for start, length in lines:  # 8 s of irregular dialogue
+        speech[start : start + length] = 1.0
+        subtitle[start + 30 : start + 38 + length] = 1.0  # shown 0.3 s late and for longer
+    # 30 s window: before the fix, an offset ~20 s away aliased onto the correction.
+    found = worker.sections(speech, subtitle, offset_samples=-30, max_offset=3000, window=30)
+    assert [s["section"] for s in found] == ["beginning", "middle", "end"]
+    for part in found:
+        assert part["best_offset_seconds"] == pytest.approx(-0.3, abs=0.1)
+        assert part["retained"] == 1.0
+        assert -0.4 <= part["edge_offset_seconds"] <= 0.0
+    assert engine.edge_spread(found)[0] <= 0.1

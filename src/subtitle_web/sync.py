@@ -1092,6 +1092,7 @@ class SyncService:
             "agreement": result.get("agreement"),
             "section_tolerance_ms": engine.SECTION_TOLERANCE_MS,
             "min_section_retained": engine.MIN_SECTION_RETAINED,
+            "max_edge_spread_ms": engine.MAX_EDGE_SPREAD_MS,
             "samples": result.get("samples") or [],
             "timing": result.get("timing") or {},
             "media": result.get("media") or {},

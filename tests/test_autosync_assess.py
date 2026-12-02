@@ -20,16 +20,24 @@ from .sync_fixtures import srt_bytes
 TARGET = srt_bytes()
 
 
-def section(name: str, *, retained: float | None = 1.0, best: float = 0.11) -> dict[str, Any]:
+def section(
+    name: str,
+    *,
+    retained: float | None = 1.0,
+    best: float = 0.11,
+    edge: float | None = 0.3,
+    at_best: float = 180.0,
+) -> dict[str, Any]:
     return {
         "section": name,
         "subtitle_seconds": 930.0,
         "speech_seconds": 180.0,
-        "chance_seconds": 79.0,
+        "baseline_seconds": 79.0,
         "best_offset_seconds": best,
-        "speech_seconds_at_best": 180.0,
+        "speech_seconds_at_best": at_best,
         "near_speech_seconds": 180.0,
         "retained": retained,
+        "edge_offset_seconds": edge,
     }
 
 
@@ -139,11 +147,61 @@ def test_a_nearly_equal_fit_elsewhere_does_not_count_against_the_correction() ->
     assert judge(film_evidence(sections=parts)).outcome == "candidate"
 
 
+def test_sections_that_line_up_with_the_speech_apart_are_ambiguous() -> None:
+    """Each third keeps its fit at the correction, but one starts 0.7 s off the others."""
+    parts = [section("beginning"), section("middle", edge=0.35), section("end", edge=1.0)]
+    verdict = judge(film_evidence(sections=parts))
+    assert verdict.outcome == "ambiguous"
+    assert verdict.reasons == [
+        "The beginning and the end of the subtitle line up with the speech 0.70 s apart "
+        "(at most 0.4 s), so one correction does not fit the whole subtitle"
+    ]
+    assert engine.edge_spread(parts) == (0.7, "beginning", "end")
+
+
+def test_sections_within_the_edge_spread_agree() -> None:
+    """Correct alignments of real media measured at most 0.32 s between the thirds."""
+    parts = [
+        section("beginning", edge=0.6),
+        section("middle", edge=0.45),
+        section("end", edge=0.25),
+    ]
+    assert judge(film_evidence(sections=parts)).outcome == "candidate"
+
+
+def test_sections_recorded_without_edges_are_judged_without_the_spread() -> None:
+    parts = [section(name, edge=None) for name in ("beginning", "middle", "end")]
+    assert engine.edge_spread(parts) is None
+    assert judge(film_evidence(sections=parts)).outcome == "candidate"
+
+
 def test_a_section_without_detected_speech_is_insufficient() -> None:
-    parts = [section("beginning"), section("middle"), section("end", retained=None)]
+    parts = [section("beginning"), section("middle"), section("end", retained=None, at_best=0.0)]
     verdict = judge(film_evidence(sections=parts))
     assert verdict.outcome == "insufficient"
-    assert "The end of the subtitle has too little detected speech under it" in verdict.reasons[0]
+    assert verdict.reasons[0].startswith("No detected speech falls under the end of the subtitle")
+
+
+def test_a_section_that_fits_no_offset_better_than_unrelated_ones_is_low_quality() -> None:
+    """Speech under it everywhere (or nowhere distinct): the section confirms nothing."""
+    parts = [section("beginning"), section("middle", retained=None, edge=None), section("end")]
+    verdict = judge(film_evidence(sections=parts))
+    assert verdict.outcome == "low_quality"
+    assert "The middle of the subtitle fits no offset better than unrelated offsets do" in (
+        verdict.reasons
+    )
+
+
+def test_agreement_counts_only_subtitle_time_within_the_video() -> None:
+    """Entries past the end of the video cannot overlap speech and are left out."""
+    ev = film_evidence(subtitle_seconds_in_range=2000.0)
+    share, agreement = engine.audio_agreement(ev)
+    expected = 2000.0 * 692.6 / 8177.2
+    assert share == pytest.approx(540.5 / 692.6)
+    assert agreement == pytest.approx((540.5 - expected) / (692.6 - expected))
+    short = film_evidence(subtitle_seconds_in_range=600.0, overlap_seconds=500.0)
+    share, _ = engine.audio_agreement(short)
+    assert share == pytest.approx(500.0 / 600.0)
 
 
 def test_sections_that_could_not_be_measured_are_insufficient() -> None:
