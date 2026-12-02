@@ -25,6 +25,12 @@ v1.2 details, validation, backup and rollback references are in
 verification covered real media and the real NAS. See
 [v1.3 Auto Sync](#v13-auto-sync-2026-12-0102) below.
 
+**v1.3.1 (audio assessment correction)** is on branch
+`fix/v1.3.1-audio-sync-quality`, candidate image `:6729fc4` (`3deb9cc8b4a6`).
+It is **not deployed** and awaits review, product-owner playback acceptance
+and a separately authorized deployment. See
+[v1.3.1](#v131-real-media-audio-assessment-correction-2026-12-02) below.
+
 ## Stages
 
 - [x] 1. Repository and host investigation (read-only)
@@ -259,7 +265,7 @@ Final verification (2026-12-02):
       - Private use carries no obligation; distributing the image would.
 - [x] Candidate rebuilt from `231e14f` (`6951710f835e`). Real media, read-only,
       and a disposable folder on the real CIFS share are both covered in
-      [auto-sync.md](auto-sync.md#real-media-evaluation-2026-12-02) and the
+      [auto-sync.md](auto-sync.md#real-media-evaluation-of-v130-2026-12-02) and the
       runbook [§14d](deployment.md#14d-update-to-v13-auto-sync).
       - Reference subtitles classify real films correctly.
       - The audio method is classified *low quality* on every real film, even
@@ -271,6 +277,66 @@ Final verification (2026-12-02):
 
 Not verified: perceptual quality in playback, MacBook acceptance over LAN and
 Tailscale (after deployment), Safari and Firefox, and an x86-64 image.
+
+## v1.3.1 Real-media audio assessment correction (2026-12-02)
+
+Branch `fix/v1.3.1-audio-sync-quality`, from `0f9891b`. Details and figures:
+[auto-sync.md](auto-sync.md#real-media-audio-assessment-correction-v131).
+
+- [x] Root cause measured on 14 real media, read-only. v1.3.0's audio
+      assessment compared the overlap with a maximum that detected speech
+      cannot reach: speech was 24–74 % of subtitle time, so even a perfect
+      alignment scored at most 0.14–0.42 agreement. The peak margin was
+      flattened by display time (1.83–2.71). The offsets were consistent
+      within 10 ms across controlled shifts and frame-rate conversions.
+- [x] Audio preprocessing compared (VAD modes 1–3, centre channel) and left
+      unchanged.
+- [x] Assessment (`c17584c`): overlap and agreement against the shorter of
+      speech and subtitle time (thresholds unchanged); the beginning ·
+      middle · end check; peak margin for information only; a warning on
+      audio corrections of at most 300 ms. Reference subtitles and v1.3.0
+      audio evidence keep the v1.3.0 rules.
+- [x] Interface (`3c4d308`), local evaluation tool `tests/realmedia_eval.py`
+      (`f5c5e1d`), version 1.3.1 (`0713b33`).
+- [x] One independent review (read-only). Findings:
+      - The part check missed misfits under about a second (display-time
+        plateau): a third moved by 0.8 s, a small drift, a short cut. The
+        docs overstated it.
+      - The film-wide density was the wrong chance level for a part.
+      - A part with no distinct fit was reported as having too little speech.
+      - The part correlation could alias on media shorter than the search
+        range.
+      - Interface condition and labels, missing tests, doc wording and a
+        light fingerprint in the media table.
+- [x] One remediation pass (`6729fc4`):
+      - Onset edges: the three parts must line up within 0.4 s, a limit
+        chosen on the calibration set only.
+      - Median baseline per part.
+      - No distinct fit is *low quality*.
+      - Correlation padding.
+      - Interface: section names, the new rule, and the same evidence
+        condition as the assessment.
+      - Eight boundary cases in the tool, and tests for each finding.
+- [x] Offline evaluation (calibration 6 media, evaluation 8):
+      - Positives accepted: 0 / 124 → 124 / 124 (all of each medium's).
+      - Negatives rejected: 84 / 84.
+      - Boundary cases: a third off by 0.8–1 s 42 / 42, 1.5 s drift 13 / 14,
+        a third 0.5 s off 11 / 14. A cut on the last 10–15 % is never
+        detected (0 / 28), and is documented as a limitation.
+      - Reference-subtitle regression: 60 / 60 identical to v1.3.0.
+      - English subtitles against the audio: 12 / 12 accepted.
+- [x] Container comparison with the compose limits, library bound
+      read-only from the NAS, 12 cases. v1.3.0 classified every audio case
+      *low quality*. v1.3.1 gives candidates or *already synchronized* on
+      real media, and rejects the controlled other-film and different-cut
+      cases. Resources are equal, every file was unchanged, and no
+      container logged an error.
+- [x] Tests: 438 passed, browser tests passed, ruff and `node --check` clean.
+- [x] Playback package for the product owner: 3 media, original and
+      candidate, outside the library and outside Git.
+
+Not verified: perceptual quality in playback (the package is ready, not
+watched), MacBook acceptance, deployment.
 
 ## Consolidated review (2026-11-28/29)
 
