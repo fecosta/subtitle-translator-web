@@ -24,6 +24,13 @@ docs/auto-sync.md for the fixture measurements behind each threshold):
   Unrelated subtitles measured 1.03–1.40; correct alignments 2.5–8.7;
 * the engine's own success flag and score sign, and the consistency between
   the offset FFsubsync reports and the cross-correlation peak.
+
+The audio method (v1.3.1) is judged differently, because voice activity
+detection finds only part of a real film's dialogue and real subtitles stay
+on screen after the speech ends: overlap and agreement are measured against
+the largest overlap the detected speech allows (``audio_agreement``), and
+instead of the peak margin the beginning, middle and end of the subtitle,
+each aligned on its own, must find the same correction (``_assess_audio``).
 """
 
 from __future__ import annotations
@@ -67,8 +74,17 @@ MIN_SUBTITLE_SECONDS = 20.0
 MIN_OVERLAP = 0.5
 MIN_AGREEMENT = 0.4
 MIN_PEAK_MARGIN = 2.0
+# Audio method: within this of the proposed correction, each of the beginning,
+# middle and end of the subtitle must keep this share of its own best
+# above-chance fit (docs/auto-sync.md, "Quality assessment").
+SECTION_TOLERANCE_MS = 300
+MIN_SECTION_RETAINED = 0.9
 # A correction whose largest displacement is at most this is "already in sync".
 IN_SYNC_MS = 100
+# Audio method: subtitles shown up to about 0.3 s before the speech on purpose
+# are moved onto its start (measured: a 0.2 s lead-in gives +190 ms), so a
+# correction this small may not fix an error and is flagged for a playback check.
+AUDIO_SMALL_MS = 300
 # FFsubsync's own output must agree with the application's transformation.
 CROSSCHECK_TOLERANCE_MS = 2
 # FFsubsync caps each cue at 10 s when it parses a subtitle (its default
@@ -643,6 +659,111 @@ def crosscheck(engine_srt: bytes, candidate: TimingResult) -> tuple[bool | None,
     return True, None
 
 
+def _assess_overlap_and_peak(
+    raw: dict[str, Any], ev: dict[str, Any], found: dict[str, list[str]]
+) -> float | None:
+    """Reference subtitles (and audio analyses recorded before v1.3.1): v1.3.0 rules."""
+    overlap = ev.get("overlap_after")
+    density = ev.get("reference_speech_fraction")
+    agreement = None
+    if overlap is None:
+        found["low_quality"].append("The corrected subtitle does not overlap the reference")
+    else:
+        if overlap < MIN_OVERLAP:
+            found["low_quality"].append(
+                f"Only {overlap:.0%} of the corrected subtitle time overlaps "
+                + ("detected speech" if raw.get("mode") == "audio" else "the reference subtitles")
+            )
+        if density is not None and density < 1.0:
+            agreement = (overlap - density) / (1.0 - density)
+            if agreement < MIN_AGREEMENT:
+                found["low_quality"].append(
+                    f"The overlap is barely above what unrelated timing gives by chance "
+                    f"(chance-corrected agreement {agreement:.2f})"
+                )
+    margin = ev.get("peak_margin")
+    if margin is None or margin < MIN_PEAK_MARGIN:
+        found["ambiguous"].append(
+            "Other offsets fit almost as well as the chosen one"
+            + (f" (peak margin {margin:.2f})" if margin is not None else "")
+        )
+    return agreement
+
+
+def audio_agreement(ev: dict[str, Any]) -> tuple[float | None, float | None]:
+    """``(overlap share, agreement)`` of an audio analysis, measured against what is reachable.
+
+    Voice activity detection finds only part of the dialogue (on real films
+    8–30 % of the running time, less than the subtitles' display time), so
+    even a perfect alignment cannot put every subtitle second on detected
+    speech. The overlap is therefore taken as a share of the shorter of the
+    two (detected speech or subtitle time), and agreement is chance-corrected
+    against that reachable maximum: ``(overlap - expected) / (shorter -
+    expected)``, where ``expected`` is what unrelated timing overlaps by
+    chance. When the detected speech is at least as long as the subtitle
+    time this is exactly the v1.3.0 chance-corrected agreement.
+    """
+    subtitle = float(ev.get("subtitle_seconds_in_range") or 0.0)
+    speech = float(ev.get("reference_speech_seconds") or 0.0)
+    total = float(ev.get("reference_seconds") or 0.0)
+    both = float(ev.get("overlap_seconds") or 0.0)
+    shorter = min(subtitle, speech)
+    if shorter <= 0 or total <= 0:
+        return None, None
+    expected = subtitle * speech / total
+    agreement = (both - expected) / (shorter - expected) if shorter > expected else None
+    return both / shorter, agreement
+
+
+def _assess_audio(ev: dict[str, Any], offset_ms: int, found: dict[str, list[str]]) -> float | None:
+    """Audio method (v1.3.1): reachable overlap, agreement and the three sections.
+
+    The peak margin is not required here: subtitles stay on screen after the
+    speech ends, which flattens the alignment peak, so correct alignments of
+    real films measure about 2 (docs/auto-sync.md). The sections are the
+    stronger check against "another offset fits as well": each third of the
+    subtitle must find, on its own, the same correction.
+    """
+    share, agreement = audio_agreement(ev)
+    speech_shorter = float(ev.get("reference_speech_seconds") or 0.0) <= float(
+        ev.get("subtitle_seconds_in_range") or 0.0
+    )
+    if share is None:
+        found["low_quality"].append("The corrected subtitle does not overlap detected speech")
+    elif share < MIN_OVERLAP:
+        found["low_quality"].append(
+            f"Only {share:.0%} of the detected speech falls within the corrected subtitle time"
+            if speech_shorter
+            else f"Only {share:.0%} of the corrected subtitle time overlaps detected speech"
+        )
+    if share is not None and (agreement is None or agreement < MIN_AGREEMENT):
+        found["low_quality"].append(
+            "The overlap is barely above what unrelated timing gives by chance"
+            + (f" (agreement {agreement:.2f})" if agreement is not None else "")
+        )
+    parts = ev.get("sections") or []
+    if len(parts) < 3:
+        found["insufficient"].append(
+            "The beginning, middle and end of the subtitle could not be checked separately"
+        )
+    for part in parts:
+        retained = part.get("retained")
+        if retained is None:
+            found["insufficient"].append(
+                f"The {part['section']} of the subtitle has too little detected speech under it "
+                "to confirm the correction"
+            )
+        elif retained < MIN_SECTION_RETAINED:
+            delta = round(float(part["best_offset_seconds"]) * 1000) - offset_ms
+            found["ambiguous"].append(
+                f"The {part['section']} of the subtitle fits clearly better "
+                f"{abs(delta) / 1000:.2f} s {'later' if delta > 0 else 'earlier'} than the "
+                f"proposed correction (the correction keeps {max(retained, 0):.0%} of that fit), "
+                "so one correction does not fit the whole subtitle"
+            )
+    return agreement
+
+
 def assess(
     raw: dict[str, Any],
     *,
@@ -703,30 +824,10 @@ def assess(
         )
     if score is None:
         warnings.append("FFsubsync did not report an alignment score")
-    overlap = ev.get("overlap_after")
-    density = ev.get("reference_speech_fraction")
-    agreement = None
-    if overlap is None:
-        found["low_quality"].append("The corrected subtitle does not overlap the reference")
+    if raw.get("mode") == "audio" and "overlap_seconds" in ev:
+        agreement = _assess_audio(ev, offset_ms, found)
     else:
-        if overlap < MIN_OVERLAP:
-            found["low_quality"].append(
-                f"Only {overlap:.0%} of the corrected subtitle time overlaps "
-                + ("detected speech" if raw.get("mode") == "audio" else "the reference subtitles")
-            )
-        if density is not None and density < 1.0:
-            agreement = (overlap - density) / (1.0 - density)
-            if agreement < MIN_AGREEMENT:
-                found["low_quality"].append(
-                    f"The overlap is barely above what unrelated timing gives by chance "
-                    f"(chance-corrected agreement {agreement:.2f})"
-                )
-    margin = ev.get("peak_margin")
-    if margin is None or margin < MIN_PEAK_MARGIN:
-        found["ambiguous"].append(
-            "Other offsets fit almost as well as the chosen one"
-            + (f" (peak margin {margin:.2f})" if margin is not None else "")
-        )
+        agreement = _assess_overlap_and_peak(raw, ev, found)
     if abs(float(raw.get("offset_seconds") or 0.0)) >= max_offset_seconds - 0.05:
         found["low_quality"].append(
             f"The offset is at the {max_offset_seconds:.0f} s search limit; the true offset "
@@ -748,5 +849,11 @@ def assess(
             warnings,
             span,
             agreement,
+        )
+    if raw.get("mode") == "audio" and largest <= AUDIO_SMALL_MS:
+        warnings.append(
+            f"This is a small correction ({largest} ms). Subtitles are often shown slightly "
+            "before the speech on purpose, and audio alignment moves them onto its start, so "
+            "this may not fix an error. Check in playback before applying it."
         )
     return Assessment("candidate", [], warnings, span, agreement)

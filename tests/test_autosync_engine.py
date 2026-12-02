@@ -23,11 +23,21 @@ import pytest
 from subtitle_web.engine import autosync as engine
 from subtitle_web.engine.timing import decode_for_parsing, transform_srt
 
-from .sync_fixtures import dialogue, make_video, srt_bytes, unrelated_entries
+from .sync_fixtures import (
+    dialogue,
+    make_sparse_video,
+    make_video,
+    sparse_entries,
+    srt_bytes,
+    unrelated_entries,
+)
 
 pytestmark = pytest.mark.ffmpeg
 
 AUDIO_TOLERANCE_MS = 100  # requirement: 250 ms; measured: 10 ms
+# Sparse speech with real display tails: the fit is flat on the early side by up
+# to the tail, so the requirement itself is the bound (measured: 10-130 ms).
+SPARSE_TOLERANCE_MS = 250
 REFERENCE_TOLERANCE_MS = 20  # requirement: 100 ms; measured: 0 ms
 NTSC_FILM = 24000 / 1001  # the "23.976" frame rate
 
@@ -70,6 +80,7 @@ def analyze(
         "max_file_mb": 64,
         "nice": 10,
         "min_reference_seconds": 30,
+        "section_window_seconds": engine.SECTION_TOLERANCE_MS / 1000,
         **request,
     }
     fds: tuple[int, ...] = ()
@@ -247,6 +258,101 @@ def test_unrelated_subtitle_is_never_a_candidate(
         _raw, verdict, _c = analyze(tmp_path, target, mode="subtitle", reference=srt_bytes())
     assert verdict.outcome in ("low_quality", "ambiguous"), verdict.reasons
     assert verdict.reasons
+
+
+# ---- v1.3.1: real-media-like sparse speech (docs/auto-sync.md, "Real-media evaluation")
+
+
+@pytest.fixture(scope="module")
+def sparse(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    root = tmp_path_factory.mktemp("sync-sparse")
+    return {
+        # Dialogue only in the centre channel, a louder music bed and noise in the others.
+        "surround": make_sparse_video(root / "surround.mkv", layout="5.1", bed=0.2, noise=0.05),
+        # One channel: the bed under the dialogue (background music).
+        "music": make_sparse_video(root / "music.mkv", layout="mono", bed=0.08, noise=0.02),
+    }
+
+
+def sparse_residual_ms(candidate: Any) -> int:
+    """Largest error of the corrected sample entries against the sparse fixture's true timing."""
+    truth = sparse_entries()
+    assert candidate.entries == len(truth)
+    return max(
+        abs(s.adjusted_start - round(truth[s.index - 1][0] * 1000)) for s in candidate.samples
+    )
+
+
+def v130_findings(raw: dict[str, Any]) -> dict[str, list[str]]:
+    """What the v1.3.0 rules (overlap of subtitle time, peak margin) would have found."""
+    found: dict[str, list[str]] = {key: [] for key in engine.OUTCOMES}
+    engine._assess_overlap_and_peak(raw, raw["evidence"], found)
+    return {key: reasons for key, reasons in found.items() if reasons}
+
+
+@pytest.mark.parametrize(
+    ("scale", "offset", "outcome"),
+    [
+        (1.0, 0.0, "in_sync"),
+        (1.0, -2.5, "candidate"),  # subtitle late by 2.5 s
+        (25 / NTSC_FILM, 1.0, "candidate"),  # PAL subtitle, also early by 1 s
+    ],
+)
+def test_sparse_surround_speech_with_display_tails(
+    tmp_path: Path, sparse: dict[str, Path], scale: float, offset: float, outcome: str
+) -> None:
+    """The real-film failure of v1.3.0: little detected speech, subtitles shown longer than it."""
+    target = srt_bytes(sparse_entries(), scale=scale, offset=offset)
+    raw, verdict, candidate = analyze(tmp_path, target, video=sparse["surround"])
+    ev = raw["evidence"]
+    # Detected speech is short of the subtitle time, as on real films ...
+    assert ev["reference_speech_fraction"] < 0.2
+    assert ev["reference_speech_seconds"] < 0.6 * ev["subtitle_seconds"]
+    # ... which v1.3.0 judged as a poor alignment ...
+    assert set(v130_findings(raw)) & {"low_quality", "ambiguous"}
+    # ... although the correction is right and every section confirms it.
+    assert verdict.outcome == outcome, verdict.reasons
+    assert raw["scale"] == pytest.approx(scale, rel=1e-5)
+    assert sparse_residual_ms(candidate) <= SPARSE_TOLERANCE_MS
+    assert verdict.agreement is not None and verdict.agreement >= 0.9
+    assert [s["section"] for s in ev["sections"]] == ["beginning", "middle", "end"]
+    assert all(s["retained"] >= engine.MIN_SECTION_RETAINED for s in ev["sections"])
+
+
+@pytest.mark.parametrize(("offset", "outcome"), [(0.0, "in_sync"), (-2.5, "candidate")])
+def test_sparse_speech_under_background_music(
+    tmp_path: Path, sparse: dict[str, Path], offset: float, outcome: str
+) -> None:
+    raw, verdict, candidate = analyze(
+        tmp_path, srt_bytes(sparse_entries(), offset=offset), video=sparse["music"]
+    )
+    assert verdict.outcome == outcome, verdict.reasons
+    assert sparse_residual_ms(candidate) <= SPARSE_TOLERANCE_MS
+
+
+def test_sparse_speech_unrelated_subtitle_is_rejected(
+    tmp_path: Path, sparse: dict[str, Path]
+) -> None:
+    unrelated = [(s + 1.0, e + 1.0, t) for s, e, t in unrelated_entries(seed=5)]
+    unrelated += [(s + 200.0, e + 200.0, t) for s, e, t in unrelated_entries(seed=6)]
+    _raw, verdict, _c = analyze(tmp_path, srt_bytes(unrelated), video=sparse["surround"])
+    assert verdict.outcome == "low_quality", verdict.reasons
+    assert not verdict.applicable
+
+
+def test_sparse_speech_different_cut_is_not_a_candidate(
+    tmp_path: Path, sparse: dict[str, Path]
+) -> None:
+    """A release with 4 s more footage in its last third: no single correction fits."""
+    entries = sparse_entries()
+    cut = entries[2 * len(entries) // 3][0]
+    moved = [(s + 4.0, e + 4.0, t) if s >= cut else (s, e, t) for s, e, t in entries]
+    raw, verdict, _c = analyze(tmp_path, srt_bytes(moved), video=sparse["surround"])
+    assert verdict.outcome == "ambiguous", verdict.reasons
+    assert any("The end of the subtitle fits clearly better" in r for r in verdict.reasons)
+    end = raw["evidence"]["sections"][-1]
+    assert end["retained"] < engine.MIN_SECTION_RETAINED
+    assert abs(end["best_offset_seconds"] - raw["offset_seconds"] + 4.0) < 1.5
 
 
 def test_silent_audio_is_insufficient(tmp_path: Path, videos: dict[str, Path]) -> None:
