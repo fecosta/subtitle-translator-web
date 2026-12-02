@@ -226,6 +226,12 @@ def test_scenario_a_audio_synchronization(page, env: Env, monkeypatch) -> None:
     measured = offset_seconds(result.locator("[data-stat=offset]").inner_text())
     assert abs(measured - (-1.8)) <= AUDIO_TOLERANCE
     expect(result.locator("[data-stat=scale]")).to_have_text("No change")
+    # v1.3.1: the audio method shows its agreement and the three sections, not the peak margin.
+    expect(result.locator("[data-stat=sections]")).to_have_text("All three agree")
+    expect(result.locator("[data-stat=agreement]")).to_be_visible()
+    result.locator("[data-sync-evidence] summary").click()
+    expect(result.locator("[data-sync-sections]")).to_contain_text("agrees · agrees · agrees")
+    expect(result.locator("[data-sync-evidence]")).to_contain_text("shown for information")
     expect(result).to_contain_text("not a probability")
     samples = result.locator("[data-sync-samples]")
     for section in ("Beginning", "Middle", "End"):
@@ -253,6 +259,8 @@ def test_scenario_b_reference_synchronization(page, env: Env) -> None:
     assert abs(offset_seconds(result.locator("[data-stat=offset]").inner_text()) + 3.2) <= 0.02
     expect(result.locator("[data-stat=scale]")).to_have_text("×1.042709")
     expect(result).to_contain_text("subtitle timed for 25 fps, video 23.976 fps")
+    expect(result.locator("[data-stat=sections]")).to_have_count(0)  # v1.3.0 evidence, unchanged
+    expect(result).to_contain_text("Peak margin")
     displacement = result.locator("[data-sync-displacement]")
     for part in ("beginning", "middle", "end"):
         expect(displacement).to_contain_text(part)
