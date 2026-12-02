@@ -50,7 +50,9 @@ export function syncSamplesTable(analysis) {
   if (!samples.length) return "";
   const total = analysis.timing?.entries || samples[samples.length - 1].index;
   let last = "";
-  return html`<div class="table-wrap plan-table"><table class="table compact table-cards" data-sync-samples>
+  // The preview scrolls on its own: focusable, so the keyboard can scroll it too.
+  return html`<div class="table-wrap plan-table" tabindex="0" role="region" aria-label="Timing preview" data-sync-preview>
+    <table class="table compact table-cards" data-sync-samples>
     <thead><tr><th class="num">#</th><th>Original</th><th>Synchronized</th><th class="num">Moved</th><th>Text</th></tr></thead>
     <tbody>${samples.map((e) => {
       const section = sectionOf(e.index, total);
@@ -226,6 +228,17 @@ export function autoSyncDialog(item, filename, { onStarted } = {}) {
     }
   };
 
+  // Busy buttons use aria-disabled, not disabled, so a keyboard user keeps focus on them.
+  const busy = (el) => el.getAttribute("aria-disabled") === "true";
+  const setBusy = (el, value) => (value ? el.setAttribute("aria-disabled", "true") : el.removeAttribute("aria-disabled"));
+  // When the focused control was replaced or hidden, focus goes back to Analyze.
+  const keepFocus = () => {
+    const active = document.activeElement;
+    if (closed || (active && active !== document.body && active !== modal.dialog)) return;
+    const analyzeButton = $("[data-sync-analyze]", root);
+    if (analyzeButton && !analyzeButton.disabled) analyzeButton.focus({ preventScroll: true });
+  };
+
   const selectedRef = () => {
     const input = root.querySelector("input[name=sync-ref]:checked");
     return input ? choices[Number(input.value)]?.ref : null;
@@ -287,20 +300,26 @@ export function autoSyncDialog(item, filename, { onStarted } = {}) {
       if (closed) return;
       const item0 = job.items[0];
       if (LIVE.has(job.status) || job.control) {
-        setHTML($("[data-sync-area]", root), html`<div class="stack-sm" data-sync-progress>
-          <div class="progress-inline">${progressBar(0, 0, { label: "Analysis progress", indeterminate: true })}
-            <span>${job.status === "pending" ? "Queued" : "Analyzing"}</span></div>
-          <p class="small muted">${job.current_item || "Waiting for the worker…"}</p>
-          <div><button type="button" class="btn btn-sm btn-danger" data-sync-cancel>${icon("stop", { size: 14 })} Cancel analysis</button>
-            <a class="btn btn-sm btn-ghost" href="#/jobs/${job.id}">Job #${job.id}</a></div></div>`);
+        const area = $("[data-sync-area]", root);
+        if (!$("[data-sync-progress]", area)) {
+          setHTML(area, html`<div class="stack-sm" data-sync-progress>
+            <div class="progress-inline">${progressBar(0, 0, { label: "Analysis progress", indeterminate: true })}
+              <span data-sync-state></span></div>
+            <p class="small muted" data-sync-current></p>
+            <div><button type="button" class="btn btn-sm btn-danger" data-sync-cancel>${icon("stop", { size: 14 })} Cancel analysis</button>
+              <a class="btn btn-sm btn-ghost" href="#/jobs/${job.id}">Job #${job.id}</a></div></div>`);
+        }
+        $("[data-sync-state]", area).textContent = job.status === "pending" ? "Queued" : "Analyzing";
+        $("[data-sync-current]", area).textContent = job.current_item || "Waiting for the worker…";
         timer = setTimeout(poll, 1000);
         return;
       }
       const id = item0?.validation?.analysis_id;
       jobId = null;
-      $("[data-sync-analyze]", root).disabled = false;
+      setBusy($("[data-sync-analyze]", root), false);
       if (id) {
         await loadAnalysis(id);
+        keepFocus();
       } else {
         analysis = null;
         setHTML($("[data-sync-area]", root), job.status === "cancelled"
@@ -310,6 +329,7 @@ export function autoSyncDialog(item, filename, { onStarted } = {}) {
                 <a href="#/jobs/${job.id}">job #${job.id}</a>, or analyze again. Nothing was changed.`)
             : errorBox(item0?.reason || job.error || "The analysis did not produce a result"));
         updateActions();
+        keepFocus();
       }
     } catch (error) {
       if (!closed) timer = setTimeout(poll, 3000);
@@ -321,8 +341,8 @@ export function autoSyncDialog(item, filename, { onStarted } = {}) {
   });
   on(root, "click", "[data-sync-analyze]", async (_ev, el) => {
     const reference = selectedRef();
-    if (!reference) return;
-    el.disabled = true;
+    if (!reference || busy(el)) return;
+    setBusy(el, true);
     analysis = null;
     updateActions();
     try {
@@ -330,12 +350,13 @@ export function autoSyncDialog(item, filename, { onStarted } = {}) {
       jobId = result.job.id;
       poll();
     } catch (error) {
-      el.disabled = false;
+      setBusy(el, false);
       setHTML($("[data-sync-area]", root), errorBox(error.message));
     }
   });
   on(root, "click", "[data-sync-cancel]", async (_ev, el) => {
-    el.disabled = true;
+    if (busy(el)) return;
+    setBusy(el, true);
     try {
       await api.post(`/api/jobs/${jobId}/cancel`, {});
     } catch (error) {
@@ -348,19 +369,22 @@ export function autoSyncDialog(item, filename, { onStarted } = {}) {
       analysis = await api.del(`/api/sync/analyses/${analysis.analysis_id}`);
       toast("Result discarded; the synchronized copy was deleted", "success");
       renderResult();
+      keepFocus();
     } catch (error) {
       toast(error.message, "danger");
     }
   });
   applyButton.addEventListener("click", async () => {
-    if (!analysis) return;
-    applyButton.disabled = true;
+    if (!analysis || busy(applyButton)) return;
+    setBusy(applyButton, true);
     const page = pageToken();
     try {
       const plan = await api.post("/api/plans/sync-apply", { analysis_ids: [analysis.analysis_id] });
       if (!page.stale()) confirmPlan(plan, { onStarted });
     } catch (error) {
       toast(error.message, "danger");
+    } finally {
+      setBusy(applyButton, false);
     }
     updateActions();
   });
@@ -511,13 +535,17 @@ export async function mountSyncReview(container, job, { onStarted } = {}) {
       if (a) resultModal(a, a.label);
     }),
     on(container, "click", "[data-sync-apply-selected]", async (_ev, el) => {
-      el.disabled = true;
+      // aria-disabled keeps focus here, so the confirmation returns to this button.
+      if (el.getAttribute("aria-disabled") === "true") return;
+      el.setAttribute("aria-disabled", "true");
       const page = pageToken();
       try {
         const plan = await api.post("/api/plans/sync-apply", { analysis_ids: picked() });
         if (!page.stale()) confirmPlan(plan, { onStarted });
       } catch (error) {
         toast(error.message, "danger");
+      } finally {
+        el.removeAttribute("aria-disabled");
       }
       refresh();
     }),

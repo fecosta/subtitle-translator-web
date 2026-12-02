@@ -487,3 +487,111 @@ def test_scenario_e_existing_functionality(page, env: Env) -> None:
     expect(card).to_contain_text("FFsubsync 0.5.1")
     page.goto(f"{env.url}/#/jobs?filter=all&category=local_write")
     expect(page.locator(".job-row").filter(has_text="Adjust timing")).to_have_count(1)
+
+
+def focused(page) -> str:
+    return page.evaluate(
+        "() => { const e = document.activeElement; return e ? e.outerHTML.slice(0, 140) : 'none'; }"
+    )
+
+
+def is_focused(page, selector: str) -> bool:
+    return page.evaluate("s => document.activeElement?.matches(s) ?? false", selector)
+
+
+def tab_to(page, selector: str, *, limit: int = 120) -> int:
+    """Press Tab until ``selector`` has focus; the number of presses it took."""
+    for count in range(1, limit + 1):
+        page.keyboard.press("Tab")
+        if is_focused(page, selector):
+            return count
+    raise AssertionError(f"{selector} is not reachable with Tab (focus: {focused(page)})")
+
+
+def test_keyboard_only_workflow(page, env: Env) -> None:
+    """Auto Sync without a pointer: open it, choose a reference, analyze, read the result and
+    preview, open and cancel the confirmation, and close; focus returns to each opener."""
+    target = env.movies / "Sync Demo (2022)" / "Sync Demo.pt-BR.srt"
+    before = sha(target)
+    close_dialogs(page)
+    page.goto(f"{env.url}/#/library?lib=movies&q=Sync%20Demo")
+    page.wait_for_selector("[data-open]")
+
+    # Open the item and its subtitle tab (arrow keys move between tabs).
+    tab_to(page, "[data-open]")
+    page.keyboard.press("Enter")
+    expect(page.locator("dialog[open]")).to_have_count(1)
+    tab_to(page, "dialog[open] [role=tab][aria-selected=true]")
+    for _ in range(8):
+        if is_focused(page, "[data-detail-tab=external]"):
+            break
+        page.keyboard.press("ArrowRight")
+    assert is_focused(page, "[data-detail-tab=external][aria-selected=true]"), focused(page)
+
+    # Open Auto Sync for the subtitle.
+    tab_to(page, f"dialog[open] [data-sync-file='{target.name}']")
+    page.keyboard.press("Enter")
+    expect(page.locator("dialog[open]")).to_have_count(2)
+    sync = page.locator("dialog[open]").last
+    expect(sync.locator("[data-sync-refs]")).to_be_visible()
+
+    # Choose the reference subtitle with the arrow keys.
+    tab_to(page, "dialog[open] [data-sync-refs] input[name=sync-ref]")
+    reference = sync.locator(".choice").filter(has_text="Sync Demo.en.srt").locator("input")
+    for _ in range(8):
+        if reference.is_checked():
+            break
+        page.keyboard.press("ArrowDown")
+    expect(reference).to_be_checked()
+
+    # Analyze; focus stays on Analyze, so the result follows it in tab order.
+    tab_to(page, "dialog[open] [data-sync-analyze]")
+    page.keyboard.press("Enter")
+    expect(sync.locator("[data-sync-result][data-outcome=candidate]")).to_be_visible(
+        timeout=120_000
+    )
+    expect(sync.locator("[data-sync-analyze]")).to_be_enabled()
+    assert is_focused(page, "dialog[open] [data-sync-analyze]"), focused(page)
+
+    # The result: evidence opens with the keyboard, the preview scrolls into view.
+    tab_to(page, "dialog[open] [data-sync-evidence] summary")
+    page.keyboard.press("Enter")
+    expect(sync.locator("[data-sync-evidence]")).to_have_attribute("open", "")
+    expect(sync.locator("[data-sync-evidence]")).to_contain_text("not a probability")
+    tab_to(page, "dialog[open] [data-sync-preview]")
+    preview = sync.locator("[data-sync-preview]")
+    expect(preview).to_have_accessible_name("Timing preview")
+    last_row = sync.locator("[data-sync-samples] tbody tr").last
+    for _ in range(3):  # End scrolls the preview to its last rows
+        page.keyboard.press("End")
+    expect(last_row).to_be_in_viewport()
+    expect(sync.locator("[data-sync-samples] .table-section").last).to_have_text("End")
+
+    # Apply opens the confirmation; Escape and Cancel both return to Apply.
+    tab_to(page, "dialog[open] [data-sync-apply]")
+    for close in ("Escape", "Cancel"):
+        page.keyboard.press("Enter")
+        expect(page.locator("dialog[open]")).to_have_count(3)
+        confirmation = page.locator("dialog[open]").last
+        expect(confirmation.locator("[data-confirm]")).to_be_visible()
+        assert page.evaluate("() => document.activeElement.closest('dialog') !== null")
+        assert not is_focused(page, "[data-sync-apply]")  # focus moved into the confirmation
+        if close == "Escape":
+            page.keyboard.press("Escape")
+        else:
+            tab_to(page, "dialog[open] [data-confirm] [data-close]")
+            page.keyboard.press("Enter")
+        expect(page.locator("dialog[open]")).to_have_count(2)
+        assert is_focused(page, "dialog[open] [data-sync-apply]"), (close, focused(page))
+
+    # Escape closes Auto Sync, then the item; focus returns to what opened each.
+    page.keyboard.press("Escape")
+    expect(page.locator("dialog[open]")).to_have_count(1)
+    assert is_focused(page, f"[data-sync-file='{target.name}']"), focused(page)
+    page.keyboard.press("Escape")
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    assert is_focused(page, "[data-open]"), focused(page)
+
+    assert sha(target) == before  # nothing was applied
+    applies = call(page, "GET", "/api/jobs?type=sync_apply&page_size=50")["data"]["jobs"]
+    assert not [j for j in applies if j["status"] in ("pending", "running")]
