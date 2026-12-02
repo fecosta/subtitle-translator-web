@@ -1,9 +1,13 @@
 # Subtitle timing adjustment, backups and restore
 
 Since v1.1 the application can shift every timestamp of an external `.srt`
-file by a constant offset, and restore earlier versions from backups. This is
-the **only** operation that replaces an existing subtitle file. Translation,
-extraction and provider downloads still never overwrite anything.
+file by a constant offset, and restore earlier versions from backups. Since
+v1.3, **Auto Sync** can find the offset (and a standard frame-rate drift)
+automatically. See [auto-sync.md](auto-sync.md). Auto Sync applies its result
+through the same replacement transaction, backups and restore described here.
+These are the **only** operations that replace an existing subtitle file.
+Translation, extraction and provider downloads still never overwrite
+anything.
 
 ## Using it
 
@@ -50,7 +54,10 @@ The offset is limited to ±10 minutes (±600 000 ms) and files to 10 MiB.
 ## Replacement transaction
 
 The plan records the subtitle (media-relative path, never a browser-supplied
-path), its SHA-256 and the SHA-256 of the adjusted result. The job then:
+path), its SHA-256 and the SHA-256 of the adjusted result. Auto Sync plans
+also record the analysis, the scale factor and the reference. They refuse a
+result whose stored copy, reference or video changed
+([auto-sync.md](auto-sync.md#safe-replacement)). The job then:
 
 1. re-reads the subtitle and refuses if its hash differs from the plan
    ("changed since the preview": make a new preview);
@@ -109,9 +116,10 @@ works, because it never touches the library.
   never sees backups as extra subtitles.
 - Metadata (`subtitle_backups` table): backup id, media-relative subtitle
   path, file name, size, SHA-256, reason (for example "before timing
-  adjustment (+1500 ms)"), the operation that created it and the time.
-  Operations record the original hash, the result hash, the offset and the
-  status.
+  adjustment (+1500 ms)" or "before Auto Sync (-3210 ms, scale ×1.042709)"),
+  the operation that created it and the time. Operations record the original
+  hash, the result hash, the offset and the status. Auto Sync operations also
+  record the scale, method and reference (shown in the history).
 - **Retention: backups are never deleted automatically.** Each adjustment or
   restore adds one backup of the version being replaced, so the full history
   stays recoverable. SRT files are small (typically 30–150 KiB). Settings →
@@ -139,6 +147,10 @@ and compare it with the file on the NAS before replacing anything.
 
 ## Not supported
 
-Automatic audio synchronization, speech recognition, progressive (drifting)
-correction, FPS conversion, text editing, merging/splitting, other subtitle
-formats, and any change to the videos or embedded tracks.
+Manual adjustment is a constant offset only. Automatic alignment to the audio
+or to a reference subtitle, and standard frame-rate drift correction, are
+provided by [Auto Sync](auto-sync.md).
+
+Not supported by either: speech recognition, piecewise (per-scene)
+alignment, non-standard drift, text editing, merging or splitting entries,
+other subtitle formats, and any change to the videos or embedded tracks.

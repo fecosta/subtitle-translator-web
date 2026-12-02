@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import json
 import os
 import sqlite3
 import stat
@@ -246,7 +247,7 @@ class SubtitleOps:
                 ).lastrowid
         except sqlite3.IntegrityError:
             raise ConflictingOperation(
-                "Another timing or restore operation is in progress for this subtitle"
+                "Another timing, restore or Auto Sync operation is in progress for this subtitle"
             ) from None
 
     def update(self, op_id: int, **fields: Any) -> None:
@@ -274,6 +275,16 @@ class SubtitleOps:
             row = conn.execute(
                 "SELECT * FROM subtitle_operations WHERE job_id = ? ORDER BY id DESC LIMIT 1",
                 (job_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def for_job_item(self, job_id: int, job_item_id: int) -> dict[str, Any] | None:
+        """The latest operation of one item of a multi-item job (Auto Sync apply)."""
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM subtitle_operations WHERE job_id = ? AND job_item_id = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (job_id, job_item_id),
             ).fetchone()
         return dict(row) if row else None
 
@@ -754,7 +765,10 @@ class SubtitlePlanner:
                         "finished_at",
                     )
                 }
-                | {"offset_text": offset_text(op["offset_ms"]) if op["offset_ms"] else None}
+                | {
+                    "offset_text": offset_text(op["offset_ms"]) if op["offset_ms"] else None,
+                    "details": _details(op.get("details_json")),
+                }
                 for op in ops
             ],
             "backups": [
@@ -766,6 +780,19 @@ class SubtitlePlanner:
                 for b in backups
             ],
         }
+
+
+def _details(raw: str | None) -> dict[str, Any] | None:
+    """Auto Sync metadata of an operation (scale, method, reference label)."""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    return {k: data.get(k) for k in ("scale", "method", "reference", "engine")}
 
 
 def offset_text(offset_ms: int) -> str:

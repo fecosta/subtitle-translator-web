@@ -72,5 +72,6 @@ export const api = {
   get: (path, params, signal) => request(path, { params, signal }),
   post: (path, body) => request(path, { method: "POST", body: body ?? {} }),
   put: (path, body) => request(path, { method: "PUT", body }),
+  del: (path) => request(path, { method: "DELETE" }),
   upload: (path, form) => request(path, { method: "POST", form }),
 };

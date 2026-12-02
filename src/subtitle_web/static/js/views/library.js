@@ -8,6 +8,7 @@ import {
 import { $, $all, debounce, fmtDate, fmtInt, html, navigate, on, setHTML } from "../dom.js";
 import { icon } from "../icons.js";
 import { readPref, writePref } from "../theme.js";
+import { autoSyncBatchDialog, autoSyncDialog } from "./auto_sync.js";
 import { mountFindSubtitles, mountHistory, providerBatchDialog, timingDialog } from "./subtitle_tools.js";
 
 // Filters survive navigation to job and plan pages within the browser session.
@@ -346,7 +347,9 @@ function externalPanel(item) {
           ${s.is_specialized_variant ? html`<div class="cell-sub">Specialized variant: not full coverage</div>` : ""}</td>
         <td class="col-actions top"><div class="track-actions">
           <button type="button" class="btn btn-xs" data-translate-file="${s.filename}" title="Open in Translate with this file as the source">${icon("translate", { size: 14 })} Translate…</button>
-          ${s.filename.toLowerCase().endsWith(".srt") ? html`<button type="button" class="btn btn-xs" data-timing-file="${s.filename}"
+          ${s.filename.toLowerCase().endsWith(".srt") ? html`${item.auto_sync ? html`<button type="button" class="btn btn-xs" data-sync-file="${s.filename}"
+            title="Align automatically to the video's audio or a reference subtitle (local analysis, review before applying)">${icon("sparkles", { size: 14 })} Auto Sync…</button>` : ""}
+          <button type="button" class="btn btn-xs" data-timing-file="${s.filename}"
             title="Shift every timestamp by a constant offset (read-only preview first)">${icon("clock", { size: 14 })} Adjust timing…</button>` : ""}</div></td>
       </tr>`)}</tbody></table></div>
     ${item.backups ? html`<p class="small">${icon("archive", { size: 14 })} ${fmtInt(item.backups)} verified backup(s).
@@ -598,6 +601,7 @@ export async function libraryView(root, params, ctx) {
             { label: "Discover embedded", icon: "search", attrs: { "data-bulk-discover": "" }, title: "Inspect embedded subtitles of this scope only (read-only)" },
             { label: "Extract PT-BR…", icon: "extract", attrs: { "data-bulk-extract-ptbr": "" }, title: "Extract embedded Brazilian Portuguese tracks (no OpenAI calls)" },
             { label: "Extract English…", icon: "extract", attrs: { "data-bulk-extract": "" }, title: "Extract embedded English tracks (no OpenAI calls)" },
+            { label: "Auto Sync…", icon: "sparkles", attrs: { "data-bulk-sync": "" }, title: "Analyze subtitle timing against the audio or a reference subtitle (local, no files changed)" },
           ],
         })}</div>` : html`<span class="muted xsmall bulk-hint">Select rows, or select all matching items, to run a batch action.</span>`}`);
   };
@@ -807,6 +811,7 @@ export async function libraryView(root, params, ctx) {
     on(dialog, "click", "[data-find-subtitles]", () => showTab("find"));
     on(dialog, "click", "[data-goto-tab]", (_ev, el) => showTab(el.dataset.gotoTab));
     on(dialog, "click", "[data-timing-file]", (_ev, el) => timingDialog(item, el.dataset.timingFile, { onStarted: started }));
+    on(dialog, "click", "[data-sync-file]", (_ev, el) => autoSyncDialog(item, el.dataset.syncFile, { onStarted: started }));
   };
 
   const reload = debounce(() => {
@@ -973,6 +978,9 @@ export async function libraryView(root, params, ctx) {
     }),
     on(root, "click", "[data-bulk-extract-ptbr]", () => {
       planExtraction(state.lib, { ...selectionPayload().body, language: "pt-BR" }, started);
+    }),
+    on(root, "click", "[data-bulk-sync]", () => {
+      autoSyncBatchDialog({ library: state.lib, selection: selectionPayload(), onStarted: started });
     }),
     on(root, "click", "[data-bulk-find]", () => {
       providerBatchDialog({ library: state.lib, selection: selectionPayload(), mode: "search", onStarted: started });

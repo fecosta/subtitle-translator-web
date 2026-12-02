@@ -69,6 +69,7 @@ class RunnerDeps:
     ops: Any = None
     backups: Any = None
     provider: Any = None
+    sync: Any = None
 
 
 class JobContext:
@@ -173,6 +174,7 @@ def _finish(
 def run_job(deps: RunnerDeps, job: dict[str, Any]) -> None:
     from .provider_jobs import JobInterrupt, run_provider_download, run_provider_search
     from .subtitle_jobs import run_subtitle_change
+    from .sync_jobs import run_sync_analysis
 
     ctx = JobContext(deps, job)
     runner = {
@@ -183,6 +185,8 @@ def run_job(deps: RunnerDeps, job: dict[str, Any]) -> None:
         "batch_translate": run_translation,
         "timing_adjust": run_subtitle_change,
         "subtitle_restore": run_subtitle_change,
+        "sync_apply": run_subtitle_change,
+        "sync_analyze": run_sync_analysis,
         "provider_search": run_provider_search,
         "provider_download": run_provider_download,
     }.get(job["type"])

@@ -1,0 +1,554 @@
+// Auto Sync (FFsubsync, local only): reference choice, analysis job with progress,
+// honest result review (raw score shown as raw), download of the synchronized copy,
+// batch analysis and per-item review. Replacing a library file always goes through
+// a server plan and explicit confirmation (backup first).
+import { api } from "../api.js";
+import {
+  badge, callout, confirmPlan, emptyState, errorBox, fmtOffset, fmtTime, loadingState, openModal, pageToken,
+  progressBar, toast,
+} from "../components.js";
+import { $, fmtDate, fmtDuration, fmtInt, fmtRelative, html, on, randomKey, setHTML } from "../dom.js";
+import { icon } from "../icons.js";
+import { timingDialog } from "./subtitle_tools.js";
+
+export const OUTCOME = {
+  candidate: ["Synchronization candidate available", "success", "checkCircle"],
+  in_sync: ["Already approximately synchronized", "info", "check"],
+  low_quality: ["Low-quality alignment", "warning", "alert"],
+  ambiguous: ["Ambiguous alignment", "warning", "alert"],
+  insufficient: ["Insufficient speech or reference data", "muted", "info"],
+  unsupported: ["Unsupported input", "muted", "info"],
+  needs_choice: ["Reference must be chosen individually", "violet", "info"],
+  failed: ["Analysis failed", "danger", "xCircle"],
+  cancelled: ["Cancelled", "muted", "stop"],
+};
+const LIVE = new Set(["pending", "running"]);
+
+export function outcomeBadge(analysis) {
+  if (analysis.status === "running") return badge("Analyzing…", "info", "", "badge-dot");
+  const [label, tone] = OUTCOME[analysis.outcome] || [analysis.outcome_label || "Unknown", "muted"];
+  return badge(label, tone, "", "badge-dot");
+}
+
+const pct = (value) => (value === null || value === undefined ? "—" : `${Math.round(value * 100)}%`);
+
+function speedText(a) {
+  if (!a.scale || Math.abs(a.scale - 1) < 1e-12) return ["No change", "no frame-rate correction"];
+  const detail = (a.scale_label || "").match(/\((.*)\)/);
+  return [`×${a.scale.toFixed(6)}`, detail ? detail[1] : "frame-rate correction"];
+}
+
+function sectionOf(index, total) {
+  if (!total || index <= Math.ceil(total / 3)) return "Beginning";
+  if (index > Math.floor((2 * total) / 3)) return "End";
+  return "Middle";
+}
+
+/** Original vs synchronized timestamps for representative entries (beginning, middle, end). */
+export function syncSamplesTable(analysis) {
+  const samples = analysis.samples || [];
+  if (!samples.length) return "";
+  const total = analysis.timing?.entries || samples[samples.length - 1].index;
+  let last = "";
+  // The preview scrolls on its own: focusable, so the keyboard can scroll it too.
+  return html`<div class="table-wrap plan-table" tabindex="0" role="region" aria-label="Timing preview" data-sync-preview>
+    <table class="table compact table-cards" data-sync-samples>
+    <thead><tr><th class="num">#</th><th>Original</th><th>Synchronized</th><th class="num">Moved</th><th>Text</th></tr></thead>
+    <tbody>${samples.map((e) => {
+      const section = sectionOf(e.index, total);
+      const head = section !== last ? html`<tr class="table-section"><th colspan="5" scope="rowgroup">${section}</th></tr>` : "";
+      last = section;
+      return html`${head}<tr class="${e.clamped ? "row-warn" : ""}">
+        <td class="num muted" data-label="Entry">${e.index}</td>
+        <td class="small mono nowrap" data-label="Original">${fmtTime(e.original_start)} → ${fmtTime(e.original_end)}</td>
+        <td class="small mono nowrap" data-label="Synchronized"><strong>${fmtTime(e.adjusted_start)} → ${fmtTime(e.adjusted_end)}</strong>
+          ${e.clamped ? badge("clamped", "warning", "Started before 00:00:00,000; starts at zero, end kept") : ""}</td>
+        <td class="num small mono nowrap" data-label="Moved">${fmtOffset(e.adjusted_start - e.original_start)}</td>
+        <td class="small wrap" data-label="Text">${e.text}</td></tr>`;
+    })}</tbody></table></div>`;
+}
+
+function evidenceDetails(a) {
+  const ev = a.evidence || {};
+  const audio = a.method === "audio";
+  return html`<details class="refine" data-sync-evidence><summary>Evidence details</summary>
+    <dl class="kv small">
+      <dt>Method</dt><dd>${a.method_label}${audio ? " · WebRTC voice activity detection" : ""}</dd>
+      <dt>Reference</dt><dd>${a.reference?.label || "—"}</dd>
+      <dt>Engine</dt><dd>${a.engine || "FFsubsync"} ${a.engine_version || ""}${a.engine_seconds ? ` · ${a.engine_seconds} s` : ""}</dd>
+      <dt>${audio ? "Speech detected" : "Reference subtitle time"}</dt><dd>${ev.reference_speech_seconds ?? "—"} s of ${ev.reference_seconds ?? "—"} s
+        (${pct(ev.reference_speech_fraction)})</dd>
+      <dt>Subtitle display time</dt><dd>${ev.subtitle_seconds ?? "—"} s</dd>
+      <dt>Overlap before → after</dt><dd>${pct(ev.overlap_before)} → ${pct(ev.overlap_after)}</dd>
+      <dt>Chance-corrected agreement</dt><dd>${a.agreement ?? "—"} <span class="muted">(0 = what unrelated timing overlaps by chance, 1 = complete; at least 0.4 required)</span></dd>
+      <dt>Peak margin</dt><dd>${ev.peak_margin ?? "—"} <span class="muted">(best alignment against the best one more than 2 s away; at least 2 required)</span></dd>
+      <dt>Raw FFsubsync score</dt><dd class="nums">${a.score !== null && a.score !== undefined ? fmtInt(Math.round(a.score)) : "—"}
+        <span class="muted">(correlation sum of 10 ms samples; not a probability or a confidence)</span></dd>
+      <dt>Runner-up / median score</dt><dd class="nums">${ev.runner_up_score !== null && ev.runner_up_score !== undefined ? fmtInt(Math.round(ev.runner_up_score)) : "—"} /
+        ${ev.median_score !== null && ev.median_score !== undefined ? fmtInt(Math.round(ev.median_score)) : "—"}</dd>
+      <dt>Output cross-check</dt><dd>${a.crosscheck?.ok === true ? "FFsubsync's own output matches the computed correction"
+        : a.crosscheck?.note || "—"}</dd>
+      ${a.media?.duration ? html`<dt>Video</dt><dd>${fmtDuration(a.media.duration)} · ${(a.media.format || []).join(", ")}</dd>` : ""}
+    </dl></details>`;
+}
+
+/** The analysis result: classification, measured correction, evidence and preview. */
+export function syncResult(a) {
+  if (a.status === "running") return loadingState("Analyzing…");
+  const [, tone] = OUTCOME[a.outcome] || ["", "muted"];
+  const ev = a.evidence || {};
+  const measured = a.offset_ms !== null && a.offset_ms !== undefined;
+  // A weak result still shows what FFsubsync found, never as a recommendation.
+  const weak = a.outcome === "low_quality" || a.outcome === "ambiguous";
+  const [speed, speedNote] = speedText(a);
+  const d = a.displacement_ms || {};
+  const reasonTone = { candidate: "success", in_sync: "info", failed: "danger", low_quality: "warning", ambiguous: "warning" }[a.outcome] || "info";
+  return html`<div class="stack-sm" data-sync-result data-outcome="${a.outcome}">
+    <div class="results-meta">${outcomeBadge(a)}
+      ${a.status === "applied" ? badge("Applied", "success") : ""}
+      ${a.status === "discarded" ? badge("Discarded", "muted") : ""}
+      ${a.expired ? badge("Expired: analyze again", "warning") : ""}
+      <span class="muted small">Analyzed ${fmtRelative(a.finished_at || a.created_at)} · ${a.method_label}
+        ${a.timing?.entries ? ` · ${fmtInt(a.timing.entries)} entries` : ""}
+        ${a.engine_seconds !== null && a.engine_seconds !== undefined ? ` · processed in ${a.engine_seconds} s` : ""}
+        ${!a.expired && a.has_candidate ? html` · kept until ${fmtDate(a.expires_at)}` : ""}</span></div>
+    ${a.current?.changed ? callout("warning", html`${a.current.reason}. This result can no longer be applied.`) : ""}
+    ${a.outcome !== "candidate" && (a.reasons?.length || a.message)
+      ? callout(reasonTone === "success" ? "info" : reasonTone, a.reasons?.length > 1
+        ? html`<ul class="sync-reasons">${a.reasons.map((r) => html`<li>${r}</li>`)}</ul>` : a.reasons?.[0] || a.message) : ""}
+    ${measured ? html`<div class="stat-row" data-sync-stats>
+        <div class="stat ${a.outcome === "candidate" ? "stat-accent" : ""}"><span>Offset</span><strong data-stat="offset">${fmtOffset(a.offset_ms)}</strong>
+          <small>${weak ? "best alignment found; not recommended"
+            : a.offset_ms > 0 ? "subtitles later (delay)" : a.offset_ms < 0 ? "subtitles earlier (advance)" : "no shift"}</small></div>
+        <div class="stat"><span>Speed</span><strong data-stat="scale">${speed}</strong><small>${speedNote}</small></div>
+        <div class="stat"><span>${a.method === "audio" ? "Overlap with speech" : "Overlap with reference"}</span>
+          <strong>${pct(ev.overlap_before)} → ${pct(ev.overlap_after)}</strong><small>of subtitle time, before → after</small></div>
+        <div class="stat"><span>Peak margin</span><strong>${ev.peak_margin ?? "—"}</strong><small>best vs. next-best alignment</small></div>
+        <div class="stat"><span>Raw score</span><strong class="nums">${a.score !== null && a.score !== undefined ? fmtInt(Math.round(a.score)) : "—"}</strong>
+          <small>FFsubsync; not a probability</small></div></div>` : ""}
+    ${measured && Object.keys(d).length ? html`<p class="small" data-sync-displacement>
+        <strong>${weak ? "Best alignment found (not recommended):" : "Correction:"}</strong>
+        beginning ${fmtOffset(d.beginning)} · middle ${fmtOffset(d.middle)} · end ${fmtOffset(d.end)}</p>` : ""}
+    ${(a.warnings || []).map((w) => callout("warning", w))}
+    ${a.outcome === "candidate" || a.outcome === "in_sync" || a.outcome === "low_quality" || a.outcome === "ambiguous"
+      ? html`<div><div class="section-head"><h3>${weak ? "Preview of the rejected alignment" : "Preview"}</h3><span class="preview-note">${icon("eye", { size: 14 })}
+          Read-only: the library file is unchanged</span></div>${syncSamplesTable(a)}
+          <p class="muted xsmall">Computed timestamps for representative entries. A preview does not prove the subtitles match the
+          dialogue: play the video with the downloaded or applied copy to confirm.</p></div>` : ""}
+    ${measured ? evidenceDetails(a) : ""}
+  </div>`;
+}
+
+function referenceChoices(sources) {
+  const choices = [];
+  for (const video of sources.videos) {
+    if (video.error) {
+      choices.push({ disabled: true, title: `Audio of ${video.name}`, note: video.error });
+      continue;
+    }
+    for (const a of video.audio) {
+      choices.push({
+        ref: { type: "audio", video: video.name, stream: a.index },
+        title: a.label,
+        note: `${sources.videos.length > 1 ? `${video.name} · ` : ""}${video.duration ? fmtDuration(video.duration) : ""}${a.commentary || a.descriptive ? " · not dialogue" : ""}`,
+        icon: "captions",
+      });
+    }
+    if (!video.audio.length) choices.push({ disabled: true, title: `Audio of ${video.name}`, note: "No audio stream" });
+  }
+  for (const s of sources.references.external) {
+    choices.push({
+      ref: { type: "external", filename: s.filename },
+      disabled: !s.eligible,
+      title: `Subtitle ${s.filename}`,
+      note: s.reason || `${s.language}${s.variant !== "standard" ? ` · ${s.variant === "sdh" ? "SDH" : s.variant}` : ""} · correctly timed reference`,
+      icon: "file",
+    });
+  }
+  for (const t of sources.references.embedded) {
+    choices.push({
+      ref: { type: "embedded", video: t.video, stream: t.stream },
+      disabled: !t.eligible,
+      title: `Embedded subtitle ${t.stream + 1}${t.language ? ` (${t.language})` : ""}${t.title ? ` “${t.title}”` : ""}`,
+      note: t.reason || `${t.codec}${t.variant !== "standard" ? ` · ${t.variant}` : ""} · ${t.video}`,
+      icon: "film",
+    });
+  }
+  return choices;
+}
+
+const sameRef = (a, b) => a && b && JSON.stringify(a) === JSON.stringify(b);
+const mediaTitle = (item) => (item.kind === "episode" ? `${item.show_name} ${item.episode_code || ""}`.trim() : item.title);
+
+/** Auto Sync for one external SRT: choose a reference, analyze, review, download or apply. */
+export function autoSyncDialog(item, filename, { onStarted } = {}) {
+  let sources = null;
+  let choices = [];
+  let analysis = null;
+  let jobId = null;
+  let timer = null;
+  let closed = false;
+  const modal = openModal({
+    title: "Auto Sync",
+    subtitle: html`<code>${filename}</code> ${badge("Local · no OpenAI · no allowance", "muted")}`,
+    wide: true,
+    body: html`<div class="stack" data-auto-sync>${loadingState("Inspecting the video and references…")}</div>`,
+    footer: html`<p class="footer-note"><strong>Download</strong> leaves the NAS file unchanged; <strong>Apply</strong> replaces it after a verified backup.</p>
+      <button class="btn btn-ghost" data-close type="button">Close</button>
+      <button class="btn btn-ghost" data-sync-manual type="button" title="Shift every timestamp by an offset you choose">${icon("clock", { size: 16 })} Adjust manually…</button>
+      <button class="btn btn-ghost" data-sync-discard type="button" hidden>${icon("x", { size: 16 })} Discard result</button>
+      <a class="btn" data-sync-download aria-disabled="true">${icon("download", { size: 16 })} Download synchronized copy</a>
+      <button class="btn btn-primary" data-sync-apply type="button" disabled>${icon("shield", { size: 16 })} Apply with backup…</button>`,
+    onClose: () => {
+      closed = true;
+      clearTimeout(timer);
+      if (jobId && !analysis) toast(`The analysis continues in the background as job #${jobId}`, "info");
+    },
+  });
+  const root = $("[data-auto-sync]", modal.content);
+  const applyButton = $("[data-sync-apply]", modal.dialog);
+  const download = $("[data-sync-download]", modal.dialog);
+  const discard = $("[data-sync-discard]", modal.dialog);
+  $("[data-sync-manual]", modal.dialog).addEventListener("click", () => {
+    modal.close();
+    timingDialog(item, filename, { onStarted });
+  });
+
+  const updateActions = () => {
+    const usable = analysis && analysis.applicable && !sources?.active_operation;
+    applyButton.disabled = !usable;
+    discard.hidden = !analysis || analysis.status === "running" || analysis.status === "discarded";
+    if (analysis && analysis.has_candidate) {
+      download.href = `/api/sync/analyses/${analysis.analysis_id}/download`;
+      download.setAttribute("download", filename);
+      download.removeAttribute("aria-disabled");
+    } else {
+      download.removeAttribute("href");
+      download.setAttribute("aria-disabled", "true");
+    }
+  };
+
+  // Busy buttons use aria-disabled, not disabled, so a keyboard user keeps focus on them.
+  const busy = (el) => el.getAttribute("aria-disabled") === "true";
+  const setBusy = (el, value) => (value ? el.setAttribute("aria-disabled", "true") : el.removeAttribute("aria-disabled"));
+  // When the focused control was replaced or hidden, focus goes back to Analyze.
+  const keepFocus = () => {
+    const active = document.activeElement;
+    if (closed || (active && active !== document.body && active !== modal.dialog)) return;
+    const analyzeButton = $("[data-sync-analyze]", root);
+    if (analyzeButton && !analyzeButton.disabled) analyzeButton.focus({ preventScroll: true });
+  };
+
+  const selectedRef = () => {
+    const input = root.querySelector("input[name=sync-ref]:checked");
+    return input ? choices[Number(input.value)]?.ref : null;
+  };
+
+  const renderResult = () => {
+    const area = $("[data-sync-area]", root);
+    if (!area) return;
+    setHTML(area, analysis ? syncResult(analysis) : emptyState("Not analyzed yet",
+      "Choose a reference and analyze. The analysis reads the video or reference locally and changes nothing.", "", "clock"));
+    const analyze = $("[data-sync-analyze]", root);
+    if (analyze) analyze.className = `btn ${analysis && analysis.applicable ? "" : "btn-primary"}`;
+    updateActions();
+  };
+
+  const renderSources = () => {
+    choices = referenceChoices(sources);
+    const preferred = sources.default;
+    let checked = choices.findIndex((c) => !c.disabled && sameRef(c.ref, preferred));
+    const t = sources.target;
+    setHTML(root, html`
+      <div class="stat-row" data-sync-target>
+        <div class="stat"><span>Media</span><strong>${mediaTitle(item)}</strong><small>${item.kind === "episode" ? "TV episode" : "Movie"}</small></div>
+        <div class="stat"><span>Subtitle</span><strong>${sources.language.label}</strong>
+          <small>${(sources.language.attributes || []).length ? `${sources.language.attributes.join(", ")} · ` : ""}${t.entries ?? "?"} entries · ${fmtInt(t.size)} B</small></div>
+        <div class="stat"><span>Search range</span><strong>± ${sources.limits.max_offset_seconds} s</strong><small>constant offset</small></div>
+        <div class="stat"><span>Speed corrections</span><strong>23.976 · 24 · 25</strong><small>fps; no piecewise changes</small></div>
+      </div>
+      ${t.error ? callout("danger", t.error) : ""}
+      ${sources.active_operation ? callout("warning", `Another operation on this subtitle is ${sources.active_operation.status} (job #${sources.active_operation.job_id}).`) : ""}
+      <section aria-labelledby="sync-ref-title">
+        <div class="section-head"><h3 id="sync-ref-title">Reference</h3>
+          <span class="muted xsmall">What the subtitle is aligned to</span></div>
+        ${choices.length ? html`<div class="choice-list" role="radiogroup" aria-labelledby="sync-ref-title" data-sync-refs>
+          ${choices.map((c, i) => html`<label class="choice"><input type="radio" name="sync-ref" value="${i}"
+              ${c.disabled ? "disabled" : ""} ${i === checked ? "checked" : ""}>
+            <span><span class="choice-title">${c.title}</span><span class="small muted">${c.note}</span></span></label>`)}
+        </div>` : emptyState("No reference available", "This item has no readable audio stream and no other subtitle to align to.", "", "info")}
+        ${(sources.notes || []).map((n) => html`<p class="muted small">${n}</p>`)}
+        <div class="form-actions"><button type="button" class="btn btn-primary" data-sync-analyze ${checked < 0 ? "disabled" : ""}>
+          ${icon("play", { size: 16 })} Analyze</button></div>
+      </section>
+      <section aria-labelledby="sync-result-title"><div class="section-head"><h3 id="sync-result-title">Result</h3></div>
+        <div data-sync-area aria-live="polite"></div></section>
+      <p class="muted xsmall">Auto Sync searches one constant offset and, when needed, one common frame-rate correction. It cannot fix
+        subtitles that drift in steps (cuts, ads, a different edit); review the preview at the beginning, middle and end.</p>`);
+    renderResult();
+  };
+
+  const loadAnalysis = async (id) => {
+    analysis = await api.get(`/api/sync/analyses/${id}`);
+    if (!closed) renderResult();
+  };
+
+  const poll = async () => {
+    if (closed || !jobId) return;
+    try {
+      const job = await api.get(`/api/jobs/${jobId}`);
+      if (closed) return;
+      const item0 = job.items[0];
+      if (LIVE.has(job.status) || job.control) {
+        const area = $("[data-sync-area]", root);
+        if (!$("[data-sync-progress]", area)) {
+          setHTML(area, html`<div class="stack-sm" data-sync-progress>
+            <div class="progress-inline">${progressBar(0, 0, { label: "Analysis progress", indeterminate: true })}
+              <span data-sync-state></span></div>
+            <p class="small muted" data-sync-current></p>
+            <div><button type="button" class="btn btn-sm btn-danger" data-sync-cancel>${icon("stop", { size: 14 })} Cancel analysis</button>
+              <a class="btn btn-sm btn-ghost" href="#/jobs/${job.id}">Job #${job.id}</a></div></div>`);
+        }
+        $("[data-sync-state]", area).textContent = job.status === "pending" ? "Queued" : "Analyzing";
+        $("[data-sync-current]", area).textContent = job.current_item || "Waiting for the worker…";
+        timer = setTimeout(poll, 1000);
+        return;
+      }
+      const id = item0?.validation?.analysis_id;
+      jobId = null;
+      setBusy($("[data-sync-analyze]", root), false);
+      if (id) {
+        await loadAnalysis(id);
+        keepFocus();
+      } else {
+        analysis = null;
+        setHTML($("[data-sync-area]", root), job.status === "cancelled"
+          ? callout("info", "The analysis was cancelled. Nothing was changed.")
+          : job.status === "paused" || job.status === "interrupted"
+            ? callout("warning", html`The analysis is ${job.status}${job.error ? html`: ${job.error}` : ""}. Resume it from
+                <a href="#/jobs/${job.id}">job #${job.id}</a>, or analyze again. Nothing was changed.`)
+            : errorBox(item0?.reason || job.error || "The analysis did not produce a result"));
+        updateActions();
+        keepFocus();
+      }
+    } catch (error) {
+      if (!closed) timer = setTimeout(poll, 3000);
+    }
+  };
+
+  on(root, "change", "input[name=sync-ref]", () => {
+    $("[data-sync-analyze]", root).disabled = !selectedRef();
+  });
+  on(root, "click", "[data-sync-analyze]", async (_ev, el) => {
+    const reference = selectedRef();
+    if (!reference || busy(el)) return;
+    setBusy(el, true);
+    analysis = null;
+    updateActions();
+    try {
+      const result = await api.post("/api/sync/analyze", { item_id: item.id, filename, reference, idempotency_key: randomKey() });
+      jobId = result.job.id;
+      poll();
+    } catch (error) {
+      setBusy(el, false);
+      setHTML($("[data-sync-area]", root), errorBox(error.message));
+    }
+  });
+  on(root, "click", "[data-sync-cancel]", async (_ev, el) => {
+    if (busy(el)) return;
+    setBusy(el, true);
+    try {
+      await api.post(`/api/jobs/${jobId}/cancel`, {});
+    } catch (error) {
+      toast(error.message, "danger");
+    }
+  });
+  discard.addEventListener("click", async () => {
+    if (!analysis) return;
+    try {
+      analysis = await api.del(`/api/sync/analyses/${analysis.analysis_id}`);
+      toast("Result discarded; the synchronized copy was deleted", "success");
+      renderResult();
+      keepFocus();
+    } catch (error) {
+      toast(error.message, "danger");
+    }
+  });
+  applyButton.addEventListener("click", async () => {
+    if (!analysis || busy(applyButton)) return;
+    setBusy(applyButton, true);
+    const page = pageToken();
+    try {
+      const plan = await api.post("/api/plans/sync-apply", { analysis_ids: [analysis.analysis_id] });
+      if (!page.stale()) confirmPlan(plan, { onStarted });
+    } catch (error) {
+      toast(error.message, "danger");
+    } finally {
+      setBusy(applyButton, false);
+    }
+    updateActions();
+  });
+
+  (async () => {
+    try {
+      sources = await api.get("/api/sync/sources", { item_id: item.id, filename });
+      if (closed) return;
+      analysis = sources.previous && sources.previous.status !== "running" ? sources.previous : null;
+      renderSources();
+    } catch (error) {
+      if (!closed) setHTML(root, errorBox(error.message));
+    }
+  })();
+  return modal;
+}
+
+const TARGET_LANGS = [["pt-BR", "Brazilian Portuguese (PT-BR)"], ["en", "English"], ["pt", "Generic Portuguese"], ["und", "Unlabeled"]];
+const VARIANTS = [["standard", "Regular"], ["sdh", "SDH / HI / CC"], ["forced", "Forced"]];
+
+/** Batch analysis for a library selection: one target subtitle per item, read-only. */
+export function autoSyncBatchDialog({ library, selection, onStarted }) {
+  const modal = openModal({
+    title: "Auto Sync analysis",
+    subtitle: badge("Local processing · no files changed", "muted"),
+    body: html`<form class="stack" data-sync-batch>
+      <div class="callout callout-info">${icon("layers")}<div><strong>Scope:</strong> <span data-scope-text>${selection.label}</span>
+        <div class="small">The server verifies this scope again when building the plan.</div></div></div>
+      <div class="form-grid">
+        <div class="field"><label for="sb-lang">Subtitle to synchronize</label><select id="sb-lang" name="language">
+          ${TARGET_LANGS.map(([v, l]) => html`<option value="${v}">${l}</option>`)}</select>
+          <small>Exactly one matching external SRT per item; other items are listed and skipped.</small></div>
+        <div class="field"><label for="sb-variant">Variant</label><select id="sb-variant" name="variant">
+          ${VARIANTS.map(([v, l]) => html`<option value="${v}">${l}</option>`)}</select></div>
+      </div>
+      <fieldset class="field"><legend>Reference</legend><div class="choice-list">
+        <label class="choice"><input type="radio" name="method" value="audio" checked><span><span class="choice-title">Video audio</span>
+          <span class="small muted">The single dialogue track (or the single default one). Items with several possible tracks are
+          reported for an individual choice.</span></span></label>
+        <label class="choice"><input type="radio" name="method" value="reference"><span><span class="choice-title">Best reference subtitle</span>
+          <span class="small muted">Another correctly timed subtitle of the item: external regular, then external SDH, then
+          embedded text tracks. Ties are reported for an individual choice; forced and commentary tracks are never used.</span></span></label>
+      </div></fieldset>
+      <p class="muted small">The analysis runs one item at a time in a bounded local process. Nothing in the library changes:
+        you review every result afterwards and apply only the ones you select, each after a verified backup.</p>
+      <div class="form-actions"><button type="button" class="btn btn-ghost" data-close>Cancel</button>
+        <button class="btn btn-primary" type="submit">${icon("eye", { size: 16 })} Preview plan</button></div></form>`,
+  });
+  const form = $("[data-sync-batch]", modal.content);
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const body = {
+      library, ...selection.body, language: form.language.value, variant: form.variant.value, method: form.method.value,
+    };
+    modal.close();
+    const page = pageToken();
+    try {
+      const plan = await api.post("/api/plans/sync-analysis", body);
+      if (!page.stale()) confirmPlan(plan, { onStarted });
+    } catch (error) {
+      toast(error.message, "danger");
+    }
+  });
+  return modal;
+}
+
+function resultModal(analysis, label) {
+  return openModal({
+    title: "Auto Sync result",
+    subtitle: html`<span class="small">${label}</span>`,
+    wide: true,
+    body: syncResult(analysis),
+    footer: html`<button class="btn btn-ghost" data-close type="button">Close</button>
+      ${analysis.has_candidate ? html`<a class="btn" href="/api/sync/analyses/${analysis.analysis_id}/download" download>
+        ${icon("download", { size: 16 })} Download synchronized copy</a>` : ""}`,
+  });
+}
+
+/** Review of an analysis job: select results to apply (each needs a plan and confirmation). */
+export async function mountSyncReview(container, job, { onStarted } = {}) {
+  setHTML(container, loadingState("Loading results…"));
+  let data;
+  try {
+    data = await api.get(`/api/sync/jobs/${job.id}/analyses`);
+  } catch (error) {
+    setHTML(container, errorBox(error.message));
+    return () => {};
+  }
+  const analyses = data.analyses;
+  const applicable = analyses.filter((a) => a.applicable);
+  const counts = {};
+  analyses.forEach((a) => {
+    counts[a.outcome] = (counts[a.outcome] || 0) + 1;
+  });
+  setHTML(container, html`<div class="stack" data-sync-review>
+    <div class="results-meta">${Object.entries(counts).map(([k, v]) => badge(`${v} ${(OUTCOME[k] || [k])[0].toLowerCase()}`, (OUTCOME[k] || [0, "muted"])[1]))}
+      ${data.not_analyzed.length ? badge(`${data.not_analyzed.length} not analyzed`, "muted") : ""}</div>
+    ${analyses.length ? html`<div class="table-wrap"><table class="table compact table-cards" data-sync-results>
+      <thead><tr><th class="col-check"><input type="checkbox" data-sync-all aria-label="Select every applicable result"
+          ${applicable.length ? "" : "disabled"}></th><th>Subtitle</th><th>Result</th><th>Correction</th>
+        <th class="col-actions"><span class="visually-hidden">Actions</span></th></tr></thead>
+      <tbody>${analyses.map((a) => html`<tr data-analysis="${a.analysis_id}">
+        <td class="col-check top"><input type="checkbox" data-sync-pick="${a.analysis_id}" aria-label="Apply ${a.filename}"
+          ${a.applicable ? "" : "disabled"}></td>
+        <td class="top wrap sync-subject"><div class="cell-title">${a.filename}</div>
+          ${a.location ? html`<div class="cell-sub">${a.location}</div>` : ""}<div class="cell-sub">${a.reference?.label || a.method_label}</div></td>
+        <td class="top wrap" data-label="Result">${outcomeBadge(a)}${a.status === "applied" ? badge("Applied", "success") : ""}
+          ${a.expired ? badge("Expired", "warning") : ""}
+          ${a.outcome !== "candidate" && (a.reasons?.[0] || a.message) ? html`<div class="cell-sub">${a.reasons?.[0] || a.message}</div>` : ""}
+          ${a.evidence?.overlap_after !== undefined ? html`<div class="cell-sub">Overlap ${pct(a.evidence.overlap_before)} → ${pct(a.evidence.overlap_after)}</div>` : ""}</td>
+        <td class="top nowrap ${a.applicable ? "" : "muted"}" data-label="Correction">${a.offset_ms !== null && a.offset_ms !== undefined
+          ? html`<div class="${a.applicable ? "strong" : ""} nums">${fmtOffset(a.offset_ms)}</div>
+            <div class="cell-sub">${a.scale && Math.abs(a.scale - 1) > 1e-12 ? `speed ${speedText(a)[0]}` : "no speed change"}</div>` : "—"}</td>
+        <td class="col-actions top"><div class="track-actions">
+          ${a.offset_ms !== null && a.offset_ms !== undefined ? html`<button type="button" class="btn btn-xs" data-sync-view="${a.analysis_id}">${icon("eye", { size: 14 })} Review</button>` : ""}
+          ${a.has_candidate ? html`<a class="btn btn-xs btn-ghost" href="/api/sync/analyses/${a.analysis_id}/download" download
+            aria-label="Download synchronized copy of ${a.filename}" title="Download synchronized copy">${icon("download", { size: 14 })}</a>` : ""}</div></td>
+      </tr>`)}</tbody></table></div>` : emptyState("No analyses", "No subtitle of this job was analyzed.", "", "inbox")}
+    ${data.not_analyzed.length ? html`<details class="refine"><summary>${fmtInt(data.not_analyzed.length)} item(s) not analyzed</summary>
+      <ul class="small plain-list">${data.not_analyzed.map((s) => html`<li><strong>${s.label}</strong> — ${s.reason || s.status}</li>`)}</ul></details>` : ""}
+    <div class="form-actions"><button type="button" class="btn btn-sm btn-ghost" data-sync-select-applicable
+        ${applicable.length ? "" : "disabled"}>Select all applicable (${applicable.length})</button>
+      <span class="muted small" data-sync-selected>0 selected</span>
+      <button type="button" class="btn btn-primary" data-sync-apply-selected disabled>${icon("shield", { size: 16 })} Apply selected with backup…</button></div>
+  </div>`);
+  const picked = () => [...container.querySelectorAll("[data-sync-pick]:checked")].map((el) => el.dataset.syncPick);
+  const refresh = () => {
+    const n = picked().length;
+    $("[data-sync-selected]", container).textContent = `${n} selected`;
+    $("[data-sync-apply-selected]", container).disabled = n === 0;
+  };
+  const offs = [
+    on(container, "change", "[data-sync-pick]", refresh),
+    on(container, "change", "[data-sync-all]", (_ev, el) => {
+      container.querySelectorAll("[data-sync-pick]:not(:disabled)").forEach((box) => {
+        box.checked = el.checked;
+      });
+      refresh();
+    }),
+    on(container, "click", "[data-sync-select-applicable]", () => {
+      container.querySelectorAll("[data-sync-pick]:not(:disabled), [data-sync-all]:not(:disabled)").forEach((box) => {
+        box.checked = true;
+      });
+      refresh();
+    }),
+    on(container, "click", "[data-sync-view]", (_ev, el) => {
+      const a = analyses.find((x) => x.analysis_id === el.dataset.syncView);
+      if (a) resultModal(a, a.label);
+    }),
+    on(container, "click", "[data-sync-apply-selected]", async (_ev, el) => {
+      // aria-disabled keeps focus here, so the confirmation returns to this button.
+      if (el.getAttribute("aria-disabled") === "true") return;
+      el.setAttribute("aria-disabled", "true");
+      const page = pageToken();
+      try {
+        const plan = await api.post("/api/plans/sync-apply", { analysis_ids: picked() });
+        if (!page.stale()) confirmPlan(plan, { onStarted });
+      } catch (error) {
+        toast(error.message, "danger");
+      } finally {
+        el.removeAttribute("aria-disabled");
+      }
+      refresh();
+    }),
+  ];
+  return () => offs.forEach((off) => off());
+}

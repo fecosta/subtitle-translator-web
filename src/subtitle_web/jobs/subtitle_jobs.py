@@ -1,7 +1,9 @@
-"""Timing adjustment and restoration jobs (the only jobs that replace a file).
+"""Timing adjustment, Auto Sync and restoration jobs (the only jobs that replace a file).
 
-Each job has exactly one item and one ``subtitle_operations`` record whose
-status tells, after an interruption, how far the transaction got:
+Timing and restore jobs have exactly one item; an Auto Sync apply job
+(``sync_apply``) has one item per subtitle, each with its own parameters. Every
+item has one ``subtitle_operations`` record whose status tells, after an
+interruption, how far the transaction got:
 
 ``pending``/``backing_up``  the subtitle has not been touched;
 ``publishing``              the rename may or may not have happened: resuming
@@ -12,11 +14,12 @@ status tells, after an interruption, how far the transaction got:
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from typing import Any
 
-from ..engine.timing import TimingError, offset_text_short, shift_srt
+from ..engine.timing import TimingError, offset_text_short, shift_srt, transform_srt
 from ..paths import PathRejected
 from ..sanitize import safe_error
 from ..storage import StorageUnavailable
@@ -38,12 +41,18 @@ def run_subtitle_change(ctx: Any) -> None:
 
     deps = ctx.deps
     kind = ctx.job["type"]
-    params = ctx.job["params"].get("job") or {}
-    for item in deps.store.pending_items(ctx.job_id):
+    job_params = ctx.job["params"].get("job") or {}
+    pending = deps.store.pending_items(ctx.job_id)
+    already = max(0, int(ctx.job.get("total_items") or 0) - len(pending))
+    for index, item in enumerate(pending):
         ctx.check_control()
         deps.storage.require_ok()
+        params = job_params
+        if kind == "sync_apply":
+            track = json.loads(item["track_json"]) if item.get("track_json") else None
+            params = (track or {}).get("sync") or {}
         deps.store.update_item(item["id"], status=js.ITEM_RUNNING, started_at=time.time())
-        ctx.progress(force=True, current_item=item["label"], processed_items=0)
+        ctx.progress(force=True, current_item=item["label"], processed_items=already + index)
         path = Path(item["output_path"])
 
         def fail(reason: str, _item=item) -> None:
@@ -68,6 +77,10 @@ def run_subtitle_change(ctx: Any) -> None:
             continue
         if outcome is None:
             continue
+        if kind == "sync_apply" and deps.sync is not None:
+            op = deps.ops.for_job_item(ctx.job_id, item["id"])
+            if op is not None:
+                deps.sync.mark_applied(params["analysis_id"], op["id"])
         deps.store.update_item(
             item["id"], status=js.ITEM_DONE, reason=outcome, finished_at=time.time()
         )
@@ -82,10 +95,11 @@ def _change(ctx: Any, kind: str, params: dict[str, Any], item: dict[str, Any], p
     deps = ctx.deps
     ops = deps.ops
     backups = deps.backups
-    expected = params.get("original_sha256") if kind == "timing_adjust" else None
+    expected = params.get("original_sha256") if kind in ("timing_adjust", "sync_apply") else None
     if kind == "subtitle_restore":
         expected = params.get("expected_sha256")
     intended = params["result_sha256"]
+    per_item = kind == "sync_apply"
 
     def fail(op_id: int | None, reason: str, *, status: str = "failed") -> None:
         if op_id is not None:
@@ -95,10 +109,24 @@ def _change(ctx: Any, kind: str, params: dict[str, Any], item: dict[str, Any], p
         )
         ctx.log("error", f"{item['label']}: {reason}")
 
-    op = ops.for_job(ctx.job_id)
+    op = ops.for_job_item(ctx.job_id, item["id"]) if per_item else ops.for_job(ctx.job_id)
     if op is not None and op["status"] not in ("pending", "backing_up", "publishing"):
         op = None  # an earlier attempt ended; start a new operation record
     if op is None:
+        extra: dict[str, Any] = {}
+        if per_item:
+            extra = {
+                "job_item_id": item["id"],
+                "details_json": json.dumps(
+                    {
+                        "analysis_id": params["analysis_id"],
+                        "scale": params["scale"],
+                        "method": params.get("method"),
+                        "reference": params.get("reference_label"),
+                        "engine": params.get("engine"),
+                    }
+                ),
+            }
         try:
             op_id = ops.start(
                 kind=kind,
@@ -111,6 +139,7 @@ def _change(ctx: Any, kind: str, params: dict[str, Any], item: dict[str, Any], p
                 source_backup_id=params.get("backup_id"),
                 job_id=ctx.job_id,
                 plan_id=ctx.job.get("plan_id"),
+                **extra,
             )
         except ConflictingOperation as exc:
             fail(None, str(exc))
@@ -159,6 +188,30 @@ def _change(ctx: Any, kind: str, params: dict[str, Any], item: dict[str, Any], p
             return None
         data: bytes = result.data  # type: ignore[assignment]
         reason = f"before timing adjustment ({params['offset_ms']:+d} ms)"
+    elif kind == "sync_apply":
+        # The plan checked these when it was built; the job may run much later.
+        why = (
+            deps.sync.apply_blocker(params["analysis_id"])
+            if deps.sync is not None
+            else "Auto Sync is unavailable"
+        )
+        if why:
+            fail(op_id, why)
+            return None
+        try:
+            original = read_library_file(path)
+            result = transform_srt(original, int(params["offset_ms"]), float(params["scale"]))
+        except TimingError as exc:
+            fail(op_id, str(exc))
+            return None
+        if not result.ok or result.result_sha256 != intended:
+            fail(op_id, "The synchronized subtitle no longer matches the reviewed analysis")
+            return None
+        data = result.data  # type: ignore[assignment]
+        scale = float(params["scale"])
+        reason = f"before Auto Sync ({params['offset_ms']:+d} ms" + (
+            f", scale ×{scale:.6f})" if scale != 1.0 else ")"
+        )
     else:
         source = backups.get(params["backup_id"])
         if source is None:
@@ -242,6 +295,13 @@ def _change(ctx: Any, kind: str, params: dict[str, Any], item: dict[str, Any], p
         fail(op_id, f"{exc}; the current file needs checking", status="recovery_needed")
         return None
     ops.update(op_id, status="completed", result_sha256=intended)
+    if kind == "sync_apply":
+        scale = float(params["scale"])
+        return (
+            f"Synchronized ({offset_text_short(int(params['offset_ms']))}"
+            + (f", scale ×{scale:.6f}" if scale != 1.0 else "")
+            + f"), previous version backed up; published via {method}"
+        )
     if kind == "timing_adjust":
         return (
             f"Timing adjusted ({offset_text_short(int(params['offset_ms']))}), previous version "

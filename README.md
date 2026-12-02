@@ -19,6 +19,7 @@ v1.1 guides: [season filter, scope and recommendations](docs/season-scope-and-re
 [timing adjustment and backups](docs/subtitle-timing.md),
 [OpenSubtitles.com](docs/opensubtitles.md).
 v1.2 interface: [design system](docs/design-system.md).
+v1.3: [Auto Sync — automatic subtitle synchronization](docs/auto-sync.md).
 
 Current production release: **v1.2.0** (`51e6801`), accepted on 2026-11-30.
 The release record, with validation, backup and rollback references, is in
@@ -58,6 +59,17 @@ The release record, with validation, backup and rollback references, is in
   with a read-only preview and boundary rules. Confirmed replacements make a
   verified backup in application storage first, and earlier versions can be
   restored. Backups are never deleted automatically.
+- **Auto Sync (v1.3)** — align an external SRT automatically to the video's
+  audio (chosen audio stream) or to a correctly timed reference subtitle
+  (external or embedded text track), with [FFsubsync](docs/auto-sync.md)
+  running locally (no OpenAI, no allowance). It corrects a constant offset
+  and standard frame-rate drift (23.976 / 24 / 25 fps). Results are
+  classified conservatively with the measured evidence shown, including the
+  raw engine score, which is never presented as a confidence. The preview
+  covers the beginning, middle and end. You can download the synchronized
+  copy, or apply it through the same verified-backup replacement as manual
+  timing. Batch analysis covers a selection or a season, and each result is
+  reviewed before an explicitly approved apply plan.
 - **OpenSubtitles.com (v1.1, optional)** — official REST API only. Individual
   and season/batch search with transparent ranking (moviehash = exact file
   match). Downloads use the provider allowance and need confirmation, are
@@ -74,8 +86,8 @@ The release record, with validation, backup and rollback references, is in
 - **Jobs** — pending, running, paused, interrupted, completed and failed jobs
   with progress, per-item results, sanitized logs, tokens and estimated cost,
   and pause / resume / cancel / retry where the state allows it. Each job has a
-  category (read-only, local files, OpenSubtitles quota, paid OpenAI) that can
-  be filtered.
+  category (read-only, local processing, local files, OpenSubtitles quota,
+  paid OpenAI) that can be filtered.
 - **Settings** — tabs (General, Translation, OpenSubtitles, Libraries &
   storage, System) with an unsaved-changes marker; OpenAI status, default model, languages, batch size and
   spending ceiling, library selection inside the authorized roots, NAS status
@@ -164,6 +176,7 @@ Server-side only; nothing here can be changed from the browser.
 | `ST_EXTRA_MODELS` | — | Extra selectable models (no local pricing → cost unknown). |
 | `ST_PORT` | `8095` | Listening port. |
 | `ST_OPENSUBTITLES_API_KEY_FILE`, `ST_OPENSUBTITLES_PASSWORD_FILE`, `ST_OPENSUBTITLES_USERNAME`, `ST_OPENSUBTITLES_*` | — | Optional OpenSubtitles.com integration; see [docs/opensubtitles.md](docs/opensubtitles.md). |
+| `ST_SYNC_ENABLED`, `ST_SYNC_*` | `true`, … | Auto Sync switch, time / memory / offset / media-length limits and result retention; see [docs/auto-sync.md](docs/auto-sync.md#operational-limits). |
 
 Compose-only variables (`ST_SOURCE_DIR`, `ST_BIND_ADDRESS`, `ST_UID`, …) are
 documented in `.env.example`.
@@ -214,10 +227,12 @@ documented in `.env.example`.
   never modify existing subtitles: outputs are written to a temporary file,
   validated (entries, timestamps, order, no empty entries), then published
   without overwriting, and a file that appears after planning is never
-  replaced. The one deliberate exception is a confirmed timing adjustment or
-  restore of a single external SRT. It is hash-checked, backed up and
-  verified first, then renamed into place
-  ([docs/subtitle-timing.md](docs/subtitle-timing.md)).
+  replaced. The deliberate exceptions are a confirmed timing adjustment,
+  Auto Sync application or restore of a single external SRT. Each is
+  hash-checked, backed up and verified first, then renamed into place
+  ([docs/subtitle-timing.md](docs/subtitle-timing.md),
+  [docs/auto-sync.md](docs/auto-sync.md#safe-replacement)). Auto Sync
+  analysis itself only reads the video and subtitles.
 - Before scans and before every write, the app re-checks that
   `ST_NAS_MOUNT_POINT` is a mount of the expected type and source and that its
   device matches the mount table. A plain directory, another share or a stale
@@ -287,8 +302,11 @@ the NAS, real media, OpenAI or OpenSubtitles.
   synchronization is never verified automatically. Some provider behaviors
   (exact quota status code, re-download counting) are assumptions; see
   [docs/opensubtitles.md](docs/opensubtitles.md).
-- Timing adjustment is a constant offset only (no drift/FPS correction). On
-  CIFS, atomicity and durability depend on the NAS
+- Manual timing adjustment is a constant offset only. Auto Sync adds global
+  frame-rate drift (23.976 / 24 / 25 fps) but no piecewise alignment, so a
+  subtitle for a different cut cannot be fixed. It matches timing patterns,
+  not meaning ([docs/auto-sync.md](docs/auto-sync.md#known-limitations-when-synchronization-is-unreliable)).
+  On CIFS, atomicity and durability depend on the NAS
   ([docs/subtitle-timing.md](docs/subtitle-timing.md)).
 - If the CIFS share is remounted on the host while the container is running,
   the app detects it and stops NAS work; restart the container afterwards

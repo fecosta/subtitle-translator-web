@@ -68,11 +68,14 @@ export const JOB_TYPE = {
   subtitle_restore: "Subtitle restore",
   provider_search: "OpenSubtitles search",
   provider_download: "OpenSubtitles download",
+  sync_analyze: "Auto Sync analysis",
+  sync_apply: "Auto Sync apply",
 };
 
 // What a job can affect (from the server's job category).
 export const JOB_CATEGORY = {
   read_only: { label: "Read-only", tone: "muted", icon: "eye", hint: "Reads the library or searches the provider; writes no media files and uses no allowance" },
+  local_processing: { label: "Local processing", tone: "teal", icon: "server", hint: "Analyzes media on this server (CPU); writes only application storage, no media files, no OpenAI, no allowance" },
   local_write: { label: "Local files", tone: "info", icon: "file", hint: "Writes subtitle files on the NAS; no OpenAI requests, no provider allowance" },
   provider_quota: { label: "OpenSubtitles quota", tone: "violet", icon: "globe", hint: "Each download uses OpenSubtitles download allowance; no OpenAI requests" },
   openai_paid: { label: "Paid · OpenAI", tone: "warning", icon: "coin", hint: "Uses OpenAI API requests (estimated cost)" },
@@ -618,15 +621,19 @@ export function allowanceText(allowance) {
   return `${fmtInt(allowance.remaining)}${allowance.allowed ? ` of ${fmtInt(allowance.allowed)}` : ""}`;
 }
 
-function simpleEntries(plan, detail) {
+const ENTRY_STATUS = {
+  SKIP: ["Skip", "muted"], DOWNLOAD: ["Download", "success"], SEARCH: ["Search", "success"], READY: ["Ready", "success"],
+  ANALYZE: ["Analyze", "success"], NO_TARGET: ["No subtitle", "muted"], REVIEW: ["Choose individually", "warning"],
+};
+
+function simpleEntries(plan, detail, { cards = false } = {}) {
   const rows = plan.entries.slice(0, 500);
-  return html`<div class="table-wrap plan-table"><table class="table compact">
+  return html`<div class="table-wrap plan-table"><table class="table compact ${cards ? "table-cards" : ""}">
     <thead><tr><th>Status</th><th>Item</th><th>Details</th></tr></thead>
     <tbody>${rows.map((e) => html`<tr data-entry-status="${e.status}">
-      <td>${badge(e.status === "SKIP" ? "Skip" : e.status === "DOWNLOAD" ? "Download" : e.status === "SEARCH" ? "Search" : "Ready",
-        e.status === "SKIP" ? "muted" : "success")}</td>
-      <td class="wrap">${e.label}</td>
-      <td class="wrap small">${detail(e)}</td></tr>`)}</tbody></table>
+      <td>${badge(...(ENTRY_STATUS[e.status] || ["Ready", "success"]))}</td>
+      <td class="wrap" data-label="Item">${e.label}</td>
+      <td class="wrap small" data-label="Details">${detail(e)}</td></tr>`)}</tbody></table>
     ${plan.entries.length > rows.length ? html`<p class="muted small">Showing first ${rows.length} of ${plan.entries.length} entries.</p>` : ""}</div>`;
 }
 
@@ -651,6 +658,22 @@ function specialPlanBody(plan) {
         <div class="stat"><span>Current file</span><strong>${plan.current.exists ? `${fmtInt(plan.current.size)} B` : "missing"}</strong></div></div>
       <p class="small">Restore <code>${plan.subtitle.filename}</code> to the version saved ${fmtDate(plan.backup.created_at)}
         (${plan.backup.reason}).</p>`;
+  }
+  if (plan.kind === "sync_analyze") {
+    return html`<div class="stat-row">
+        ${plan.batch ? html`<div class="stat"><span>Items in scope</span><strong>${fmtInt(t.items)}</strong></div>` : ""}
+        <div class="stat stat-accent"><span>To analyze</span><strong data-stat="analyze">${fmtInt(t.analyze)}</strong></div>
+        ${plan.batch ? html`<div class="stat"><span>Skipped</span><strong data-stat="skipped">${fmtInt(t.skipped)}</strong></div>
+          <div class="stat"><span>Subtitle</span><strong>${plan.target.language_label}</strong><small>${plan.target.variant_label}</small></div>` : ""}
+        <div class="stat"><span>Reference</span><strong>${plan.method_label}</strong></div>
+        <div class="stat"><span>Cost</span><strong>Local only</strong><small>no OpenAI · no allowance</small></div></div>
+      ${plan.batch ? "" : html`<p class="small">Subtitle <code>${plan.subtitle.filename}</code> · reference ${plan.reference_label}</p>`}`;
+  }
+  if (plan.kind === "sync_apply") {
+    return html`<div class="stat-row">
+        <div class="stat stat-accent"><span>To replace</span><strong data-stat="apply">${fmtInt(t.apply)}</strong><small>backup first</small></div>
+        <div class="stat"><span>Skipped</span><strong data-stat="skipped">${fmtInt(t.skipped)}</strong></div>
+        <div class="stat"><span>Cost</span><strong>No OpenAI calls</strong></div></div>`;
   }
   if (plan.kind === "provider_search") {
     return html`<div class="stat-row">
@@ -692,6 +715,16 @@ function specialEntries(plan) {
   }
   if (plan.kind === "provider_search") {
     return simpleEntries(plan, (e) => e.reason);
+  }
+  if (plan.kind === "sync_analyze") {
+    return simpleEntries(plan, (e) => html`${e.reason}${e.reference_label ? html`<div class="muted">Reference: ${e.reference_label}</div>` : ""}`,
+      { cards: true });
+  }
+  if (plan.kind === "sync_apply") {
+    return simpleEntries(plan, (e) => e.status === "READY"
+      ? html`<strong>${fmtOffset(e.offset_ms)}</strong>${e.scale && Math.abs(e.scale - 1) > 1e-12 ? html` · ${e.scale_label}` : ""}
+        <div class="muted">Reference: ${e.reference_label || "—"}</div><div>→ <code>${e.output_name}</code> (replaced after a verified backup)</div>`
+      : e.reason, { cards: true });
   }
   return null;
 }
@@ -833,6 +866,8 @@ const PLAN_TITLE = {
   subtitle_restore: "Restore plan",
   provider_search: "OpenSubtitles search plan",
   provider_download: "OpenSubtitles download plan",
+  sync_analyze: "Auto Sync analysis plan",
+  sync_apply: "Auto Sync apply plan",
 };
 
 // What a confirmed plan can affect: shown next to the title so cost is never a surprise.
@@ -844,6 +879,8 @@ const PLAN_COST = {
   subtitle_restore: ["Local files · backup first", "info"],
   provider_search: ["Read-only · no allowance", "muted"],
   provider_download: ["Uses OpenSubtitles allowance", "violet"],
+  sync_analyze: ["Local processing · no files changed", "teal"],
+  sync_apply: ["Local files · backup first", "info"],
 };
 
 function acknowledgment(plan) {
@@ -858,6 +895,17 @@ function acknowledgment(plan) {
     return html`<label class="check"><input type="checkbox" name="ack" required>
       <span>Replace the current <code>${plan.subtitle.filename}</code> with the backup from ${fmtDate(plan.backup.created_at)}.
       The current version is backed up and verified first.</span></label>`;
+  }
+  if (plan.kind === "sync_analyze") {
+    return html`<label class="check"><input type="checkbox" name="ack" required>
+      <span>Analyze ${fmtInt(t.analyze)} subtitle(s) locally with FFsubsync. Videos and subtitles are only read; nothing in
+      the library changes. No OpenAI requests and no OpenSubtitles allowance.</span></label>`;
+  }
+  if (plan.kind === "sync_apply") {
+    return html`<label class="check"><input type="checkbox" name="ack" required>
+      <span>Replace <strong>${fmtInt(t.apply)}</strong> subtitle file(s) with the reviewed synchronized version(s).
+      Each current file is backed up to application storage and verified first, and is checked again right before it is
+      replaced; it can be restored from its history. No OpenAI requests are made.</span></label>`;
   }
   if (plan.kind === "provider_search") {
     return html`<label class="check"><input type="checkbox" name="ack" required>

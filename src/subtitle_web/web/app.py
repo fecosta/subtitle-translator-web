@@ -35,6 +35,7 @@ from ..provider.service import ProviderService
 from ..sanitize import safe_error
 from ..storage import StorageMonitor, TempJournal, ensure_app_dirs
 from ..subtitles import BackupStore, SubtitleOps, SubtitlePlanner
+from ..sync import SyncError, SyncService
 from .middleware import SecurityMiddleware
 
 log = logging.getLogger(__name__)
@@ -59,6 +60,7 @@ class Services:
     ops: SubtitleOps
     subtitles: SubtitlePlanner
     provider: ProviderService
+    sync: SyncService
 
 
 def build_services(
@@ -96,6 +98,16 @@ def build_services(
         ),
         status=provider_status,
     )
+    subtitles = SubtitlePlanner(planner, backups, ops)
+    sync = SyncService(
+        db=db,
+        config=config,
+        storage=storage,
+        inventory=inventory,
+        planner=planner,
+        subtitles=subtitles,
+        ops=ops,
+    )
     deps = RunnerDeps(
         config=config,
         store=store,
@@ -109,6 +121,7 @@ def build_services(
         ops=ops,
         backups=backups,
         provider=provider,
+        sync=sync,
     )
     return Services(
         config=config,
@@ -128,8 +141,9 @@ def build_services(
         tools={"ffmpeg": bool(shutil.which("ffmpeg")), "ffprobe": bool(shutil.which("ffprobe"))},
         backups=backups,
         ops=ops,
-        subtitles=SubtitlePlanner(planner, backups, ops),
+        subtitles=subtitles,
         provider=provider,
+        sync=sync,
     )
 
 
@@ -187,8 +201,16 @@ def create_app(
             purged = purge_stale_links(services.db)
             if purged:
                 log.info("Cleared %d expired or used download link(s)", purged)
+            interrupted = services.sync.recover_after_restart()
+            if interrupted:
+                log.warning("Marked %d interrupted Auto Sync analysis(es)", interrupted)
             started_at = time.time()
             _clear_private_tmp(config)
+            SyncService.clear_work_dirs(config.tmp_dir)
+            try:
+                services.sync.cleanup()
+            except Exception:  # noqa: BLE001 - best effort, never blocks startup
+                log.exception("Auto Sync result cleanup failed")
             threading.Thread(
                 target=_cleanup_temp_files,
                 args=(services, started_at),
@@ -228,6 +250,10 @@ def create_app(
     @app.exception_handler(PlanError)
     async def plan_error(_request: Request, exc: PlanError) -> JSONResponse:
         return JSONResponse({"detail": safe_error(exc)}, status_code=400)
+
+    @app.exception_handler(SyncError)
+    async def sync_error(_request: Request, exc: SyncError) -> JSONResponse:
+        return JSONResponse({"detail": safe_error(exc)}, status_code=409)
 
     @app.exception_handler(ProviderError)
     async def provider_error(_request: Request, exc: ProviderError) -> JSONResponse:
