@@ -48,6 +48,8 @@ JOB_TYPES = (
     "subtitle_restore",
     "provider_search",
     "provider_download",
+    "sync_analyze",
+    "sync_apply",
 )
 PAID_TYPES = frozenset({"translate", "batch_translate"})
 # Provider download authorizations count against the OpenSubtitles allowance
@@ -62,6 +64,9 @@ JOB_CATEGORIES: dict[str, str] = {
     "extract": "local_write",
     "timing_adjust": "local_write",
     "subtitle_restore": "local_write",
+    "sync_apply": "local_write",
+    # Auto Sync analysis: reads media, writes only application storage.
+    "sync_analyze": "local_processing",
     "provider_download": "provider_quota",
     "translate": "openai_paid",
     "batch_translate": "openai_paid",
@@ -74,6 +79,8 @@ _RUNNABLE: dict[str, frozenset[str]] = {
     "translate": frozenset({ScanStatus.TRANSLATE}),
     "timing_adjust": frozenset({"READY"}),
     "subtitle_restore": frozenset({"READY"}),
+    "sync_analyze": frozenset({"ANALYZE"}),
+    "sync_apply": frozenset({"READY"}),
     "provider_search": frozenset({"SEARCH"}),
     "provider_download": frozenset({"DOWNLOAD"}),
 }
@@ -493,6 +500,22 @@ class JobStore:
                 title = f"Adjust timing: {body['subtitle']['filename']} ({body['offset_text']})"
             elif kind == "subtitle_restore":
                 title = f"Restore subtitle: {body['subtitle']['filename']}"
+            elif kind == "sync_analyze":
+                runnable_count = body["totals"]["analyze"]
+                title = (
+                    f"Auto Sync analysis ({runnable_count} subtitle(s), {body['method_label']})"
+                    if body.get("batch")
+                    else f"Auto Sync analysis: {body['subtitle']['filename']} "
+                    f"({body['method_label']})"
+                )
+            elif kind == "sync_apply":
+                count = body["totals"]["apply"]
+                ready = [e for e in entries if e["status"] == "READY"]
+                title = (
+                    f"Apply Auto Sync: {ready[0]['filename']} ({ready[0]['offset_text']})"
+                    if count == 1 and ready
+                    else f"Apply Auto Sync ({count} subtitle(s))"
+                )
             elif kind == "provider_search":
                 title = (
                     f"OpenSubtitles search ({body['totals']['search']} item(s), "

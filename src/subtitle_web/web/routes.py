@@ -829,6 +829,16 @@ def _item_view(item: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
                 "alternative",
             )
         }
+    elif track and job["type"] in ("sync_analyze", "sync_apply"):
+        sync = track.get("sync") or {}
+        view["sync"] = {
+            "filename": sync.get("filename") or Path(sync.get("subtitle_rel") or "").name,
+            "method": sync.get("method"),
+            "reference": (sync.get("reference") or {}).get("label")
+            if isinstance(sync.get("reference"), dict)
+            else sync.get("reference_label"),
+            "analysis_id": sync.get("analysis_id"),
+        }
     elif track:
         view["track"] = {
             k: track.get(k)
@@ -1069,6 +1079,7 @@ def get_settings(request: Request) -> dict[str, Any]:
         "limits": {"max_upload_mb": round(config.max_upload_bytes / 1024 / 1024, 2)},
         "provider": svc.provider.view(),
         "backups": {"location": "application data volume", **svc.backups.usage()},
+        "auto_sync": _sync_status(svc),
         "about": {
             "version": __version__,
             "cli_reference_commit": CLI_REFERENCE_COMMIT,
@@ -1368,6 +1379,180 @@ def plan_provider_download(body: ProviderDownloadPlanBody, request: Request) -> 
         mode=body.mode,
         alternative=body.alternative,
     )
+    return public_plan(plan)
+
+
+# ---------------------------------------------------------------------------
+# Auto Sync (v1.3): local FFsubsync analysis, review and confirmed application
+# ---------------------------------------------------------------------------
+
+_ANALYSIS_ID = r"^[0-9a-f]{32}$"
+
+
+def _sync_status(svc: Any) -> dict[str, Any]:
+    from ..engine.autosync import engine_status
+
+    settings = svc.config.autosync
+    return {
+        "enabled": settings.enabled,
+        "engine": engine_status() if settings.enabled else None,
+        "limits": {
+            "timeout_seconds": settings.timeout_seconds,
+            "max_offset_seconds": settings.max_offset_seconds,
+            "max_media_hours": round(settings.max_media_seconds / 3600, 2),
+            "memory_mb": settings.memory_mb,
+            "result_ttl_hours": round(settings.result_ttl_seconds / 3600, 2),
+            "max_batch_items": settings.max_batch_items,
+        },
+        "results": svc.sync.usage(),
+    }
+
+
+class SyncReferenceBody(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    type: Literal["audio", "external", "embedded"]
+    video: str | None = Field(default=None, min_length=1, max_length=1000)
+    stream: int | None = Field(default=None, ge=0, le=1000)
+    filename: str | None = Field(default=None, min_length=1, max_length=1000)
+
+
+class SyncAnalyzeBody(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    item_id: int
+    filename: str = Field(min_length=1, max_length=1000)
+    reference: SyncReferenceBody
+    idempotency_key: str = Field(min_length=8, max_length=100)
+
+
+class SyncBatchBody(SelectionBody):
+    language: Literal["pt-BR", "pt", "en", "und"]
+    variant: Literal["standard", "sdh", "forced"] = "standard"
+    method: Literal["audio", "reference"] = "audio"
+
+
+class SyncApplyBody(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    analysis_ids: list[Annotated[str, Field(pattern=_ANALYSIS_ID)]] = Field(
+        min_length=1, max_length=1000
+    )
+
+
+@api.get("/sync/status")
+def sync_status(request: Request, refresh: bool = False) -> dict[str, Any]:
+    from ..engine.autosync import engine_status
+
+    svc = services(request)
+    if refresh and svc.config.autosync.enabled:
+        engine_status(refresh=True)
+    return _sync_status(svc)
+
+
+@api.get("/sync/sources")
+def sync_sources(
+    request: Request, item_id: int, filename: str = Query(min_length=1, max_length=1000)
+) -> dict[str, Any]:
+    """Audio streams and reference subtitles available for one external subtitle."""
+    return services(request).sync.sources(item_id, filename)
+
+
+@api.post("/sync/analyze", status_code=201)
+def sync_analyze(body: SyncAnalyzeBody, request: Request, response: Response) -> dict[str, Any]:
+    """Start a read-only analysis of one subtitle (no library file is changed)."""
+    svc = services(request)
+    if not _IDEMPOTENCY_RE.match(body.idempotency_key):
+        raise HTTPException(422, "Invalid idempotency key")
+    with svc.db.connect() as conn:
+        seen = conn.execute(
+            "SELECT job_id FROM idempotency_keys WHERE key = ?", (body.idempotency_key,)
+        ).fetchone()
+    if seen is not None:
+        job = svc.store.get(seen["job_id"])
+        if job is None or job["type"] != "sync_analyze":
+            raise HTTPException(422, "Idempotency key was already used for a different request")
+        response.status_code = 200
+        return {"job": _job_view(job), "created": False}
+    plan = svc.sync.analysis_plan(
+        body.item_id, body.filename, body.reference.model_dump(exclude_none=True)
+    )
+    created = svc.store.create_from_plan(
+        plan,
+        plan_hash=plan["plan_hash"],
+        idempotency_key=body.idempotency_key,
+        openai_configured=svc.config.openai_configured,
+    )
+    svc.worker.wake()
+    job = svc.store.get(created.job_id)
+    return {"job": _job_view(job), "created": created.created}
+
+
+@api.post("/plans/sync-analysis", status_code=201)
+def plan_sync_analysis(body: SyncBatchBody, request: Request) -> dict[str, Any]:
+    """Batch analysis plan (one target subtitle per selected item); confirmed via /jobs."""
+    svc = services(request)
+    ids, scope = _selection(svc, body)
+    plan = svc.sync.batch_analysis_plan(
+        library=body.library,
+        item_ids=ids,
+        scope=scope,
+        language=body.language,
+        variant=body.variant,
+        method=body.method,
+    )
+    return public_plan(plan)
+
+
+@api.get("/sync/analyses/{analysis_id}")
+def sync_analysis(analysis_id: str, request: Request) -> dict[str, Any]:
+    if not re.match(_ANALYSIS_ID, analysis_id):
+        raise HTTPException(404, "Analysis not found")
+    svc = services(request)
+    return svc.sync.view(svc.sync.get_row(analysis_id), check_current=True)
+
+
+@api.get("/sync/analyses/{analysis_id}/download")
+def sync_analysis_download(analysis_id: str, request: Request) -> Response:
+    """The synchronized copy as a browser download (the library file is not changed)."""
+    if not re.match(_ANALYSIS_ID, analysis_id):
+        raise HTTPException(404, "Analysis not found")
+    name, data = services(request).sync.candidate(analysis_id)
+    return _attachment(name, data)
+
+
+@api.delete("/sync/analyses/{analysis_id}")
+def sync_analysis_discard(analysis_id: str, request: Request) -> dict[str, Any]:
+    if not re.match(_ANALYSIS_ID, analysis_id):
+        raise HTTPException(404, "Analysis not found")
+    return services(request).sync.discard(analysis_id)
+
+
+@api.get("/sync/jobs/{job_id}/analyses")
+def sync_job_analyses(job_id: int, request: Request) -> dict[str, Any]:
+    """Results of an analysis job, for review before applying."""
+    svc = services(request)
+    job = _job_or_404(svc, job_id)
+    if job["type"] != "sync_analyze":
+        raise HTTPException(404, "Not an Auto Sync analysis job")
+    items = {i["id"]: i for i in svc.store.items(job_id, limit=1000)}
+    analyses = svc.sync.for_job(job_id)
+    analyzed = {a["job_item_id"] for a in analyses}
+    skipped = [
+        {"label": i["label"], "status": i["status"], "reason": i["reason"]}
+        for i in items.values()
+        if i["id"] not in analyzed
+    ]
+    for analysis in analyses:
+        item = items.get(analysis["job_item_id"])
+        analysis["label"] = item["label"] if item else analysis["filename"]
+    return {"job": _job_view(job), "analyses": analyses, "not_analyzed": skipped}
+
+
+@api.post("/plans/sync-apply", status_code=201)
+def plan_sync_apply(body: SyncApplyBody, request: Request) -> dict[str, Any]:
+    """Confirmation plan replacing reviewed subtitles with their synchronized versions."""
+    plan = services(request).sync.apply_plan(body.analysis_ids)
     return public_plan(plan)
 
 

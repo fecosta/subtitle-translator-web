@@ -230,12 +230,16 @@ _ADDITIVE_COLUMNS: list[tuple[str, str, str]] = [
     ("media_items", "ptbr_embedded", "INTEGER NOT NULL DEFAULT 0"),
     ("media_items", "generic_pt", "INTEGER NOT NULL DEFAULT 0"),
     ("media_items", "coverage_json", "TEXT"),
+    # v1.3 Auto Sync: which job item an operation belongs to (batch application)
+    # and the synchronization metadata of the operation.
+    ("subtitle_operations", "job_item_id", "INTEGER"),
+    ("subtitle_operations", "details_json", "TEXT"),
 ]
 _ADDITIVE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS media_items_coverage ON media_items(library_key, coverage_status)",
 ]
 
-# Additive tables (v1.1), created idempotently for the same reason: the
+# Additive tables (v1.1, v1.3), created idempotently for the same reason: the
 # previous release never reads them, so rolling the image back stays possible.
 # Media items are referenced by (library_key, item_key) because inventory row
 # ids change on every rescan.
@@ -329,6 +333,40 @@ CREATE TABLE IF NOT EXISTS provider_downloads (
 );
 CREATE INDEX IF NOT EXISTS provider_downloads_job ON provider_downloads(job_id, job_item_id);
 CREATE INDEX IF NOT EXISTS provider_downloads_file ON provider_downloads(provider, file_id, status);
+
+CREATE TABLE IF NOT EXISTS sync_analyses (
+    id INTEGER PRIMARY KEY,
+    analysis_id TEXT NOT NULL UNIQUE,
+    job_id INTEGER,
+    job_item_id INTEGER,
+    library_key TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    subtitle_rel TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    method TEXT NOT NULL,
+    reference_json TEXT NOT NULL DEFAULT '{}',
+    target_sha256 TEXT,
+    target_size INTEGER,
+    status TEXT NOT NULL,
+    outcome TEXT,
+    engine TEXT,
+    engine_version TEXT,
+    offset_ms INTEGER,
+    scale REAL,
+    score REAL,
+    result_json TEXT NOT NULL DEFAULT '{}',
+    candidate_name TEXT,
+    candidate_sha256 TEXT,
+    candidate_size INTEGER,
+    message TEXT,
+    applied_operation_id INTEGER,
+    created_at REAL NOT NULL,
+    finished_at REAL,
+    expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sync_analyses_subtitle ON sync_analyses(library_key, subtitle_rel, id);
+CREATE INDEX IF NOT EXISTS sync_analyses_item ON sync_analyses(library_key, item_key, id);
+CREATE INDEX IF NOT EXISTS sync_analyses_job ON sync_analyses(job_id, job_item_id);
 """
 
 
@@ -380,18 +418,25 @@ class Database:
                 for statement in _split_sql(_MIGRATIONS[version]):
                     conn.execute(statement)
                 conn.execute("INSERT INTO schema_version(version) VALUES (?)", (version,))
-            for table, column, declaration in _ADDITIVE_COLUMNS:
-                existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
-                if column not in existing:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+            self._add_columns(conn)
             for statement in _ADDITIVE_INDEXES:
                 conn.execute(statement)
             for statement in _split_sql(_ADDITIVE_TABLES):
                 conn.execute(statement)
+            # Columns added later to the additive tables themselves (v1.3).
+            self._add_columns(conn)
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")
             raise
+
+    @staticmethod
+    def _add_columns(conn: sqlite3.Connection) -> None:
+        """Add missing ``_ADDITIVE_COLUMNS`` to the tables that exist (idempotent)."""
+        for table, column, declaration in _ADDITIVE_COLUMNS:
+            existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if existing and column not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
 
     # -- settings ----------------------------------------------------------
     def get_setting(self, key: str, default: Any = None) -> Any:

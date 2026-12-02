@@ -246,7 +246,7 @@ class SubtitleOps:
                 ).lastrowid
         except sqlite3.IntegrityError:
             raise ConflictingOperation(
-                "Another timing or restore operation is in progress for this subtitle"
+                "Another timing, restore or Auto Sync operation is in progress for this subtitle"
             ) from None
 
     def update(self, op_id: int, **fields: Any) -> None:
@@ -274,6 +274,16 @@ class SubtitleOps:
             row = conn.execute(
                 "SELECT * FROM subtitle_operations WHERE job_id = ? ORDER BY id DESC LIMIT 1",
                 (job_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def for_job_item(self, job_id: int, job_item_id: int) -> dict[str, Any] | None:
+        """The latest operation of one item of a multi-item job (Auto Sync apply)."""
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM subtitle_operations WHERE job_id = ? AND job_item_id = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (job_id, job_item_id),
             ).fetchone()
         return dict(row) if row else None
 
