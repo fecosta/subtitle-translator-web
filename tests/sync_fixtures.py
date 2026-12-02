@@ -76,6 +76,7 @@ def make_video(
     audio_delay: float = 0.0,
     music_bed: bool = False,
     silent: bool = False,
+    no_audio: bool = False,
     commentary_track: bool = False,
     second_dialogue: bool = False,
     default_audio: int | None = None,
@@ -95,6 +96,10 @@ def make_video(
         "-i",
         f"color=c=gray:s=64x36:r=2:d={DURATION}",
     ]
+    if no_audio:
+        args += ["-map", "0:v", "-c:v", "mpeg4", "-q:v", "31", "-f", container, str(dest)]
+        subprocess.run(args, check=True, capture_output=True, timeout=120)
+        return dest
     if silent:
         args += ["-f", "lavfi", "-i", f"anullsrc=r=48000:cl=mono:d={DURATION}"]
     else:

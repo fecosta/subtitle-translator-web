@@ -3,8 +3,9 @@
 Starts the real application on disposable fixtures with a fake OpenAI client and
 a fake OpenSubtitles API, seeds representative jobs through the public API
 (scans, a provider search, a download, a mocked translation, a timing
-adjustment) and captures every page in light and dark themes at desktop,
-tablet and phone widths::
+adjustment, real local Auto Sync analyses and an applied synchronization) and
+captures every page in light and dark themes at desktop, tablet and phone
+widths::
 
     uv run python -m tests.screenshots /tmp/st-shots            # everything
     uv run python -m tests.screenshots /tmp/st-shots --quick    # desktop light only
@@ -25,6 +26,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 from playwright.sync_api import Page, sync_playwright
+
+from subtitle_web.engine import autosync
 
 from .devserver import (
     PASSWORD,
@@ -98,6 +101,77 @@ def item_id(page: Page, library: str, query: str) -> dict:
     return items[0]
 
 
+# Analyses started by the "analysis in progress" shot wait here (stoppable) so the
+# progress state can be captured; every other analysis runs at full speed.
+ENGINE_DELAY = {"seconds": 0.0}
+
+
+def _install_engine_delay() -> None:
+    real = autosync.run_engine
+
+    def delayed(request: dict, **kwargs):
+        deadline = time.time() + ENGINE_DELAY["seconds"]
+        while time.time() < deadline:
+            if kwargs["should_stop"]():
+                raise autosync.EngineStopped("cancelled", "The analysis was stopped")
+            time.sleep(0.05)
+        return real(request, **kwargs)
+
+    autosync.run_engine = delayed
+
+
+def _sync_analysis(page: Page, library: str, query: str, filename: str) -> str:
+    item = item_id(page, library, query)
+    sources = call(page, "GET", f"/api/sync/sources?item_id={item['id']}&filename={filename}")
+    started = call(
+        page,
+        "POST",
+        "/api/sync/analyze",
+        {
+            "item_id": item["id"],
+            "filename": filename,
+            "reference": sources["default"],
+            "idempotency_key": f"shots-{time.time_ns()}",
+        },
+    )
+    job = wait_job(page, started["job"]["id"], timeout=180)
+    return job["items"][0]["validation"]["analysis_id"]
+
+
+def _cancel_analyses(page: Page) -> None:
+    """Stop the deliberately slowed analysis of the progress shot (keeps later shots idle)."""
+    running = call(page, "GET", "/api/jobs?type=sync_analyze&status=running&status=pending")
+    for job in running["jobs"]:
+        call(page, "POST", f"/api/jobs/{job['id']}/cancel")
+        wait_job(page, job["id"])
+
+
+def seed_sync(page: Page) -> dict:
+    """Auto Sync history: individual analyses, an applied result and a batch analysis."""
+    _sync_analysis(page, "movies", "Sync Late", "Sync Late.pt-BR.srt")
+    _sync_analysis(page, "movies", "Sync Wrong", "Sync Wrong.pt-BR.srt")
+    edit = _sync_analysis(page, "movies", "Sync Edit", "Sync Edit.pt-BR.srt")
+    plan = call(page, "POST", "/api/plans/sync-apply", {"analysis_ids": [edit]})
+    apply_job = confirm(page, plan)
+    episodes = call(page, "GET", "/api/library/items?library=tv&q=Sync.Show")["items"]
+    plan = call(
+        page,
+        "POST",
+        "/api/plans/sync-analysis",
+        {
+            "library": "tv",
+            "item_ids": [e["id"] for e in episodes],
+            "item_keys": {str(e["id"]): e["item_key"] for e in episodes},
+            "scope": {"kind": "selection", "count": len(episodes)},
+            "language": "pt-BR",
+            "variant": "standard",
+            "method": "audio",
+        },
+    )
+    batch_job = confirm(page, plan)
+    return {"sync_apply_job": apply_job, "sync_batch_job": batch_job}
+
+
 def seed(page: Page) -> dict:
     """Representative history: scans, provider search/download, translation, timing."""
     for library in ("movies", "tv"):
@@ -157,7 +231,7 @@ def seed(page: Page) -> dict:
         },
     )
     confirm(page, plan)
-    return {"translate_job": translate_job, "e02": e02["id"]}
+    return {"translate_job": translate_job, "e02": e02["id"], **seed_sync(page)}
 
 
 Shot = Callable[[Page, str], None]
@@ -257,6 +331,94 @@ def shots(state: dict) -> dict[str, Shot]:
     def settings(page, url):
         _goto(page, f"{url}/#/settings")
 
+    def sync_open(page, url, query: str, filename: str, lib: str = "movies") -> None:
+        _open_item(page, url, query, lib)
+        _tab(page, "external")
+        page.locator(f"dialog [data-sync-file='{filename}']").click()
+        page.wait_for_selector("dialog [data-sync-refs]")
+        page.wait_for_timeout(300)
+
+    def sync_scroll(page, selector: str) -> None:
+        page.locator(selector).first.scroll_into_view_if_needed()
+        page.evaluate("(s) => document.querySelector(s).scrollIntoView({block: 'start'})", selector)
+        page.wait_for_timeout(200)
+
+    def sync_detail(page, url):
+        _open_item(page, url, "Sync Fine", "movies")
+        _tab(page, "external")
+
+    def sync_audio(page, url):
+        sync_open(page, url, "Sync Fine", "Sync Fine.pt-BR.srt")
+
+    def sync_reference(page, url):
+        sync_open(page, url, "Sync Demo", "Sync Demo.pt-BR.srt")
+        page.locator("dialog .choice").filter(has_text="Sync Demo.en.srt").click()
+        page.wait_for_timeout(150)
+
+    def sync_progress(page, url):
+        _cancel_analyses(page)
+        ENGINE_DELAY["seconds"] = 120.0
+        try:
+            sync_open(page, url, "Sync Old", "Sync Old.pt-BR.srt")
+            page.click("dialog [data-sync-analyze]")
+            page.wait_for_selector("dialog [data-sync-progress]")
+            page.wait_for_timeout(1500)
+        finally:
+            ENGINE_DELAY["seconds"] = 0.0
+
+    def sync_result(page, url):
+        sync_open(page, url, "Sync Late", "Sync Late.pt-BR.srt")
+        sync_scroll(page, "dialog [data-sync-result]")
+
+    def sync_preview(page, url):
+        sync_open(page, url, "Sync Late", "Sync Late.pt-BR.srt")
+        sync_scroll(page, "dialog [data-sync-samples]")
+
+    def sync_low_quality(page, url):
+        sync_open(page, url, "Sync Wrong", "Sync Wrong.pt-BR.srt")
+        sync_scroll(page, "dialog [data-sync-result]")
+
+    def sync_apply_plan(page, url):
+        sync_open(page, url, "Sync Late", "Sync Late.pt-BR.srt")
+        page.click("dialog [data-sync-apply]")
+        page.wait_for_selector("dialog [data-confirm]")
+        page.wait_for_timeout(300)
+
+    def sync_history(page, url):
+        _open_item(page, url, "Sync Edit", "movies")
+        page.locator("dialog [data-detail-tab=history]").click()
+        page.wait_for_selector("dialog [data-backups]")
+        page.wait_for_timeout(300)
+
+    def sync_batch_dialog(page, url):
+        _goto(page, f"{url}/#/library?lib=tv&show=Sync%20Show&season=1")
+        boxes = page.locator("[data-select]")
+        for index in range(boxes.count()):  # row boxes: the header is hidden on phones
+            boxes.nth(index).check()
+        page.click("button[aria-label='More batch actions']")
+        page.click("[data-bulk-sync]")
+        page.wait_for_selector("dialog [data-sync-batch]")
+        page.wait_for_timeout(250)
+
+    def sync_batch_review(page, url):
+        _goto(page, f"{url}/#/jobs/{state['sync_batch_job']}")
+        page.wait_for_selector("[data-sync-review]:visible")
+        page.wait_for_timeout(250)
+
+    def sync_batch_plan(page, url):
+        sync_batch_review(page, url)
+        page.click("[data-sync-select-applicable]")
+        page.click("[data-sync-apply-selected]")
+        page.wait_for_selector("dialog [data-confirm]")
+        page.wait_for_timeout(300)
+
+    def sync_job(page, url):
+        _goto(page, f"{url}/#/jobs/{state['sync_apply_job']}")
+
+    def sync_settings(page, url):
+        _goto(page, f"{url}/#/settings?tab=system")
+        page.wait_for_selector("[data-auto-sync-status]")
+
     return {
         "dashboard": dashboard,
         "library-movies": library_movies,
@@ -273,6 +435,20 @@ def shots(state: dict) -> dict[str, Shot]:
         "jobs": jobs,
         "job-detail": job_detail,
         "settings": settings,
+        "sync-detail": sync_detail,
+        "sync-audio": sync_audio,
+        "sync-reference": sync_reference,
+        "sync-progress": sync_progress,
+        "sync-result": sync_result,
+        "sync-preview": sync_preview,
+        "sync-low-quality": sync_low_quality,
+        "sync-apply-plan": sync_apply_plan,
+        "sync-history": sync_history,
+        "sync-batch-dialog": sync_batch_dialog,
+        "sync-batch-review": sync_batch_review,
+        "sync-batch-plan": sync_batch_plan,
+        "sync-job": sync_job,
+        "sync-settings": sync_settings,
     }
 
 
@@ -290,6 +466,20 @@ RESPONSIVE = {
     "jobs",
     "job-detail",
     "settings",
+    "sync-detail",
+    "sync-audio",
+    "sync-reference",
+    "sync-progress",
+    "sync-result",
+    "sync-preview",
+    "sync-low-quality",
+    "sync-apply-plan",
+    "sync-history",
+    "sync-batch-dialog",
+    "sync-batch-review",
+    "sync-batch-plan",
+    "sync-job",
+    "sync-settings",
 }
 
 
@@ -340,7 +530,8 @@ def main() -> int:
     ]
     failures: list[str] = []
     with tempfile.TemporaryDirectory(prefix="st-shots-") as tmp:
-        config = with_fake_provider(build_environment(Path(tmp)))
+        config = with_fake_provider(build_environment(Path(tmp), sync_fixtures=True))
+        _install_engine_delay()
         provider = FakeOpenSubtitles(results=results)
         server = ServerThread(config, slow_fake(0.02), _free_port(), provider).start()
         try:
@@ -387,6 +578,8 @@ def main() -> int:
                         _login(page, server.url)
                         shots(state)[name](page, server.url)
                         _capture(page, target)
+                        if name == "sync-progress":
+                            _cancel_analyses(page)
                         if errors:
                             failures.append(f"{viewport}/{theme}/{name}: page errors {errors}")
                     except Exception as exc:  # noqa: BLE001 - keep capturing the rest

@@ -297,6 +297,38 @@ def test_cancelled_analysis_is_recorded(
     assert again.status_code == 200 and again.json()["job"]["id"] == job_id
 
 
+def test_paused_analysis_resumes_the_interrupted_item(
+    api: Any, movie: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    iid = item_id(api)
+    response = api.post(
+        "/api/sync/analyze",
+        json={"item_id": iid, "filename": TARGET, "reference": AUDIO, "idempotency_key": "p" * 16},
+    )
+    job_id = response.json()["job"]["id"]
+    real = engine.run_engine
+
+    def paused_run(request: dict, **kwargs: Any) -> dict:
+        api.services.store.request_control(job_id, "pause")
+        assert kwargs["should_stop"]()
+        raise engine.EngineStopped("cancelled", "The analysis was stopped")
+
+    monkeypatch.setattr(engine, "run_engine", paused_run)
+    api.run_jobs()
+    assert api.get(f"/api/jobs/{job_id}").json()["status"] == "paused"
+    assert not list(api.services.config.tmp_dir.glob("sync-*"))
+
+    monkeypatch.setattr(engine, "run_engine", real)
+    assert api.post(f"/api/jobs/{job_id}/resume", json={}).status_code == 200
+    api.run_jobs()
+    job = api.get(f"/api/jobs/{job_id}").json()
+    assert job["status"] == "completed", job
+    analysis = api.get(f"/api/sync/analyses/{job['items'][0]['validation']['analysis_id']}")
+    assert analysis.json()["outcome"] == "candidate"
+    review = api.get(f"/api/sync/jobs/{job_id}/analyses").json()
+    assert [a["outcome"] for a in review["analyses"]] == ["candidate"]  # latest per item
+
+
 def test_restart_recovery_marks_running_analysis_and_resumes(api: Any, movie: Path) -> None:
     iid = item_id(api)
     response = api.post(

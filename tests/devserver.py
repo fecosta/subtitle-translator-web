@@ -43,7 +43,9 @@ from .provider_fakes import FAKE_KEY, FAKE_PASSWORD, FakeOpenSubtitles, result
 PASSWORD = "correct horse battery"
 
 
-def build_environment(base: Path, *, real_video: bool = True) -> AppConfig:
+def build_environment(
+    base: Path, *, real_video: bool = True, sync_fixtures: bool = False
+) -> AppConfig:
     media = base / "media"
     movies = media / "movies"
     tv = media / "tv"
@@ -82,6 +84,9 @@ def build_environment(base: Path, *, real_video: bool = True) -> AppConfig:
             work,
         )
         write_srt(season / f"{stem}.en.srt", ["Hello, class.", "Good morning."])
+        if sync_fixtures:
+            build_sync_movies(movies)
+            build_sync_season(tv)
     mountinfo = base / "mountinfo"
     write_mountinfo(mountinfo, media)
     return AppConfig(
@@ -101,6 +106,55 @@ def build_environment(base: Path, *, real_video: bool = True) -> AppConfig:
         mountinfo_path=mountinfo,
         storage_probe_timeout=3.0,
     )
+
+
+def build_sync_movies(movies: Path) -> None:
+    """Auto Sync fixtures: real speech audio (synthetic dialogue) with mistimed subtitles."""
+    from .sync_fixtures import make_video, srt_bytes, unrelated_entries
+
+    ntsc = 24000 / 1001
+    demo = movies / "Sync Demo (2022)"
+    make_video(demo / "Sync Demo.mkv")
+    # PAL-timed subtitle, 3.2 s late: needs offset and frame-rate correction.
+    (demo / "Sync Demo.pt-BR.srt").write_bytes(
+        srt_bytes(scale=25 / ntsc, offset=-3.2, crlf=True, styled=True)
+    )
+    (demo / "Sync Demo.en.srt").write_bytes(srt_bytes())
+    late = movies / "Sync Late (2021)"
+    make_video(late / "Sync Late.mkv")
+    (late / "Sync Late.pt-BR.srt").write_bytes(srt_bytes(offset=-1.8))
+    wrong = movies / "Sync Wrong (2020)"
+    make_video(wrong / "Sync Wrong.mkv")
+    (wrong / "Sync Wrong.pt-BR.srt").write_bytes(srt_bytes(unrelated_entries()))
+    fine = movies / "Sync Fine (2023)"
+    make_video(fine / "Sync Fine.mkv")
+    (fine / "Sync Fine.pt-BR.srt").write_bytes(srt_bytes())
+    silent = movies / "Sync Silent (2019)"
+    make_video(silent / "Sync Silent.mkv", silent=True)
+    (silent / "Sync Silent.pt-BR.srt").write_bytes(srt_bytes(offset=-1.0))
+    for name, year in (("Sync Edit", 2017), ("Sync Old", 2016)):
+        folder = movies / f"{name} ({year})"
+        make_video(folder / f"{name}.mkv")
+        (folder / f"{name}.pt-BR.srt").write_bytes(srt_bytes(offset=2.2))
+    mute = movies / "Sync Mute (2018)"
+    make_video(mute / "Sync Mute.mkv", no_audio=True)
+    (mute / "Sync Mute.pt-BR.srt").write_bytes(srt_bytes(offset=-1.0))
+
+
+def build_sync_season(tv: Path) -> None:
+    """A season of three episodes with speech audio: late, PAL-timed and unrelated subtitles."""
+    from .sync_fixtures import make_video, srt_bytes, unrelated_entries
+
+    season = tv / "Sync Show" / "Season 01"
+    subs = {
+        1: srt_bytes(offset=-2.4),
+        2: srt_bytes(scale=25 / (24000 / 1001), offset=1.5),
+        3: srt_bytes(unrelated_entries(7)),
+    }
+    for number, data in subs.items():
+        stem = f"Sync.Show.S01E{number:02d}.1080p.WEB"
+        make_video(season / f"{stem}.mkv")
+        (season / f"{stem}.pt-BR.srt").write_bytes(data)
 
 
 def _patch_prober() -> None:
@@ -191,7 +245,7 @@ if __name__ == "__main__":
     base = Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/st-dev")
     port = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
     provider = FakeOpenSubtitles(results=parks_results())
-    config = with_fake_provider(build_environment(base))
+    config = with_fake_provider(build_environment(base, sync_fixtures=True))
     server = ServerThread(config, slow_fake(), port, provider).start()
     print(f"Dev server on {server.url} (admin / {PASSWORD}); data in {base}", flush=True)
     try:
