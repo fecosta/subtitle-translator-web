@@ -1546,7 +1546,10 @@ def sync_job_analyses(job_id: int, request: Request) -> dict[str, Any]:
     ]
     for analysis in analyses:
         item = items.get(analysis["job_item_id"])
-        analysis["label"] = item["label"] if item else analysis["filename"]
+        label = item["label"] if item else analysis["filename"]
+        suffix = f" · {analysis['filename']}"
+        analysis["label"] = label
+        analysis["location"] = label[: -len(suffix)] if label.endswith(suffix) else ""
     return {"job": _job_view(job), "analyses": analyses, "not_analyzed": skipped}
 
 

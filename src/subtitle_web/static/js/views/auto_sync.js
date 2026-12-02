@@ -461,7 +461,8 @@ export async function mountSyncReview(container, job, { onStarted } = {}) {
       <tbody>${analyses.map((a) => html`<tr data-analysis="${a.analysis_id}">
         <td class="col-check top"><input type="checkbox" data-sync-pick="${a.analysis_id}" aria-label="Apply ${a.filename}"
           ${a.applicable ? "" : "disabled"}></td>
-        <td class="top wrap sync-subject"><div class="cell-title">${a.label}</div><div class="cell-sub">${a.reference?.label || a.method_label}</div></td>
+        <td class="top wrap sync-subject"><div class="cell-title">${a.filename}</div>
+          ${a.location ? html`<div class="cell-sub">${a.location}</div>` : ""}<div class="cell-sub">${a.reference?.label || a.method_label}</div></td>
         <td class="top wrap" data-label="Result">${outcomeBadge(a)}${a.status === "applied" ? badge("Applied", "success") : ""}
           ${a.expired ? badge("Expired", "warning") : ""}
           ${a.outcome !== "candidate" && (a.reasons?.[0] || a.message) ? html`<div class="cell-sub">${a.reasons?.[0] || a.message}</div>` : ""}

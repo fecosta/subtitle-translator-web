@@ -977,4 +977,4 @@ dialog.modal[open] ~ dialog.modal[open]::backdrop { background: rgb(0 0 0 / 22%)
   text-transform: uppercase; letter-spacing: 0.04em; padding-top: 5px; padding-bottom: 5px; }
 .sync-reasons { margin: 0; padding-left: 1.1em; list-style: disc; }
 .sync-reasons li + li { margin-top: 3px; }
-[data-sync-results] td.sync-subject { min-width: 15rem; }
+[data-sync-results] td.sync-subject { min-width: 11rem; overflow-wrap: anywhere; }

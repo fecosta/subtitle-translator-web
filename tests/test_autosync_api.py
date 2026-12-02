@@ -399,6 +399,9 @@ def test_batch_analysis_review_and_apply(api: Any, media: Path, clip_video: Path
     assert review["job"]["status"] == "completed"
     outcomes = {a["filename"].split(".")[0]: a["outcome"] for a in review["analyses"]}
     assert outcomes == {"Alpha": "candidate", "Beta": "candidate", "Delta": "in_sync"}
+    for analysis in review["analyses"]:  # display path of the item, in its original case
+        assert analysis["label"] == f"{analysis['location']} · {analysis['filename']}"
+        assert analysis["location"].startswith(analysis["filename"].split(".")[0])
     assert [s["status"] for s in review["not_analyzed"]] == ["skipped"]
 
     applicable = [a["analysis_id"] for a in review["analyses"] if a["applicable"]]
