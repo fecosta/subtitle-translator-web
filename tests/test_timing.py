@@ -390,3 +390,56 @@ def test_item_id_is_stable_after_the_inventory_refresh(
     history = api.get(f"/api/library/items/{item['id']}/subtitle-history")
     assert history.status_code == 200 and len(history.json()["backups"]) == 1
     assert api.get(f"/api/library/items/{item['id']}").json()["item_key"] == item["item_key"]
+
+
+# ---------------------------------------------------------------------------
+# Scale (frame-rate) transformation used by Auto Sync
+# ---------------------------------------------------------------------------
+
+
+def test_scale_then_offset_with_half_up_rounding() -> None:
+    from subtitle_web.engine.timing import map_time, transform_srt
+
+    assert map_time(10_000, 25 / 23.976, -3200) == 7227
+    assert map_time(1, 1.5, 0) == 2  # 1.5 rounds half up
+    result = transform_srt(SRT.encode(), 500, 25 / 24)
+    assert result.ok and result.scale == pytest.approx(25 / 24)
+
+    def half_up(value: float) -> int:
+        import math
+
+        return math.floor(value + 0.5)
+
+    expected = [(s, e) for s, e in times(SRT.encode())]
+    assert times(result.data) == [
+        (half_up(s * 25 / 24) + 500, half_up(e * 25 / 24) + 500) for s, e in expected
+    ]
+    assert times(result.data)[0] == (813, 2063)  # 312.5 rounds up, never to even
+
+
+def test_scale_limits_and_identity() -> None:
+    from subtitle_web.engine.timing import transform_srt, validate_scale
+
+    for bad in (0, -1, 1.06, 0.94, float("nan"), float("inf"), "x", None):
+        with pytest.raises(TimingError):
+            validate_scale(bad)
+    same = transform_srt(SRT.encode(), 0, 1.0)
+    assert same.data == SRT.encode() and not same.changes
+
+
+def test_samples_cover_beginning_middle_and_end() -> None:
+    from subtitle_web.engine.timing import sample_indices, transform_srt
+
+    assert sample_indices(3) == [0, 1, 2]
+    picks = sample_indices(100)
+    assert picks[:4] == [0, 1, 2, 3] and picks[-4:] == [96, 97, 98, 99]
+    assert any(40 <= i <= 60 for i in picks)
+    body = "".join(
+        f"{n}\n00:00:{n:02d},000 --> 00:00:{n:02d},500\nLine {n}\n\n" for n in range(1, 41)
+    )
+    result = transform_srt(body.encode(), 1000, 25 / 23.976, samples=True)
+    indexes = [s.index for s in result.samples]
+    assert indexes[0] == 1 and indexes[-1] == 40 and len(indexes) == len(set(indexes))
+    assert all(
+        s.adjusted_start == int(s.original_start * 25 / 23.976 + 0.5) + 1000 for s in result.samples
+    )

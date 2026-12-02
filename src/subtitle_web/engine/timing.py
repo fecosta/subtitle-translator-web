@@ -1,11 +1,21 @@
-"""Constant-offset timing adjustment for external SRT subtitles.
+"""Timing transformation for external SRT subtitles.
 
-The adjustment rewrites only the timestamp lines, byte for byte, so the text,
-formatting tags (including ones the SRT parser would drop, such as
+Two callers share one implementation:
+
+* the manual timing adjustment (v1.1): a constant offset, ``shift_srt``;
+* Auto Sync (v1.3): a global linear transformation ``adjusted = scale × t +
+  offset`` (``transform_srt``), where the scale corrects progressive drift
+  such as a 25 fps ↔ 23.976 fps conversion. FFsubsync scales first and then
+  shifts, so ``offset`` is applied to the scaled times.
+
+The transformation rewrites only the timestamp lines, byte for byte, so the
+text, formatting tags (including ones the SRT parser would drop, such as
 ``<font>``), cue numbers, line endings and the file's encoding are preserved
 exactly. The result is then checked against the parser the CLI uses
 (``pysubs2``): the same number of entries, the same text, and every timestamp
-moved by exactly the offset (or clamped to zero, see below).
+mapped by exactly the transformation (or clamped to zero, see below).
+Transformed times are rounded half up to whole milliseconds; with a scale of
+exactly 1 the result is identical to a plain integer shift.
 
 Boundary rules (deterministic):
 
@@ -23,6 +33,7 @@ Nothing here touches the filesystem or calls OpenAI.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -33,6 +44,11 @@ MAX_OFFSET_MS = 10 * 60 * 1000
 MAX_TIMESTAMP_MS = 100 * 3_600_000 - 1  # 99:59:59,999
 MAX_SUBTITLE_BYTES = 10 * 1024 * 1024
 PREVIEW_ENTRIES = 6
+# Auto Sync never scales by more than this (the largest common frame-rate
+# conversion, 25 / 23.976, is about 4.3 %).
+MAX_SCALE_DEVIATION = 0.05
+# Entries shown from each of the beginning, middle and end of a transformed file.
+SAMPLE_ENTRIES_PER_SECTION = 4
 
 _TIMING = re.compile(
     rb"^(?P<lead>[ \t]*)"
@@ -78,6 +94,9 @@ class TimingResult:
     boundary: list[PreviewEntry] = field(default_factory=list)
     first_start: int | None = None
     last_end: int | None = None
+    scale: float = 1.0
+    # Representative entries (beginning, middle and end), only when requested.
+    samples: list[PreviewEntry] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -85,7 +104,7 @@ class TimingResult:
 
     @property
     def changes(self) -> bool:
-        return self.ok and self.offset_ms != 0
+        return self.ok and (self.offset_ms != 0 or self.scale != 1.0)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -101,6 +120,37 @@ def direction(offset_ms: int) -> str:
     if offset_ms < 0:
         return "advance"
     return "none"
+
+
+def validate_scale(scale: Any) -> float:
+    if isinstance(scale, bool) or not isinstance(scale, int | float) or not math.isfinite(scale):
+        raise TimingError("Scale factor must be a finite number")
+    scale = float(scale)
+    if abs(scale - 1.0) > MAX_SCALE_DEVIATION:
+        raise TimingError(
+            f"Scale factor must be within ±{MAX_SCALE_DEVIATION:.0%} of 1 (got {scale:.6f})"
+        )
+    return scale
+
+
+def map_time(value: int, scale: float, offset_ms: int) -> int:
+    """``round_half_up(scale × value + offset)``; exact integer shift when scale == 1."""
+    if scale == 1.0:
+        return value + offset_ms
+    return math.floor(scale * value + offset_ms + 0.5)
+
+
+def sample_indices(count: int, per_section: int = SAMPLE_ENTRIES_PER_SECTION) -> list[int]:
+    """Indices of the first, middle and last ``per_section`` entries (no duplicates)."""
+    if count <= 0:
+        return []
+    middle = max(0, count // 2 - per_section // 2)
+    picked = [
+        *range(min(per_section, count)),
+        *range(middle, min(count, middle + per_section)),
+        *range(max(0, count - per_section), count),
+    ]
+    return sorted(set(picked))
 
 
 def validate_offset(offset_ms: Any) -> int:
@@ -172,7 +222,18 @@ def _parse(text: str) -> list[pysubs2.SSAEvent]:
 
 def shift_srt(data: bytes, offset_ms: int) -> TimingResult:
     """Compute the adjusted subtitle (pure function; nothing is written)."""
+    return transform_srt(data, offset_ms)
+
+
+def transform_srt(
+    data: bytes, offset_ms: int, scale: float = 1.0, *, samples: bool = False
+) -> TimingResult:
+    """``adjusted = scale × t + offset_ms`` for every timestamp (pure; nothing is written).
+
+    ``samples`` also collects representative beginning/middle/end entries.
+    """
     offset_ms = validate_offset(offset_ms)
+    scale = validate_scale(scale)
     original_sha = hashlib.sha256(data).hexdigest()
     if len(data) > MAX_SUBTITLE_BYTES:
         raise TimingError("Subtitle file is too large to adjust")
@@ -199,7 +260,7 @@ def shift_srt(data: bytes, offset_ms: int) -> TimingResult:
             continue
         start = _to_ms(match["h1"], match["m1"], match["s1"], match["ms1"])
         end = _to_ms(match["h2"], match["m2"], match["s2"], match["ms2"])
-        new_start, new_end = start + offset_ms, end + offset_ms
+        new_start, new_end = map_time(start, scale, offset_ms), map_time(end, scale, offset_ms)
         clamped = False
         if new_start < 0 < new_end:
             new_start, clamped = 0, True
@@ -237,8 +298,10 @@ def shift_srt(data: bytes, offset_ms: int) -> TimingResult:
         beyond_max=beyond,
         first_start=min(ns for _s, _e, ns, _ne, _c in times),
         last_end=max(ne for _s, _e, _ns, ne, _c in times),
+        scale=scale,
     )
     texts = [event.text for event in events]
+    wanted = set(sample_indices(len(times))) if samples else set()
     for index, (start, end, new_start, new_end, clamped) in enumerate(times):
         entry = PreviewEntry(
             index=index + 1,
@@ -251,6 +314,8 @@ def shift_srt(data: bytes, offset_ms: int) -> TimingResult:
         )
         if index < PREVIEW_ENTRIES:
             result.preview.append(entry)
+        if index in wanted:
+            result.samples.append(entry)
         if (clamped or new_end <= 0 or new_end > MAX_TIMESTAMP_MS or end <= start) and len(
             result.boundary
         ) < 20:
@@ -274,18 +339,26 @@ def shift_srt(data: bytes, offset_ms: int) -> TimingResult:
         )
     elif beyond:
         result.blocked = "Adjusted timestamps would exceed 99:59:59,999"
+    elif any(ns >= ne for _s, _e, ns, ne, _c in times):
+        result.blocked = "An adjusted entry would have no duration; the subtitle cannot be changed"
     if result.blocked is not None:
         return result
 
     adjusted = b"".join(out)
-    _verify(adjusted, encoding, events, offset_ms)
+    _verify(adjusted, encoding, events, offset_ms, scale)
     result.data = adjusted
     result.result_sha256 = hashlib.sha256(adjusted).hexdigest()
     return result
 
 
-def _verify(adjusted: bytes, encoding: str, original: list[pysubs2.SSAEvent], offset: int) -> None:
-    """The adjusted file must parse to the same entries, each moved by ``offset``."""
+def _verify(
+    adjusted: bytes,
+    encoding: str,
+    original: list[pysubs2.SSAEvent],
+    offset: int,
+    scale: float = 1.0,
+) -> None:
+    """The adjusted file must parse to the same entries, each mapped by the transformation."""
     raw = adjusted[3:] if encoding == "utf-8-sig" else adjusted
     text = raw.decode("utf-8" if encoding == "utf-8-sig" else encoding)
     events = _parse(text)
@@ -294,7 +367,8 @@ def _verify(adjusted: bytes, encoding: str, original: list[pysubs2.SSAEvent], of
     for before, after in zip(original, events, strict=True):
         if after.text != before.text:
             raise TimingError("Adjusted subtitle failed validation (text changed)")
-        if after.start != max(0, before.start + offset) or after.end != before.end + offset:
+        start = map_time(before.start, scale, offset)
+        if after.start != max(0, start) or after.end != map_time(before.end, scale, offset):
             raise TimingError("Adjusted subtitle failed validation (unexpected timestamps)")
         if after.end <= after.start or after.start < 0:
             raise TimingError("Adjusted subtitle failed validation (invalid duration)")
