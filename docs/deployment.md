@@ -305,6 +305,77 @@ Then in the browser:
    connection* is only on the OpenSubtitles tab.
 6. Rollback: step 18 (`:previous`). Nothing in the data needs restoring.
 
+## 14d. Update to v1.3 (Auto Sync)
+
+v1.3 adds local subtitle synchronization ([auto-sync.md](auto-sync.md)).
+
+- **Dependencies**: `ffsubsync==0.5.1` and its locked dependencies (prebuilt
+  arm64 wheels; ffmpeg is already in the image). No PyTorch, Whisper or
+  network service.
+- **Database**: one new table (`sync_analyses`) and two nullable columns on
+  `subtitle_operations`, created automatically on start. These changes are
+  additive, so v1.2 runs on the upgraded database (tested).
+- **Storage**: synchronized copies under `data/sync-results/` (kept 72 h,
+  then deleted automatically) and short-lived working directories under
+  `data/tmp/sync-*`.
+- **Configuration**: optional `ST_SYNC_*` variables; the defaults need no
+  `.env` change ([auto-sync.md](auto-sync.md#operational-limits)).
+- **Unchanged**: secrets, compose, ports, Glance, SELinux, firewall and
+  Tailscale. The compose limits (1 GiB memory, 2 CPUs, 256 pids, read-only
+  root, 64 MiB `/tmp`) were validated with Auto Sync running inside them.
+
+Update procedure:
+
+```bash
+# 1. Repository update (the reviewed, merged v1.3 commit)
+cd ~/subtitle-translator-web && git fetch origin && git checkout <release-tag-or-main> && git log --oneline -1
+# 2. No conflicting jobs: Jobs → Active must be empty (pause or let them finish)
+curl -s http://127.0.0.1:8095/healthz
+# 3. Persistent data backup (step 15)
+cd ~/subtitle-translator-stack
+docker compose exec subtitle-translator subtitle-web backup /app/data/backups-tmp
+mv data/backups-tmp/*.tar.gz backups/
+# 4. Verify the backup: lists app.db and the data directories
+tar -tzf "$(ls -t backups/*.tar.gz | head -1)" | head
+# 5. Keep the current image (v1.2.0) for rollback
+docker tag subtitle-translator-web:local subtitle-translator-web:previous
+# 6. No compose or secret changes; Auto Sync defaults need no .env change
+diff ~/subtitle-translator-web/docker-compose.yml docker-compose.yml && echo "compose unchanged"
+# 7–9. Rebuild and update (the migration runs automatically on start)
+docker compose build && docker compose up -d
+# 10. Health
+docker compose ps && curl -s http://127.0.0.1:8095/healthz
+docker compose logs --since 5m subtitle-translator | grep -iE "error|traceback" || echo "no errors"
+# 11. Engine availability: {"ok":true,"engine_version":"0.5.1",...,"ffmpeg":true,"ffprobe":true}
+docker compose exec subtitle-translator python -m subtitle_web.engine.sync_worker --check
+```
+
+Then, in the browser (MacBook):
+
+1. **Existing functions**:
+   - Dashboard counts match v1.2.
+   - Library show and season filters work.
+   - An item's *Find subtitles* tab opens without searching.
+   - Settings → OpenSubtitles opens without a request.
+   - One manual timing preview works (do not apply it).
+   - The Jobs history is intact.
+2. **Engine**: Settings → System → *Auto Sync* shows *Available*,
+   *FFsubsync 0.5.1* and the limits.
+3. **Controlled synchronization acceptance**: pick one movie whose external
+   PT-BR `.srt` is visibly early or late.
+   - Open **Auto Sync…** and analyze with the video audio.
+   - The analysis appears under Jobs as *Local processing*.
+   - Check the classification, the offset and the preview at the beginning,
+     middle and end against the video.
+   - Use **Download synchronized copy** first and play it with the video.
+   - Only then **Apply with backup…**: confirm, then check History (backup
+     *Verified*, operation *Auto Sync*) and play the file in Jellyfin.
+   - **Restore…** the backup to confirm the original comes back, then apply
+     again if wanted.
+4. **Quality guard**: analyze a subtitle that belongs to a different episode.
+   It must not be offered for applying (*Low-quality* or *Ambiguous*).
+5. Rollback, if needed: step 18 (`:previous`). No data restore is needed.
+
 ## 15. Back up application data
 
 `subtitle-web backup` takes a consistent online snapshot: it uses the SQLite
@@ -349,6 +420,19 @@ ST_IMAGE_TAG=previous docker compose up -d --no-build
 
 If the new version changed the database, also restore the backup taken before
 the update (step 16).
+
+Rolling back from **v1.3** needs no restore: v1.2 opens the upgraded
+database and ignores `sync_analyses` and the two new nullable columns
+(tested with the v1.2 image, see the v1.3 report). Let Auto Sync jobs finish
+first: v1.2 cannot run them, so a pending one would fail with *Unknown job
+type*. Subtitles already synchronized stay on the NAS as ordinary files.
+Their backups stay in `data/subtitle-backups/` and can still be restored from
+the v1.2 History tab. The reason reads "before Auto Sync"; v1.2 labels the
+operation itself *Restore* because it knows only timing and restore
+operations. Old Auto Sync jobs are listed with their raw type
+(`sync_analyze`, `sync_apply`). Delete `data/sync-results/` only if you will
+not return to v1.3. Unset any `ST_SYNC_*` variables added to `.env`; v1.2
+ignores them anyway.
 
 Rolling back from **v1.2** needs no restore: it makes no database, settings or
 compose changes (step 14c), so `:previous` (v1.1) runs on the same data.
@@ -461,6 +545,13 @@ Run after deploying; mark each item.
       the file
 - [ ] v1.1: Settings shows OpenSubtitles status without any credential
 - [ ] v1.1 (authorized only): Test connection reports the allowance
+- [ ] v1.3: Settings → System shows Auto Sync *Available* (FFsubsync 0.5.1)
+- [ ] v1.3: an Auto Sync analysis of one known-mistimed subtitle shows a
+      plausible offset, and its downloaded copy plays in sync (library
+      unchanged)
+- [ ] v1.3 (authorized only): Apply with backup, History shows the verified
+      backup, Restore brings back the original
+- [ ] v1.3: a subtitle for a different episode is not offered for applying
 
 Smoke-test translation: upload a 2–3 line SRT on **Translate → Upload SRT**
 with **Download only**. Real translation spends real (tiny) OpenAI credit and
