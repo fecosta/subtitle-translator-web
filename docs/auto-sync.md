@@ -342,9 +342,9 @@ The linux/arm64 candidate image was run with the production compose limits:
     working directory.
   - Stopping the container mid-analysis marked the job *interrupted*. After a
     restart it resumed to the same result.
-- **Peak use:** container memory peaked at 565 MiB, including page cache from
-  reading the 2-hour file. At most 21 processes ran, and the 64 MiB `/tmp` was
-  not used.
+- **Peak use:** container memory peaked at 565 and 608 MiB in two runs,
+  including page cache from reading the 2-hour file. At most 21 processes
+  ran, and the 64 MiB `/tmp` was not used.
 - **Image size:** 25 MB larger compressed than v1.2 (245 MB against 221 MB)
   and 109 MB larger unpacked.
 

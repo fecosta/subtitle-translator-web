@@ -21,6 +21,10 @@ product owner on 2026-11-30. Images are `subtitle-translator-web:<tag>` in
 v1.2 details, validation, backup and rollback references are in
 [v1.2 Unfold-inspired interface](#v12-unfold-inspired-interface-2026-11-30-pr-5) below.
 
+**v1.3 (Auto Sync)** is implemented and validated on branch
+`feat/v1.3-auto-sync`. It is not merged and not deployed: see
+[v1.3 Auto Sync](#v13-auto-sync-2026-12-0102-not-merged) below.
+
 ## Stages
 
 - [x] 1. Repository and host investigation (read-only)
@@ -156,6 +160,83 @@ Non-blocking follow-ups (known limitations and untested scenarios; **not verifie
 - [ ] Carried over from v1.1, not verified in production by the delivery work:
       a real OpenSubtitles download, and a timing apply / restore on a real NAS
       subtitle
+
+## v1.3 Auto Sync (2026-12-01/02, not merged)
+
+Specification: v1.3 Automatic Subtitle Synchronization, §1–§35 (provided with
+the task; not stored in the repository). Branch `feat/v1.3-auto-sync` from
+`main` (`d54ad65`). Engine: FFsubsync 0.5.1 only, with WebRTC VAD.
+User guide: [auto-sync.md](auto-sync.md). Runbook: [§14d](deployment.md#14d-update-to-v13-auto-sync).
+
+Implementation:
+
+- [x] Feasibility proof of concept on aarch64. Audio, external reference and
+      embedded reference sync work; a PAL frame-rate scale is detected;
+      unrelated subtitles are rejected. A 2 h AC-3 film runs in 24 s at
+      335 MB peak.
+- [x] Isolated analysis worker: argument arrays and no shell; no browser
+      paths or flags; local files only. Memory, file-size, CPU-priority and
+      time limits; its own process group; scrubbed environment.
+- [x] Classification thresholds. The raw score is shown as raw and never as
+      a probability; nothing weak is applicable.
+- [x] SRT transform: scale, then offset; text, order, encoding, BOM and
+      line endings preserved.
+- [x] `sync_analyze` and `sync_apply` jobs with immutable plans. The video
+      and the reference are re-checked before apply; backups are verified;
+      restore uses the existing history.
+- [x] Batch analysis with scope enforcement, individual review and approved
+      apply only.
+- [x] Cancellation, pause/resume and restart recovery, with temp cleanup.
+- [x] Interface: individual dialog, batch dialog, Review results tab,
+      history labels, Settings card and the *Local processing* job category.
+- [x] Docs: auto-sync.md, subtitle-timing.md, deployment.md §14d and §18,
+      README, `.env.example` (`ST_SYNC_*`). Version 1.3.0.
+
+Validation:
+
+- [x] `uv run pytest -q`: 405 passed. `uv run pytest -m e2e`: 8 passed (5 Auto Sync, 3 existing). This
+      includes Auto Sync scenarios A–E against the real engine on synthetic
+      speech media. `ruff check`, `ruff format --check` and `node --check` are clean.
+- [x] Visual check: Auto Sync states (14 shots) and the existing pages in
+      light and dark at desktop, tablet and mobile (`tests.screenshots`,
+      not committed), inspected by eye.
+- [x] Docker candidate `subtitle-translator-web:v1.3-candidate`: linux/arm64,
+      245 MB compressed (+25 MB versus v1.2), built from `5dc497f`. It ran on
+      loopback with the production compose limits and synthetic media. Sync,
+      apply, exact restore, cancel and restart recovery all worked; container
+      memory peaked at 565 and 608 MiB in two runs.
+- [x] Database compatibility with the real images: v1.2 data → v1.3
+      (upgrade, analysis, apply) → v1.2 (rollback: starts, lists the Auto
+      Sync jobs and the backup, rescans).
+- [x] Independent review by Claude Sonnet 5.5 with a fresh context, read-only.
+      No other model family was available, so a different model from the same
+      vendor was used.
+      - Findings: no critical or high; 2 medium, 2 low-medium and 10 low.
+      - Fixed in `9de58b5` with regression tests that fail without the
+        fixes: all medium and low-medium findings, and 6 of the low ones.
+        - The apply job re-checks the analysis, the stored copy and the
+          reference.
+        - Cues longer than 10 s no longer fail the cross-check.
+        - A reference that is a copy of the target is reported as unsupported.
+        - Commentary track titles are matched without accents, and
+          "Director's Cut" no longer counts.
+        - Embedded reference tracks are identified again before use.
+        - Audio is never analyzed truncated.
+        - Internal paths are redacted from messages.
+        - The worker ends if the application dies.
+        - The before-zero message is worded for Auto Sync.
+        - Weak results are labelled *not recommended*.
+      - Documented as a limitation: embedded references read the whole video.
+      - Accepted as low: an unused planned hash; idempotency replays not
+        compared with the request (the UI always sends fresh keys); the
+        status refresh starts a process on each call (admin session only).
+- [x] Interface fixes from my own visual check (`38a3837`, `5dc497f`): the
+      batch review fits on tablets; on phones, *Select all applicable* is
+      visible and the preview and plan tables stack as cards.
+
+Not verified (needs authorized deployment): CIFS writes from Auto Sync,
+real films and real subtitles, MacBook acceptance over LAN and Tailscale,
+and Safari and Firefox.
 
 ## Consolidated review (2026-11-28/29)
 

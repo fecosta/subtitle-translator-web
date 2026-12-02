@@ -323,8 +323,8 @@ v1.3 adds local subtitle synchronization ([auto-sync.md](auto-sync.md)).
 - **Unchanged**: secrets, compose, ports, Glance, SELinux, firewall and
   Tailscale. The candidate image was run with the compose limits (1 GiB
   memory, 2 CPUs, 256 pids, read-only root, 64 MiB `/tmp`) on synthetic
-  media. A 2-hour film peaked at 565 MiB container memory, page cache
-  included ([auto-sync.md](auto-sync.md#arm64)).
+  media. With a 2-hour film, container memory peaked at 565 and 608 MiB in
+  two runs, page cache included ([auto-sync.md](auto-sync.md#arm64)).
 - **Image**: about 25 MB larger compressed (245 MB). The candidate build
   took 22 s on the Mac Mini: the dependencies were downloaded fresh, and
   the base and ffmpeg layers came from the cache.
