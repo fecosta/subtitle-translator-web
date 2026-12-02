@@ -165,6 +165,21 @@ function storageTab(s) {
   </div></div>`;
 }
 
+function autoSyncCard(sync) {
+  if (!sync) return "";
+  const engine = sync.engine || {};
+  const l = sync.limits;
+  return card("Auto Sync", "sparkles", html`<dl class="kv" data-auto-sync-status>
+      <dt>Status</dt><dd>${!sync.enabled ? badge("Disabled (ST_SYNC_ENABLED)", "muted")
+        : engine.available ? badge("Available", "success", "", "badge-dot") : badge("Unavailable", "danger", "", "badge-dot")}</dd>
+      ${sync.enabled ? html`<dt>Engine</dt><dd>FFsubsync ${engine.engine_version || "?"} · WebRTC VAD ${engine.webrtcvad || "?"} · numpy ${engine.numpy || "?"}</dd>
+        ${engine.error ? html`<dt>Error</dt><dd class="text-danger">${engine.error}</dd>` : ""}` : ""}
+      <dt>Limits</dt><dd>offset ±${l.max_offset_seconds} s · media up to ${l.max_media_hours} h · ${l.timeout_seconds / 60} min timeout ·
+        ${l.memory_mb} MB memory · ${l.max_batch_items} items per batch</dd>
+      <dt>Results</dt><dd>${fmtInt(sync.results.stored_results)} stored (${fmtBytes(sync.results.bytes)}) · kept ${l.result_ttl_hours} h</dd></dl>
+    <p class="muted small">Analysis runs locally in a separate, bounded process. No OpenAI requests and no OpenSubtitles allowance are used.</p>`);
+}
+
 function systemTab(s) {
   return html`<div class="grid grid-2"><div>
     ${card("Security", "shield", html`<dl class="kv">
@@ -180,6 +195,7 @@ function systemTab(s) {
         ${s.about.cli_installed_commit === s.about.cli_reference_commit ? badge("Matches reference", "success") : badge("Differs from reference", "warning")}</dd>
       <dt>ffmpeg</dt><dd>${check(s.about.ffmpeg, "Found", "Missing")}</dd>
       <dt>ffprobe</dt><dd>${check(s.about.ffprobe, "Found", "Missing")}</dd></dl>`)}
+    ${autoSyncCard(s.auto_sync)}
   </div></div>`;
 }
 

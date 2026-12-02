@@ -511,11 +511,14 @@ class JobStore:
             elif kind == "sync_apply":
                 count = body["totals"]["apply"]
                 ready = [e for e in entries if e["status"] == "READY"]
-                title = (
-                    f"Apply Auto Sync: {ready[0]['filename']} ({ready[0]['offset_text']})"
-                    if count == 1 and ready
-                    else f"Apply Auto Sync ({count} subtitle(s))"
-                )
+                if count == 1 and ready:
+                    first = ready[0]
+                    change = f"{first['offset_ms'] / 1000:+.3f} s"
+                    if first.get("scale") and abs(first["scale"] - 1) > 1e-12:
+                        change += f", speed ×{first['scale']:.6f}"
+                    title = f"Apply Auto Sync: {first['filename']} ({change})"
+                else:
+                    title = f"Apply Auto Sync ({count} subtitle(s))"
             elif kind == "provider_search":
                 title = (
                     f"OpenSubtitles search ({body['totals']['search']} item(s), "

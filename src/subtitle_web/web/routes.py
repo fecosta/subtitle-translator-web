@@ -379,6 +379,7 @@ def library_item(request: Request, item_id: int) -> dict[str, Any]:
     _attach_recommendations(svc, item["library"], [item])
     item["season_label"] = season_label(item["season"]) if item["kind"] == "episode" else None
     item["backups"] = len(svc.backups.for_item(item["library"], item["item_key"]))
+    item["auto_sync"] = svc.config.autosync.enabled
     return item
 
 

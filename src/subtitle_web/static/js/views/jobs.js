@@ -5,6 +5,7 @@ import {
 } from "../components.js";
 import { $, fmtDate, fmtDuration, fmtInt, fmtRelative, fmtUSD, html, navigate, on, percent, rerender, setHTML } from "../dom.js";
 import { icon } from "../icons.js";
+import { OUTCOME, mountSyncReview } from "./auto_sync.js";
 
 const FILTERS = {
   all: { label: "All jobs", statuses: [], icon: "jobs" },
@@ -29,6 +30,7 @@ function usageCell(job) {
       <div class="cell-sub">estimate${job.uncertain_requests ? html` · <span class="text-warning">${fmtInt(job.uncertain_requests)} uncertain</span>` : ""}</div>`;
   }
   if (job.category === "provider_quota") return html`<span class="small">Download allowance</span><div class="cell-sub">no OpenAI cost</div>`;
+  if (job.category === "local_processing") return html`<span class="small">No API cost</span><div class="cell-sub">local CPU</div>`;
   return html`<span class="muted small">No cost</span>`;
 }
 
@@ -158,6 +160,9 @@ function coverageReason(reason) {
 
 export function costKindBadge(job) {
   if (job.paid) return badge("Paid · OpenAI", "warning", "Uses OpenAI API requests (estimated cost)");
+  if (job.category === "local_processing") {
+    return html`${badge("No API cost", "success", "No OpenAI requests and no OpenSubtitles allowance")} ${jobCategoryBadge(job)}`;
+  }
   return html`${badge("No cost", "success", "No OpenAI requests")} ${job.category && job.category !== "openai_paid" ? jobCategoryBadge(job) : ""}`;
 }
 
@@ -198,7 +203,9 @@ function itemsTable(job) {
       <td class="wrap top">${item.label}${item.output_name ? html`<div class="cell-sub">→ <code>${item.output_name}</code></div>` : ""}</td>
       <td class="top">${badge(humanize(item.status), ITEM_STATUS[item.status] || "muted", "", "badge-dot")}</td>
       <td class="small wrap top">${coverageReason(item.reason)}${providerDetail(item.provider)}
-        ${item.validation ? html`<div class="${item.validation.passed ? "text-success" : "text-danger"}">Validation ${item.validation.passed ? "passed" : "failed"}: ${item.validation.message}</div>` : ""}
+        ${item.validation && item.validation.analysis_id ? syncItemDetail(item)
+          : item.validation ? html`<div class="${item.validation.passed ? "text-success" : "text-danger"}">Validation ${item.validation.passed ? "passed" : "failed"}: ${item.validation.message}</div>` : ""}
+        ${item.sync && !item.validation ? html`<div class="muted">${item.sync.reference ? `Reference: ${item.sync.reference}` : ""}</div>` : ""}
         ${item.uncertain_requests ? html`<div class="text-warning">${item.uncertain_requests} uncertain request(s)</div>` : ""}</td>
       ${paid ? html`<td class="num top">${fmtInt(item.batches_done)}/${fmtInt(item.batches_total)}</td>
         <td class="num top">${fmtInt(item.input_tokens + item.output_tokens)}</td>
@@ -206,6 +213,11 @@ function itemsTable(job) {
       <td class="col-actions top">${item.downloadable ? html`<a class="btn btn-xs" href="/api/jobs/${job.id}/items/${item.id}/download"
         aria-label="Download ${item.output_name}" title="Download ${item.output_name}">${icon("download", { size: 14 })} Output</a>` : ""}</td>
     </tr>`)}</tbody></table></div>`;
+}
+
+function syncItemDetail(item) {
+  const [label, tone] = OUTCOME[item.validation.outcome] || [item.validation.label || item.validation.outcome, "muted"];
+  return html`<div>${badge(label, tone, "", "badge-dot")}</div>`;
 }
 
 function usagePanel(job) {
@@ -287,12 +299,16 @@ function detail(job, tab) {
         id: "job", label: "Job sections", active: tab, attr: "data-job-tab",
         tabs: [
           { key: "overview", label: "Overview", icon: "dashboard" },
+          ...(job.type === "sync_analyze" ? [{ key: "results", label: "Review results", icon: "sparkles" }] : []),
           { key: "items", label: "Items", icon: "layers", count: job.items.length },
           { key: "log", label: errors ? `Log · ${errors} error${errors === 1 ? "" : "s"}` : "Log", icon: "jobs", count: job.events.length },
         ],
       })}</div>
       <div class="card-body">
         ${tabPanel("job", "overview", tab, overview(job))}
+        ${job.type === "sync_analyze" ? tabPanel("job", "results", tab, LIVE.has(job.status)
+          ? html`<p class="muted small">Results can be reviewed when the analysis job has finished.</p>`
+          : html`<div data-sync-review-mount></div>`) : ""}
         ${tabPanel("job", "items", tab, itemsTable(job))}
         ${tabPanel("job", "log", tab, logList(job))}
       </div>
@@ -304,12 +320,29 @@ async function detailView(root, jobId, ctx) {
   let stopped = false;
   let job = null;
   let tab = "overview";
+  let firstLoad = true;
+  let wasLive = false;
+  let reviewOff = null;
   ctx.setCrumbs([{ label: "Jobs", href: "#/jobs" }, { label: `#${jobId}` }]);
+  const mountReview = () => {
+    const mount = root.querySelector("[data-sync-review-mount]");
+    if (!mount) return;
+    if (reviewOff) reviewOff();
+    mountSyncReview(mount, job, { onStarted: (started) => navigate(`/jobs/${started.id}`) }).then((off) => {
+      reviewOff = off;
+    });
+  };
   const load = async () => {
     try {
       job = await api.get(`/api/jobs/${jobId}`);
       if (stopped) return;
+      // A finished analysis opens on its results (also when it finishes while the overview is shown).
+      const live = LIVE.has(job.status);
+      if (job.type === "sync_analyze" && !live && (firstLoad || (wasLive && tab === "overview"))) tab = "results";
+      firstLoad = false;
+      wasLive = live;
       rerender(root, detail(job, tab));
+      mountReview();
       document.title = `Job #${job.id} · Subtitle Translator`;
       if (LIVE.has(job.status) || job.control) timer = setTimeout(load, 2000);
     } catch (error) {
@@ -375,6 +408,7 @@ async function detailView(root, jobId, ctx) {
   return () => {
     stopped = true;
     clearTimeout(timer);
+    if (reviewOff) reviewOff();
     offs.forEach((off) => off());
   };
 }
