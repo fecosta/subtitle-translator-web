@@ -331,6 +331,26 @@ v1.3 adds local subtitle synchronization ([auto-sync.md](auto-sync.md)).
 - **Compatibility, tested with the images**: v1.3 upgrades a database
   created by v1.2 in place. v1.2 then reopens the upgraded database, lists
   Auto Sync jobs and backups, and rescans normally.
+- **Real media and the NAS, tested with the candidate image (2026-12-02)**
+  under the compose limits:
+  - *Library, mounted read-only*: audio analyses of 99–139 min films took
+    21–74 s, embedded-reference analyses 63 s, external-reference analyses
+    2 s. Container memory peaked at 831 MiB including page cache (394 MiB
+    anonymous). Every subtitle and video was unchanged afterwards.
+  - *Disposable folder on the CIFS share*:
+    - The NAS identity check passed.
+    - Download, the confirmed apply, the verified backup and a byte-exact
+      restore all worked.
+    - Stale targets and references were refused at plan time and after
+      confirmation.
+    - Low-quality and copy-of-target results could not be applied.
+    - Cancelling and restarting mid-analysis left no process or temp file,
+      and the resumed analysis gave the same result.
+    - All fixtures were unchanged at the end.
+  - Audio analyses of real films were all classified *low quality*, even
+    where the correction they found was right (see
+    [auto-sync.md](auto-sync.md#real-media-evaluation-2026-12-02)).
+    Reference subtitles classified correctly.
 
 Update procedure:
 
@@ -371,7 +391,11 @@ Then, in the browser (MacBook):
    *FFsubsync 0.5.1* and the limits.
 3. **Controlled synchronization acceptance**: pick one movie whose external
    PT-BR `.srt` is visibly early or late.
-   - Open **Auto Sync…** and analyze with the video audio.
+   - Open **Auto Sync…** and analyze with the video audio. On real films this
+     is expected to give *Low-quality alignment*: nothing can be applied, and
+     the best alignment is shown as *not recommended*. Note its offset, then
+     analyze again with an English external or embedded subtitle as the
+     reference, if the movie has one that plays in sync.
    - The analysis appears under Jobs as *Local processing*.
    - Check the classification, the offset and the preview at the beginning,
      middle and end against the video.
@@ -382,7 +406,9 @@ Then, in the browser (MacBook):
      again if wanted.
 4. **Quality guard**: analyze a subtitle that belongs to a different episode.
    It must not be offered for applying (*Low-quality* or *Ambiguous*).
-5. Rollback, if needed: step 18 (`:previous`). No data restore is needed.
+5. Rollback, if needed: step 18 (`:previous`). No data restore is needed,
+   and rolling back does not undo subtitles already synchronized (see step
+   18).
 
 ## 15. Back up application data
 
@@ -433,7 +459,9 @@ Rolling back from **v1.3** needs no restore: v1.2 opens the upgraded
 database and ignores `sync_analyses` and the two new nullable columns
 (tested with the v1.2 image, see the v1.3 report). Let Auto Sync jobs finish
 first: v1.2 cannot run them, so a pending one would fail with *Unknown job
-type*. Subtitles already synchronized stay on the NAS as ordinary files.
+type*. Rolling back the application does **not** undo subtitle changes:
+subtitles already synchronized stay on the NAS, synchronized, as ordinary
+files. To undo one, restore its backup (from the v1.3 or v1.2 History tab).
 Their backups stay in `data/subtitle-backups/` and can still be restored from
 the v1.2 History tab. The reason reads "before Auto Sync"; v1.2 labels the
 operation itself *Restore* because it knows only timing and restore

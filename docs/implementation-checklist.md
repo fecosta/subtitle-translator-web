@@ -21,9 +21,9 @@ product owner on 2026-11-30. Images are `subtitle-translator-web:<tag>` in
 v1.2 details, validation, backup and rollback references are in
 [v1.2 Unfold-inspired interface](#v12-unfold-inspired-interface-2026-11-30-pr-5) below.
 
-**v1.3 (Auto Sync)** is implemented and validated on branch
-`feat/v1.3-auto-sync`. It is not merged and not deployed: see
-[v1.3 Auto Sync](#v13-auto-sync-2026-12-0102-not-merged) below.
+**v1.3 (Auto Sync)** is implemented on branch `feat/v1.3-auto-sync`. Final
+verification covered real media and the real NAS. See
+[v1.3 Auto Sync](#v13-auto-sync-2026-12-0102) below.
 
 ## Stages
 
@@ -161,7 +161,7 @@ Non-blocking follow-ups (known limitations and untested scenarios; **not verifie
       a real OpenSubtitles download, and a timing apply / restore on a real NAS
       subtitle
 
-## v1.3 Auto Sync (2026-12-01/02, not merged)
+## v1.3 Auto Sync (2026-12-01/02)
 
 Specification: v1.3 Automatic Subtitle Synchronization, §1–§35 (provided with
 the task; not stored in the repository). Branch `feat/v1.3-auto-sync` from
@@ -194,9 +194,10 @@ Implementation:
 
 Validation:
 
-- [x] `uv run pytest -q`: 405 passed. `uv run pytest -m e2e`: 8 passed (5 Auto Sync, 3 existing). This
-      includes Auto Sync scenarios A–E against the real engine on synthetic
-      speech media. `ruff check`, `ruff format --check` and `node --check` are clean.
+- [x] `uv run pytest -q`: 406 passed. `uv run pytest -m e2e`: 9 passed
+      (Auto Sync scenarios A–E, the keyboard-only workflow, and 3 existing).
+      The Auto Sync tests run the real engine on synthetic speech media.
+      `ruff check`, `ruff format --check` and `node --check` are clean.
 - [x] Visual check: Auto Sync states (14 shots) and the existing pages in
       light and dark at desktop, tablet and mobile (`tests.screenshots`,
       not committed), inspected by eye.
@@ -227,16 +228,49 @@ Validation:
         - The before-zero message is worded for Auto Sync.
         - Weak results are labelled *not recommended*.
       - Documented as a limitation: embedded references read the whole video.
-      - Accepted as low: an unused planned hash; idempotency replays not
-        compared with the request (the UI always sends fresh keys); the
-        status refresh starts a process on each call (admin session only).
+      - Accepted as low: an unused planned hash; the status refresh starts
+        a process on each call (admin session only). Idempotency replays
+        were accepted too, then fixed in the final verification.
 - [x] Interface fixes from my own visual check (`38a3837`, `5dc497f`): the
       batch review fits on tablets; on phones, *Select all applicable* is
       visible and the preview and plan tables stack as cards.
 
-Not verified (needs authorized deployment): CIFS writes from Auto Sync,
-real films and real subtitles, MacBook acceptance over LAN and Tailscale,
-and Safari and Firefox.
+Final verification (2026-12-02):
+
+- [x] Targeted review of the remediation commits (`9de58b5`, `5dc497f`):
+      - The apply job re-checks state, the stored copy, the reference and
+        the target hash before backing up.
+      - Recovery of an interrupted replacement still compares hashes.
+      - No new findings.
+- [x] Idempotency (`e191feb`): an analysis key stands for its exact request.
+      - Repeating the request returns the same job; any other subtitle,
+        reference, stream or video is refused (422).
+      - An analysis key never confirms an apply.
+      - Repeated or reused apply confirmations give one replacement and one
+        backup.
+      - Tests fail without the fix.
+- [x] Keyboard-only workflow (`8e7fd86`): busy buttons dropped focus to the
+      page, and the confirmation returned focus to nothing.
+      - Fixed with `aria-disabled` and an in-place progress update.
+      - The preview is a focusable region.
+      - A browser test covers the whole flow and fails without the fix.
+- [x] Licences from the installed metadata (`231e14f`, [auto-sync.md](auto-sync.md#dependencies-and-licensing)):
+      - `auditok` 0.1.5 is GPL-3.0 and never imported.
+      - Private use carries no obligation; distributing the image would.
+- [x] Candidate rebuilt from `231e14f` (`6951710f835e`). Real media, read-only,
+      and a disposable folder on the real CIFS share are both covered in
+      [auto-sync.md](auto-sync.md#real-media-evaluation-2026-12-02) and the
+      runbook [§14d](deployment.md#14d-update-to-v13-auto-sync).
+      - Reference subtitles classify real films correctly.
+      - The audio method is classified *low quality* on every real film, even
+        where its correction matches a known shift. This is documented, and
+        the thresholds were not changed.
+      - On CIFS, apply with backup and an exact restore, stale-target and
+        stale-reference rejection, cancel, restart recovery and identity
+        mismatch all behave as designed.
+
+Not verified: perceptual quality in playback, MacBook acceptance over LAN and
+Tailscale (after deployment), Safari and Firefox, and an x86-64 image.
 
 ## Consolidated review (2026-11-28/29)
 

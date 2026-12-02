@@ -123,6 +123,13 @@ yet.
    - **Analyze** again with another reference.
    - **Adjust manually…** opens the existing constant-offset timing tool.
 
+The dialog works with the keyboard alone (tested in Chromium):
+- Tab moves through the controls, and the arrow keys choose the reference.
+- Focus stays on **Analyze** while the analysis runs, and the timing preview
+  scrolls once it has focus.
+- Escape closes the confirmation and then the dialog, returning focus to the
+  control that opened each one.
+
 Analysis never modifies the subtitle, the reference, the video, its embedded
 tracks or backups. It writes only to application storage: a temporary working
 directory (deleted after each analysis) and the synchronized copy of a
@@ -177,7 +184,8 @@ Calibration on the synthetic fixtures:
 | Unrelated subtitles | 0.15–0.19 | 1.03–1.40, always rejected |
 
 Real media will differ. That is why the thresholds are conservative and the
-preview is required.
+preview is required. On real films the audio method is far more conservative
+than on the fixtures; see *Real-media evaluation*.
 
 ## Safe replacement
 
@@ -405,7 +413,91 @@ subtitle and 250 ms for clean audio. Real films with music, effects,
 overlapping dialogue and loose subtitle timing will be less precise than
 these clean fixtures.
 
+## Real-media evaluation (2026-12-02)
+
+The candidate image was run against real films from the library, which was
+mounted read-only over the NAS (CIFS). It ran with the compose limits (1 GiB,
+2 CPUs). Nothing was applied to library files. The playback of the results
+was **not** checked: timing differences below are what the analysis
+measured, not what a viewer sees.
+
+| Film (duration, audio) | Target | Reference | Classification | Correction found | Agreement / peak margin |
+|---|---|---|---|---|---|
+| Action, 136 min, AAC 5.1 | PT-BR translated from the release's English | audio | low quality | +110 ms | 0.12 / 1.91 |
+| same | same | English external subtitle | already synchronized | 0 ms | 1.00 / 2.56 |
+| Drama, 130 min, DTS 5.1, 6.5 GiB | PT-BR | embedded English subtitle | already synchronized | 0 ms | 1.00 / 2.38 |
+| same | same | audio (Portuguese dialogue) | low quality | +70 ms | 0.10 / 1.88 |
+| Animation, 101 min, AAC stereo | PT-BR | audio | low quality | −40 ms | 0.17 / 1.85 |
+| same | same | English external subtitle | already synchronized | 0 ms | 1.00 / 2.19 |
+| Comedy, 101 min, AAC 5.1, music | PT-BR | audio | low quality | −50 ms | 0.16 / 2.26 |
+| Comedy, 99 min, AAC stereo | PT-BR | audio | low quality | +40 ms | 0.13 / 1.83 |
+| Drama, 139 min, AAC stereo | PT-BR | audio | low quality | +200 ms | 0.17 / 1.84 |
+| Western, 110 min, AAC stereo | PT-BR | English external subtitle | already synchronized | +60 ms | 0.91 / 2.82 |
+
+A real 130-minute soundtrack was also copied unchanged into a disposable
+folder on the NAS. Its PT-BR subtitle was placed there in three versions:
+unchanged, shifted by a known +2.5 s, and converted to 25 fps timing.
+
+| Subtitle | Reference | Classification | Correction found | Expected |
+|---|---|---|---|---|
+| unchanged | audio | low quality | −990 ms | unknown (see below) |
+| shifted +2.5 s | audio | low quality | −3490 ms | −990 − 2500 = −3490 ms |
+| 25 fps version (+1.5 s) | audio | low quality | ×1.042709, −2540 ms | ×1.042709, −2554 ms |
+| shifted +2.5 s | English external subtitle | **candidate** | −2500 ms | −2500 ms |
+
+Observations, for a later calibration:
+
+- **Reference subtitles work on real media.** The external and embedded
+  references gave agreement 0.91–1.00 and classified correctly. The known
+  2.5 s shift became a candidate exactly at −2500 ms.
+- **The audio method measures consistently but never passes the quality
+  gate on these films.**
+  - It reproduced the known shift and the 25 fps conversion relative to the
+    unchanged subtitle, to within 14 ms.
+  - Every audio result was nevertheless *low quality*. FFsubsync's WebRTC
+    detector (mode 3, low recall by design) marked only 8–25 % of a film's
+    audio as speech, so only 19–38 % of subtitle time overlapped detected
+    speech.
+  - That caps the chance-corrected agreement at 0.09–0.17, against the 0.4
+    required, and keeps the peak margin around 1.8–2.3, against the 2
+    required. On the synthetic fixtures the agreement was 0.77–1.0.
+- **The thresholds were not changed.** Eight films are too few to recalibrate
+  on, and a low-quality result is never applied, so the behaviour is safe.
+  For audio analyses of real films, expect *Low-quality alignment*. The best
+  alignment is still shown as *not recommended*; to use it, check it in
+  playback and then apply it with **Adjust manually…**.
+- **Unexplained:** the unchanged subtitle of the 130-minute film matches the
+  release's English subtitle exactly, yet the audio method measured −990 ms
+  for it. The film was not watched, so it is unknown whether this release's
+  subtitles really are about 1 s late or whether the audio estimate is off.
+  Only playback can settle it.
+- Possible follow-ups, each needing real cases checked in playback first:
+  - normalize the agreement by the detector's recall;
+  - analyze the centre (dialogue) channel of 5.1 audio rather than a
+    downmix;
+  - calibrate the thresholds per method.
+
+Resources on real media, inside the container (CPU limit 2):
+
+| Analysis | Wall time | Container memory (anon / with page cache) | Analysis process RSS | CPU |
+|---|---|---|---|---|
+| Audio, 99–139 min films | 20.8–73.7 s | 337–394 / 543–831 MiB | 322–354 MiB (ffmpeg 59–62 MiB) | 1.2–1.6 cores |
+| Embedded reference, 130 min, 6.5 GiB over CIFS | 62.6 s | 352 / 537 MiB | 343 MiB | 0.13 cores (reading) |
+| External reference | 2.1–2.3 s | 334–383 / 522–733 MiB | 323–343 MiB | 0.9 cores |
+
+- **Limits:** at most 22 processes. No run came near the 900 s time limit,
+  and the container was never OOM-killed.
+- **Temp folder:** at most 366 KiB.
+- **Page cache:** the "with page cache" figure includes the reclaimable cache
+  of the video just read.
+- **Other requests during analyses:** median 11–26 ms, 86 ms at most.
+
 ## Known limitations: when synchronization is unreliable
+
+- **Audio on real films is classified low quality** with the current
+  thresholds (see *Real-media evaluation*). Prefer a reference subtitle
+  (external or embedded) when one exists. Otherwise, use the audio result
+  only after checking it in playback, through **Adjust manually…**.
 
 - **Wrong episode or film**: similar dialogue rhythm can still align. Check
   the preview text against the video.
