@@ -961,6 +961,11 @@ dialog.modal[open] ~ dialog.modal[open]::backdrop { background: rgb(0 0 0 / 22%)
   .stat-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .offset-input input { width: 7rem; }
   .library-table td:nth-child(2), .library-table td:nth-child(3) { min-width: 0; }
+  /* Auto Sync preview and plan tables stack as cards instead of scrolling sideways. */
+  .plan-table .table.table-cards { min-width: 0; }
+  [data-sync-samples].table-cards td.num, [data-sync-samples].table-cards td.nowrap { text-align: left; white-space: normal; }
+  .table.table-cards tr.table-section { padding: 0; }
+  .table.table-cards tr.table-section th { display: block; padding: 6px 14px; }
   .src-label { flex-basis: 58px; }
   .modal-sub .file-name { max-width: 100%; }
   .bulk-hint { margin-left: 0; }

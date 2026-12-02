@@ -50,19 +50,19 @@ export function syncSamplesTable(analysis) {
   if (!samples.length) return "";
   const total = analysis.timing?.entries || samples[samples.length - 1].index;
   let last = "";
-  return html`<div class="table-wrap plan-table"><table class="table compact" data-sync-samples>
+  return html`<div class="table-wrap plan-table"><table class="table compact table-cards" data-sync-samples>
     <thead><tr><th class="num">#</th><th>Original</th><th>Synchronized</th><th class="num">Moved</th><th>Text</th></tr></thead>
     <tbody>${samples.map((e) => {
       const section = sectionOf(e.index, total);
       const head = section !== last ? html`<tr class="table-section"><th colspan="5" scope="rowgroup">${section}</th></tr>` : "";
       last = section;
       return html`${head}<tr class="${e.clamped ? "row-warn" : ""}">
-        <td class="num muted">${e.index}</td>
-        <td class="small mono nowrap">${fmtTime(e.original_start)} → ${fmtTime(e.original_end)}</td>
-        <td class="small mono nowrap"><strong>${fmtTime(e.adjusted_start)} → ${fmtTime(e.adjusted_end)}</strong>
+        <td class="num muted" data-label="Entry">${e.index}</td>
+        <td class="small mono nowrap" data-label="Original">${fmtTime(e.original_start)} → ${fmtTime(e.original_end)}</td>
+        <td class="small mono nowrap" data-label="Synchronized"><strong>${fmtTime(e.adjusted_start)} → ${fmtTime(e.adjusted_end)}</strong>
           ${e.clamped ? badge("clamped", "warning", "Started before 00:00:00,000; starts at zero, end kept") : ""}</td>
-        <td class="num small mono nowrap">${fmtOffset(e.adjusted_start - e.original_start)}</td>
-        <td class="small wrap">${e.text}</td></tr>`;
+        <td class="num small mono nowrap" data-label="Moved">${fmtOffset(e.adjusted_start - e.original_start)}</td>
+        <td class="small wrap" data-label="Text">${e.text}</td></tr>`;
     })}</tbody></table></div>`;
 }
 
@@ -96,6 +96,8 @@ export function syncResult(a) {
   const [, tone] = OUTCOME[a.outcome] || ["", "muted"];
   const ev = a.evidence || {};
   const measured = a.offset_ms !== null && a.offset_ms !== undefined;
+  // A weak result still shows what FFsubsync found, never as a recommendation.
+  const weak = a.outcome === "low_quality" || a.outcome === "ambiguous";
   const [speed, speedNote] = speedText(a);
   const d = a.displacement_ms || {};
   const reasonTone = { candidate: "success", in_sync: "info", failed: "danger", low_quality: "warning", ambiguous: "warning" }[a.outcome] || "info";
@@ -114,18 +116,20 @@ export function syncResult(a) {
         ? html`<ul class="sync-reasons">${a.reasons.map((r) => html`<li>${r}</li>`)}</ul>` : a.reasons?.[0] || a.message) : ""}
     ${measured ? html`<div class="stat-row" data-sync-stats>
         <div class="stat ${a.outcome === "candidate" ? "stat-accent" : ""}"><span>Offset</span><strong data-stat="offset">${fmtOffset(a.offset_ms)}</strong>
-          <small>${a.offset_ms > 0 ? "subtitles later (delay)" : a.offset_ms < 0 ? "subtitles earlier (advance)" : "no shift"}</small></div>
+          <small>${weak ? "best alignment found; not recommended"
+            : a.offset_ms > 0 ? "subtitles later (delay)" : a.offset_ms < 0 ? "subtitles earlier (advance)" : "no shift"}</small></div>
         <div class="stat"><span>Speed</span><strong data-stat="scale">${speed}</strong><small>${speedNote}</small></div>
         <div class="stat"><span>${a.method === "audio" ? "Overlap with speech" : "Overlap with reference"}</span>
           <strong>${pct(ev.overlap_before)} → ${pct(ev.overlap_after)}</strong><small>of subtitle time, before → after</small></div>
         <div class="stat"><span>Peak margin</span><strong>${ev.peak_margin ?? "—"}</strong><small>best vs. next-best alignment</small></div>
         <div class="stat"><span>Raw score</span><strong class="nums">${a.score !== null && a.score !== undefined ? fmtInt(Math.round(a.score)) : "—"}</strong>
           <small>FFsubsync; not a probability</small></div></div>` : ""}
-    ${measured && Object.keys(d).length ? html`<p class="small" data-sync-displacement><strong>Correction:</strong>
+    ${measured && Object.keys(d).length ? html`<p class="small" data-sync-displacement>
+        <strong>${weak ? "Best alignment found (not recommended):" : "Correction:"}</strong>
         beginning ${fmtOffset(d.beginning)} · middle ${fmtOffset(d.middle)} · end ${fmtOffset(d.end)}</p>` : ""}
     ${(a.warnings || []).map((w) => callout("warning", w))}
     ${a.outcome === "candidate" || a.outcome === "in_sync" || a.outcome === "low_quality" || a.outcome === "ambiguous"
-      ? html`<div><div class="section-head"><h3>Preview</h3><span class="preview-note">${icon("eye", { size: 14 })}
+      ? html`<div><div class="section-head"><h3>${weak ? "Preview of the rejected alignment" : "Preview"}</h3><span class="preview-note">${icon("eye", { size: 14 })}
           Read-only: the library file is unchanged</span></div>${syncSamplesTable(a)}
           <p class="muted xsmall">Computed timestamps for representative entries. A preview does not prove the subtitles match the
           dialogue: play the video with the downloaded or applied copy to confirm.</p></div>` : ""}

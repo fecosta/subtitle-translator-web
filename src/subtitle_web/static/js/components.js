@@ -626,14 +626,14 @@ const ENTRY_STATUS = {
   ANALYZE: ["Analyze", "success"], NO_TARGET: ["No subtitle", "muted"], REVIEW: ["Choose individually", "warning"],
 };
 
-function simpleEntries(plan, detail) {
+function simpleEntries(plan, detail, { cards = false } = {}) {
   const rows = plan.entries.slice(0, 500);
-  return html`<div class="table-wrap plan-table"><table class="table compact">
+  return html`<div class="table-wrap plan-table"><table class="table compact ${cards ? "table-cards" : ""}">
     <thead><tr><th>Status</th><th>Item</th><th>Details</th></tr></thead>
     <tbody>${rows.map((e) => html`<tr data-entry-status="${e.status}">
       <td>${badge(...(ENTRY_STATUS[e.status] || ["Ready", "success"]))}</td>
-      <td class="wrap">${e.label}</td>
-      <td class="wrap small">${detail(e)}</td></tr>`)}</tbody></table>
+      <td class="wrap" data-label="Item">${e.label}</td>
+      <td class="wrap small" data-label="Details">${detail(e)}</td></tr>`)}</tbody></table>
     ${plan.entries.length > rows.length ? html`<p class="muted small">Showing first ${rows.length} of ${plan.entries.length} entries.</p>` : ""}</div>`;
 }
 
@@ -717,13 +717,14 @@ function specialEntries(plan) {
     return simpleEntries(plan, (e) => e.reason);
   }
   if (plan.kind === "sync_analyze") {
-    return simpleEntries(plan, (e) => html`${e.reason}${e.reference_label ? html`<div class="muted">Reference: ${e.reference_label}</div>` : ""}`);
+    return simpleEntries(plan, (e) => html`${e.reason}${e.reference_label ? html`<div class="muted">Reference: ${e.reference_label}</div>` : ""}`,
+      { cards: true });
   }
   if (plan.kind === "sync_apply") {
     return simpleEntries(plan, (e) => e.status === "READY"
       ? html`<strong>${fmtOffset(e.offset_ms)}</strong>${e.scale && Math.abs(e.scale - 1) > 1e-12 ? html` · ${e.scale_label}` : ""}
         <div class="muted">Reference: ${e.reference_label || "—"}</div><div>→ <code>${e.output_name}</code> (replaced after a verified backup)</div>`
-      : e.reason);
+      : e.reason, { cards: true });
   }
   return null;
 }
