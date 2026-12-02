@@ -302,25 +302,55 @@ application process dies.
 
 ## Dependencies and licensing
 
-Added: `ffsubsync==0.5.1` (MIT), locked in `uv.lock` with its dependencies:
+v1.3 adds `ffsubsync==0.5.1` (MIT). `uv.lock` pins it and the ten packages it
+brings in; `pysubs2`, `rich` (with `pygments`, `markdown-it-py`, `mdurl`) and
+`typing-extensions` were already dependencies of v1.2. Licences below are from
+the installed package metadata.
 
-| Package | License | Notes |
+| Package (new in v1.3) | Declared licence | Notes |
 |---|---|---|
-| `webrtcvad-wheels` 2.0.14.post1 | MIT | voice activity detection (C extension) |
-| `numpy` 2.5.5 | BSD-3-Clause | |
-| `srt` 3.5.3, `pysubs2` 1.9.1 | MIT | |
-| `ffmpeg-python` 0.2.0 | Apache-2.0 | not used: the application decodes with its own argument list |
-| `future` 1.0.0 | MIT | |
-| `chardet` 7.7.0 | 0BSD | |
+| `ffsubsync` 0.5.1 | MIT | the engine |
+| `webrtcvad-wheels` 2.0.14.post1 | MIT | voice detection; C extension built from Google's WebRTC VAD code (BSD-3-Clause upstream). The wheel ships only the MIT licence of the wrapper |
+| `numpy` 2.5.5 | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 | the aarch64 wheel bundles OpenBLAS (BSD-3-Clause) and libgfortran (GPL-3.0-or-later WITH GCC-exception-3.1); all listed in its `LICENSE.txt` |
+| `srt` 3.5.3 | MIT | pure Python, installed from its source distribution |
+| `ffmpeg-python` 0.2.0, `future` 1.0.0 | Apache-2.0; MIT | not used: the application decodes with its own argument list |
+| `chardet` 7.7.0 | 0BSD | releases up to 6.x were LGPL-2.1. Whether the 7.x relicensing was allowed is publicly disputed |
 | `charset-normalizer` 3.5.3 | MIT | |
-| `faust-cchardet` 3.2.0 | MPL-1.1 / GPL-2.0+ / LGPL-2.1+ | |
-| `rich` 15.0.0, `tqdm` 4.70.1 | MIT; MPL-2.0 AND MIT | |
-| `auditok` 0.1.5 | **GPL-3.0** | installed as a declared dependency but **never imported**. Its VAD mode is not used, and a test enforces that |
+| `faust-cchardet` 3.2.0 | MPL-1.1 OR GPL-2.0-or-later OR LGPL-2.1-or-later | C extension; the wheel ships no licence file |
+| `auditok` 0.1.5 | **GPL-3.0** | pure Python, installed from its source distribution. Never imported (see below) |
+
+`auditok` is a declared dependency of FFsubsync, which imports it only for its
+`auditok` voice detector. The analysis worker always selects WebRTC, and a
+test checks that loading the worker and FFsubsync does not import `auditok`.
+
+The repository contains none of these packages, only their names, versions
+and hashes in `uv.lock`, so its MIT licence is unaffected. The Docker image
+does contain them, with the licence files listed above in `site-packages`.
+The image also contains Debian's ffmpeg, a GPL build (`--enable-gpl`), as it
+has since v1.0.
+
+- **Private use** (the image is built on the Mac Mini and runs there): no
+  obligations arise. The GPL-3.0 (§2) and the other licences set conditions
+  only when copies are given to others.
+- **If the image is ever distributed** (pushed to a registry or given to
+  anyone):
+  - Comply with GPL-3.0 for `auditok`: the licence text and the Python
+    source are in the image, but a written offer of, or access to, the
+    corresponding source is also required.
+  - Comply with the GPL for ffmpeg and with the MPL for `tqdm` and
+    `faust-cchardet` (source availability for the covered files).
+  - Add notices that the wheels do not ship: the WebRTC BSD-3-Clause notice,
+    and the MPL-1.1 text for `faust-cchardet`.
+  - Since `auditok` is unused, leaving it out of the image
+    (`uv sync --no-install-package auditok` in the Dockerfile) removes the
+    GPL-3.0 code; ffmpeg's GPL obligations remain.
+
+Not legal advice. Review this again before distributing the image.
 
 No PyTorch, Whisper, TensorFlow, ALASS, GPU runtime or network service is
-involved. The Docker image already contains ffmpeg/ffprobe. Every native
-package has prebuilt `cp312` wheels for `manylinux aarch64`, so the image
-builds without a compiler.
+involved. The image already contained ffmpeg/ffprobe. Every native package
+has prebuilt `cp312` wheels for `manylinux aarch64` (`auditok` and `srt` are
+pure Python), so the image builds without a compiler.
 
 ## ARM64
 
