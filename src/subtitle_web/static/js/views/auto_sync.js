@@ -301,7 +301,10 @@ export function autoSyncDialog(item, filename, { onStarted } = {}) {
         analysis = null;
         setHTML($("[data-sync-area]", root), job.status === "cancelled"
           ? callout("info", "The analysis was cancelled. Nothing was changed.")
-          : errorBox(item0?.reason || job.error || "The analysis did not produce a result"));
+          : job.status === "paused" || job.status === "interrupted"
+            ? callout("warning", html`The analysis is ${job.status}${job.error ? html`: ${job.error}` : ""}. Resume it from
+                <a href="#/jobs/${job.id}">job #${job.id}</a>, or analyze again. Nothing was changed.`)
+            : errorBox(item0?.reason || job.error || "The analysis did not produce a result"));
         updateActions();
       }
     } catch (error) {
