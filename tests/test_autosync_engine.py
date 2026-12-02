@@ -635,3 +635,25 @@ def test_no_zombie_after_many_runs(tmp_path: Path) -> None:
         analyze(tmp_path, srt_bytes(offset=1.0), mode="subtitle", reference=srt_bytes())
     _assert_no_children()
     assert signal.SIGKILL  # process groups are killed with SIGKILL (see run_engine)
+
+
+def test_real_media_evaluation_tool(
+    tmp_path: Path, sparse: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tests/realmedia_eval.py (docs/auto-sync.md) gives the analysis' own classification."""
+    from . import realmedia_eval as tool
+
+    monkeypatch.setattr(tool.worker, "_emit", lambda event: None)
+    subtitle = srt_bytes(sparse_entries(), offset=-2.5)
+    cases = {c["case"]: c for c in tool.cases(subtitle, srt_bytes(unrelated_entries()))}
+    assert len(cases) == 15
+    assert cases["shift -5000 ms"]["data"] is not None
+    reference = tool.speech(sparse["surround"], tmp_path)
+    late = tool.run_case(reference, cases["original"]["data"], tmp_path)
+    assert late["outcome"] == "candidate" and abs(late["offset_ms"] + 2500) <= 250
+    shifted = tool.run_case(reference, cases["shift +1500 ms"]["data"], tmp_path)
+    assert tool.error_ms(shifted, late, cases["shift +1500 ms"]["applied"]) <= 20
+    cut = tool.run_case(
+        reference, cases["different cut (+4 s for the last 30 %)"]["data"], tmp_path
+    )
+    assert cut["outcome"] not in tool.ACCEPTED
