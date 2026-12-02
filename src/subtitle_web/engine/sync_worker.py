@@ -1,0 +1,502 @@
+"""Auto Sync analysis process (FFsubsync), run by the application as a child process.
+
+``python -m subtitle_web.engine.sync_worker`` reads one JSON request from
+stdin, writes JSON lines to stdout (``stage``, ``progress``, then exactly one
+``result`` or ``error``) and exits. The web process never imports this module
+or FFsubsync: numpy, the VAD and the aligner live only here, inside a process
+that the application bounds (time, address space, file size, CPU priority,
+thread counts) and kills as a whole process group on cancellation.
+
+Inputs are prepared by the application and are never browser paths:
+
+* ``target`` and ``reference`` are file names inside ``work_dir``, a private,
+  application-owned directory (copies, UTF-8);
+* media is never opened by path: the application passes a file descriptor it
+  opened without following symlinks, and ffmpeg reads it through the ``fd``
+  protocol with ``-protocol_whitelist fd,pipe`` (no files by name, no network).
+
+Audio mode decodes only the selected audio stream (``-map 0:a:N``; video,
+subtitles and data are disabled) to 48 kHz mono PCM on a pipe, padding the
+start so that a delayed audio stream keeps its place on the video timeline
+(``aresample=async=1:first_pts=0``), and feeds it to FFsubsync's WebRTC VAD
+detector in bounded chunks. The speech track is saved as FFsubsync's
+serialized-speech reference (``.npz``) and the normal FFsubsync pipeline
+(``ffsubsync.ffsubsync.run``) aligns the subtitle against it. FFsubsync's
+default VAD (``subs_then_webrtc``) would prefer an embedded subtitle stream
+over the audio; it is never used.
+
+Only a global transformation is searched: one offset plus one scale from the
+fixed set of common frame-rate ratios (FFsubsync's ``FRAMERATE_RATIOS`` and
+their inverses). Length-inferred ratios, golden-section search and piecewise
+("split") alignment are disabled.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+PROTOCOL_VERSION = 1
+FRAME_RATE = 48000  # FFsubsync's DEFAULT_FRAME_RATE (Hz) for audio extraction
+WINDOWS_PER_CHUNK = 10000  # 100 s of audio per read (FFsubsync's buffer size)
+# Alignment candidates closer than this to the best one belong to the same peak.
+RUNNER_UP_EXCLUSION_SECONDS = 2.0
+MAX_REFERENCE_SUBTITLE_BYTES = 20 * 1024 * 1024
+_NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+
+
+class AnalysisError(Exception):
+    """A handled analysis failure, reported to the application as ``error``."""
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+# --------------------------------------------------------------------------- io
+
+
+def _emit(event: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(event, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def _apply_limits(request: dict[str, Any]) -> None:
+    import resource
+
+    memory = int(request["memory_mb"]) * 1024 * 1024
+    file_size = int(request["max_file_mb"]) * 1024 * 1024
+    for limit, value in (
+        (resource.RLIMIT_AS, memory),
+        (resource.RLIMIT_FSIZE, file_size),
+        (resource.RLIMIT_CORE, 0),
+    ):
+        soft, hard = resource.getrlimit(limit)
+        target = value if hard == resource.RLIM_INFINITY else min(value, hard)
+        resource.setrlimit(limit, (target, hard))
+    with contextlib.suppress(OSError):
+        os.nice(int(request.get("nice", 0)))
+
+
+def _name(request: dict[str, Any], key: str) -> str:
+    value = request.get(key)
+    if not isinstance(value, str) or not _NAME.match(value) or ".." in value:
+        raise AnalysisError("invalid_request", f"Invalid {key} name")
+    return value
+
+
+def _work_dir(request: dict[str, Any]) -> Path:
+    raw = request.get("work_dir")
+    if not isinstance(raw, str) or not os.path.isabs(raw):
+        raise AnalysisError("invalid_request", "work_dir must be absolute")
+    path = Path(raw)
+    st = os.lstat(path)
+    import stat
+
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise AnalysisError("invalid_request", "work_dir is not a private directory")
+    return path
+
+
+# --------------------------------------------------------------------- reference
+
+
+def _ffmpeg_input(fd: int) -> list[str]:
+    return ["-protocol_whitelist", "fd,pipe", "-fd", str(fd), "-i", "fd:"]
+
+
+def audio_speech(request: dict[str, Any], work: Path) -> Any:
+    """Speech activity (100 samples/s) of one audio stream, via FFsubsync's WebRTC VAD."""
+    import numpy as np
+    from ffsubsync.constants import DEFAULT_NON_SPEECH_LABEL, SAMPLE_RATE
+    from ffsubsync.speech_transformers import _make_webrtcvad_detector
+
+    fd = int(request["media_fd"])
+    stream = int(request["stream"])
+    if stream < 0:
+        raise AnalysisError("invalid_request", "Invalid audio stream")
+    limit = float(request["max_media_seconds"])
+    total = request.get("media_seconds")
+    args = [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-threads",
+        "1",
+        *_ffmpeg_input(fd),
+        "-map",
+        f"0:a:{stream}",
+        "-vn",
+        "-sn",
+        "-dn",
+        "-ac",
+        "1",
+        "-ar",
+        str(FRAME_RATE),
+        "-af",
+        "aresample=async=1:first_pts=0",
+        "-t",
+        f"{limit:.3f}",
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
+        "pipe:1",
+    ]
+    detector = _make_webrtcvad_detector(SAMPLE_RATE, FRAME_RATE, DEFAULT_NON_SPEECH_LABEL)
+    bytes_per_window = 2 * FRAME_RATE // SAMPLE_RATE
+    chunk = bytes_per_window * WINDOWS_PER_CHUNK
+    log_path = work / "ffmpeg.log"
+    parts: list[Any] = []
+    processed = 0.0
+    with open(log_path, "wb") as log:
+        proc = subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log, pass_fds=(fd,)
+        )
+        try:
+            assert proc.stdout is not None
+            while True:
+                data = proc.stdout.read(chunk)
+                if not data:
+                    break
+                parts.append(detector(data))
+                processed += len(data) / 2 / FRAME_RATE
+                _emit(
+                    {
+                        "event": "progress",
+                        "stage": "speech",
+                        "processed_seconds": round(processed, 1),
+                        "total_seconds": total,
+                    }
+                )
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+    if proc.returncode != 0:
+        tail = log_path.read_bytes()[-600:].decode("utf-8", "replace").strip()
+        raise AnalysisError(
+            "decode_failed", f"ffmpeg could not decode the audio stream: {tail or 'unknown error'}"
+        )
+    if not parts:
+        raise AnalysisError("insufficient_data", "The selected audio stream contains no audio")
+    speech = np.concatenate(parts)
+    np.savez_compressed(work / "speech.npz", speech=speech)
+    return speech
+
+
+def embedded_reference(request: dict[str, Any], work: Path, name: str) -> Path:
+    """Extract one embedded text subtitle stream to ``work/name`` (never into the library)."""
+    fd = int(request["media_fd"])
+    stream = int(request["stream"])
+    if stream < 0:
+        raise AnalysisError("invalid_request", "Invalid subtitle stream")
+    args = [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        *_ffmpeg_input(fd),
+        "-map",
+        f"0:s:{stream}",
+        "-c:s",
+        "srt",
+        "-f",
+        "srt",
+        "pipe:1",
+    ]
+    proc = subprocess.run(
+        args,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        pass_fds=(fd,),
+        check=False,
+    )
+    if proc.returncode != 0:
+        tail = proc.stderr[-600:].decode("utf-8", "replace").strip()
+        raise AnalysisError("decode_failed", f"The embedded subtitle could not be read: {tail}")
+    if len(proc.stdout) > MAX_REFERENCE_SUBTITLE_BYTES:
+        raise AnalysisError("unsupported", "The embedded subtitle is too large")
+    path = work / name
+    path.write_bytes(proc.stdout)
+    return path
+
+
+# --------------------------------------------------------------------- alignment
+
+
+class _Capture(logging.Handler):
+    """Collects FFsubsync's own log records (bounded): score and diagnostics."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.INFO)
+        self.score: float | None = None
+        self.lines: list[str] = []
+        self.errors: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.msg == "score: %.3f" and record.args:
+            with contextlib.suppress(TypeError, ValueError, IndexError):
+                self.score = float(record.args[0])  # type: ignore[index]
+        with contextlib.suppress(Exception):
+            message = record.getMessage()[:300]
+            if len(self.lines) < 200:
+                self.lines.append(message)
+            if record.levelno >= logging.ERROR and len(self.errors) < 10:
+                self.errors.append(message)
+
+
+def run_ffsubsync(
+    reference: Path, target: Path, output: Path, *, max_offset: float, ref_is_srt: bool
+):
+    from ffsubsync.ffsubsync import make_parser, run
+
+    argv = [
+        str(reference),
+        "-i",
+        str(target),
+        "-o",
+        str(output),
+        "--max-offset-seconds",
+        f"{max_offset:g}",
+        "--skip-infer-framerate-ratio",
+        "--encoding",
+        "utf-8",
+        "--output-encoding",
+        "utf-8",
+    ]
+    if ref_is_srt:
+        argv += ["--reference-encoding", "utf-8"]
+    args = make_parser().parse_args(argv)
+    capture = _Capture()
+    logger = logging.getLogger("ffsubsync")
+    logger.addHandler(capture)
+    try:
+        result = run(args)
+    finally:
+        logger.removeHandler(capture)
+    return result, capture
+
+
+def _speech_from_subtitles(path: Path, scale: float) -> Any:
+    from ffsubsync.speech_transformers import make_subtitle_speech_pipeline
+
+    pipe = make_subtitle_speech_pipeline(fmt="srt", encoding="utf-8", scale_factor=scale)
+    pipe.fit(str(path))
+    return pipe.transform(str(path))
+
+
+def correlation(reference: Any, subtitle: Any) -> tuple[Any, Any]:
+    """FFsubsync's FFT cross-correlation, keeping every offset (``FFTAligner.fit``).
+
+    Returns ``(offsets, scores)`` in samples, where a positive offset moves the
+    subtitle later; ``scores`` equals FFsubsync's alignment score.
+    """
+    import math
+
+    import numpy as np
+
+    ref = 2 * np.asarray(reference, dtype=float) - 1
+    sub = 2 * np.asarray(subtitle, dtype=float) - 1
+    total_bits = math.log(len(sub) + len(ref), 2)
+    total_length = int(2 ** math.ceil(total_bits))
+    extra = total_length - len(sub) - len(ref)
+    subft = np.fft.fft(np.append(np.zeros(extra + len(ref)), sub))
+    refft = np.fft.fft(np.flip(np.append(ref, np.zeros(len(sub) + extra)), 0))
+    convolve = np.real(np.fft.ifft(subft * refft))
+    indices = np.arange(len(convolve))
+    offsets = len(convolve) - 1 - indices - len(sub)
+    return offsets, convolve
+
+
+def evidence(
+    reference: Any, target_scaled: Any, target_original: Any, offset_samples: int, max_offset: int
+) -> dict[str, Any]:
+    """Measured alignment evidence. None of these values is a probability."""
+    import numpy as np
+    from ffsubsync.constants import SAMPLE_RATE
+
+    ref = np.asarray(reference, dtype=float) >= 0.5
+    offsets, scores = correlation(reference, target_scaled)
+    window = np.abs(offsets) <= max_offset
+    w_offsets, w_scores = offsets[window], scores[window]
+    best_index = int(np.argmax(w_scores))
+    best_offset = int(w_offsets[best_index])
+    best = float(w_scores[best_index])
+    exclusion = int(RUNNER_UP_EXCLUSION_SECONDS * SAMPLE_RATE)
+    others = np.abs(w_offsets - best_offset) > exclusion
+    runner_up = float(w_scores[others].max()) if others.any() else None
+    median = float(np.median(w_scores))
+    margin = None
+    if runner_up is not None and best > median:
+        margin = (best - median) / max(runner_up - median, 1e-9)
+
+    def overlap(mask: Any, shift: int) -> tuple[float | None, float]:
+        sub = np.asarray(mask, dtype=float) >= 0.5
+        positions = np.nonzero(sub)[0] + shift
+        on = len(positions)
+        if on == 0:
+            return None, 0.0
+        inside = positions[(positions >= 0) & (positions < len(ref))]
+        return float(ref[inside].sum()) / on, on / SAMPLE_RATE
+
+    after, subtitle_seconds = overlap(target_scaled, offset_samples)
+    before, _ = overlap(target_original, 0)
+    return {
+        "aligner_offset_samples": best_offset,
+        "aligner_score": best,
+        "runner_up_score": runner_up,
+        "median_score": median,
+        "peak_margin": None if margin is None else round(margin, 3),
+        "overlap_after": None if after is None else round(after, 4),
+        "overlap_before": None if before is None else round(before, 4),
+        "reference_speech_fraction": round(float(ref.mean()), 4) if len(ref) else None,
+        "reference_speech_seconds": round(float(ref.sum()) / SAMPLE_RATE, 1),
+        "reference_seconds": round(len(ref) / SAMPLE_RATE, 1),
+        "subtitle_seconds": round(subtitle_seconds, 1),
+    }
+
+
+# -------------------------------------------------------------------------- main
+
+
+def analyze(request: dict[str, Any]) -> dict[str, Any]:
+    import numpy as np
+    from ffsubsync.constants import SAMPLE_RATE
+    from ffsubsync.version import get_version
+
+    started = time.monotonic()
+    work = _work_dir(request)
+    mode = request.get("mode")
+    if mode not in ("audio", "subtitle", "embedded"):
+        raise AnalysisError("invalid_request", "Unknown synchronization method")
+    target = work / _name(request, "target")
+    max_offset = float(request["max_offset_seconds"])
+    min_speech = float(request.get("min_reference_seconds", 30.0))
+
+    if mode == "audio":
+        _emit({"event": "stage", "stage": "speech"})
+        reference_speech = audio_speech(request, work)
+        reference_path = work / "speech.npz"
+    else:
+        if mode == "embedded":
+            _emit({"event": "stage", "stage": "reference"})
+            reference_path = embedded_reference(request, work, _name(request, "reference"))
+        else:
+            reference_path = work / _name(request, "reference")
+        try:
+            reference_speech = _speech_from_subtitles(reference_path, 1.0)
+        except Exception as exc:  # noqa: BLE001 - untrusted subtitle content
+            raise AnalysisError(
+                "invalid_reference", f"The reference subtitle cannot be read: {str(exc)[:200]}"
+            ) from None
+    speech_seconds = float((np.asarray(reference_speech) >= 0.5).sum()) / SAMPLE_RATE
+    if speech_seconds < min_speech:
+        raise AnalysisError(
+            "insufficient_data",
+            f"Only {speech_seconds:.0f} s of "
+            + ("speech was detected in the audio" if mode == "audio" else "reference subtitles")
+            + f"; at least {min_speech:.0f} s are needed for a trustworthy alignment",
+        )
+
+    _emit({"event": "stage", "stage": "aligning"})
+    output = work / "engine.srt"
+    result, capture = run_ffsubsync(
+        reference_path, target, output, max_offset=max_offset, ref_is_srt=mode != "audio"
+    )
+    offset = result.get("offset_seconds")
+    scale = result.get("framerate_scale_factor")
+    if result.get("retval") or offset is None or scale is None:
+        detail = "; ".join(capture.errors[-3:]) or "no alignment was produced"
+        raise AnalysisError("engine_failed", f"FFsubsync could not align the subtitle: {detail}")
+
+    _emit({"event": "stage", "stage": "evidence"})
+    try:
+        scaled = _speech_from_subtitles(target, float(scale))
+        original = _speech_from_subtitles(target, 1.0)
+    except Exception as exc:  # noqa: BLE001
+        raise AnalysisError(
+            "invalid_target", f"The subtitle cannot be read: {str(exc)[:200]}"
+        ) from None
+    offset_samples = int(round(float(offset) * SAMPLE_RATE))
+    proof = evidence(
+        reference_speech, scaled, original, offset_samples, int(max_offset * SAMPLE_RATE)
+    )
+    return {
+        "protocol": PROTOCOL_VERSION,
+        "engine": "ffsubsync",
+        "engine_version": get_version(),
+        "mode": mode,
+        "offset_seconds": float(offset),
+        "scale": float(scale),
+        "score": capture.score,
+        "sync_was_successful": bool(result.get("sync_was_successful")),
+        "engine_output": output.name if output.exists() else None,
+        "evidence": proof,
+        "vad": "webrtc" if mode == "audio" else None,
+        "seconds": round(time.monotonic() - started, 2),
+        "log": capture.lines[-40:],
+    }
+
+
+def check() -> int:
+    """Report whether the engine and its native pieces load (Settings → System)."""
+    info: dict[str, Any] = {"ok": False}
+    try:
+        import importlib.metadata as md
+        import shutil
+
+        import numpy  # noqa: F401
+        import webrtcvad
+
+        vad = webrtcvad.Vad(3)
+        vad.is_speech(b"\x00\x00" * 480, 48000)
+        from ffsubsync.version import get_version
+
+        info.update(
+            ok=bool(shutil.which("ffmpeg")) and bool(shutil.which("ffprobe")),
+            engine_version=get_version(),
+            webrtcvad=md.version("webrtcvad-wheels"),
+            numpy=md.version("numpy"),
+            ffmpeg=bool(shutil.which("ffmpeg")),
+            ffprobe=bool(shutil.which("ffprobe")),
+            vad="webrtc",
+        )
+    except Exception as exc:  # noqa: BLE001 - reported, never raised
+        info["error"] = f"{type(exc).__name__}: {exc}"[:300]
+    _emit(info)
+    return 0
+
+
+def main() -> int:
+    if sys.argv[1:] == ["--check"]:
+        return check()
+    raw = sys.stdin.read(65536)
+    try:
+        request = json.loads(raw)
+        if not isinstance(request, dict) or request.get("protocol") != PROTOCOL_VERSION:
+            raise AnalysisError("invalid_request", "Unsupported request")
+        _apply_limits(request)
+        _emit({"event": "result", **analyze(request)})
+    except AnalysisError as exc:
+        _emit({"event": "error", "kind": exc.kind, "message": str(exc)[:800]})
+    except MemoryError:
+        _emit({"event": "error", "kind": "resources", "message": "The analysis ran out of memory"})
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        _emit({"event": "error", "kind": "failed", "message": f"{type(exc).__name__}: {exc}"[:800]})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

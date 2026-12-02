@@ -91,6 +91,21 @@ class OpenSubtitlesConfig:
         return bool(self.username and self.password)
 
 
+@dataclass(frozen=True, slots=True)
+class AutoSyncConfig:
+    """Auto Sync (FFsubsync) limits. Analysis runs in a bounded child process."""
+
+    enabled: bool = True
+    timeout_seconds: float = 900.0
+    max_offset_seconds: float = 60.0
+    max_media_seconds: float = 4 * 3600.0
+    memory_mb: int = 1024
+    max_temp_file_mb: int = 64
+    result_ttl_seconds: int = 72 * 3600
+    max_batch_items: int = 200
+    nice: int = 10
+
+
 @dataclass(frozen=True)
 class AppConfig:
     data_dir: Path
@@ -112,6 +127,7 @@ class AppConfig:
     plan_ttl_seconds: int = 3600
     port: int = 8095
     opensubtitles: OpenSubtitlesConfig = OpenSubtitlesConfig()
+    autosync: AutoSyncConfig = AutoSyncConfig()
 
     @property
     def openai_configured(self) -> bool:
@@ -155,6 +171,11 @@ class AppConfig:
     def backups_dir(self) -> Path:
         """Application-managed subtitle backups (never inside a media root)."""
         return self.data_dir / "subtitle-backups"
+
+    @property
+    def sync_dir(self) -> Path:
+        """Auto Sync analysis results (candidates), outside every media root."""
+        return self.data_dir / "sync-results"
 
 
 def _bool(value: str | None, default: bool) -> bool:
@@ -284,6 +305,27 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         plan_ttl_seconds=int(_number(env, "ST_PLAN_TTL_MINUTES", 60, minimum=1) * 60),
         port=int(_number(env, "ST_PORT", 8095, minimum=1)),
         opensubtitles=opensubtitles,
+        autosync=_autosync_config(env),
+    )
+
+
+def _autosync_config(env: Mapping[str, str]) -> AutoSyncConfig:
+    max_offset = _number(env, "ST_SYNC_MAX_OFFSET_SECONDS", 60.0, minimum=1)
+    if max_offset > 600:
+        raise ConfigError("ST_SYNC_MAX_OFFSET_SECONDS must be <= 600")
+    nice = int(_number(env, "ST_SYNC_NICE", 10, minimum=0))
+    if nice > 19:
+        raise ConfigError("ST_SYNC_NICE must be between 0 and 19")
+    return AutoSyncConfig(
+        enabled=_bool(env.get("ST_SYNC_ENABLED"), True),
+        timeout_seconds=_number(env, "ST_SYNC_TIMEOUT_SECONDS", 900.0, minimum=30),
+        max_offset_seconds=max_offset,
+        max_media_seconds=_number(env, "ST_SYNC_MAX_MEDIA_MINUTES", 240.0, minimum=1) * 60,
+        memory_mb=int(_number(env, "ST_SYNC_MEMORY_MB", 1024, minimum=256)),
+        max_temp_file_mb=int(_number(env, "ST_SYNC_MAX_TEMP_FILE_MB", 64, minimum=8)),
+        result_ttl_seconds=int(_number(env, "ST_SYNC_RESULT_TTL_HOURS", 72, minimum=1) * 3600),
+        max_batch_items=int(_number(env, "ST_SYNC_MAX_BATCH_ITEMS", 200, minimum=1)),
+        nice=nice,
     )
 
 
