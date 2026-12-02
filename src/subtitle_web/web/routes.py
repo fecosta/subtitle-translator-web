@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import re
 import time
 import uuid
@@ -1465,25 +1466,36 @@ def sync_analyze(body: SyncAnalyzeBody, request: Request, response: Response) ->
     svc = services(request)
     if not _IDEMPOTENCY_RE.match(body.idempotency_key):
         raise HTTPException(422, "Invalid idempotency key")
+    reference = body.reference.model_dump(exclude_none=True)
+    # The key stands for this exact request: same subtitle, same reference.
+    request_hash = hashlib.sha256(
+        json.dumps(
+            ["sync_analyze", body.item_id, body.filename, reference],
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
     with svc.db.connect() as conn:
         seen = conn.execute(
-            "SELECT job_id FROM idempotency_keys WHERE key = ?", (body.idempotency_key,)
+            "SELECT job_id, request_hash FROM idempotency_keys WHERE key = ?",
+            (body.idempotency_key,),
         ).fetchone()
     if seen is not None:
         job = svc.store.get(seen["job_id"])
-        if job is None or job["type"] != "sync_analyze":
+        if job is None or job["type"] != "sync_analyze" or seen["request_hash"] != request_hash:
             raise HTTPException(422, "Idempotency key was already used for a different request")
         response.status_code = 200
         return {"job": _job_view(job), "created": False}
-    plan = svc.sync.analysis_plan(
-        body.item_id, body.filename, body.reference.model_dump(exclude_none=True)
-    )
+    plan = svc.sync.analysis_plan(body.item_id, body.filename, reference)
     created = svc.store.create_from_plan(
         plan,
         plan_hash=plan["plan_hash"],
         idempotency_key=body.idempotency_key,
         openai_configured=svc.config.openai_configured,
+        request_hash=request_hash,
     )
+    if not created.created:
+        response.status_code = 200
     svc.worker.wake()
     job = svc.store.get(created.job_id)
     return {"job": _job_view(job), "created": created.created}

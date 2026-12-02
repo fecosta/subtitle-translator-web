@@ -435,12 +435,84 @@ def test_restart_recovery_marks_running_analysis_and_resumes(api: Any, movie: Pa
     store.recover_after_restart()
     assert api.services.sync.recover_after_restart() == 1
     assert store.get(job_id)["status"] == "interrupted"
+    # Repeating the request finds the interrupted job; it is resumed, not duplicated.
+    request = {"item_id": iid, "filename": TARGET, "reference": AUDIO, "idempotency_key": "r" * 16}
+    again = api.post("/api/sync/analyze", json=request)
+    assert again.status_code == 200 and again.json()["job"]["id"] == job_id
+    changed = api.post("/api/sync/analyze", json=request | {"filename": REFERENCE})
+    assert changed.status_code == 422
+    assert store.list(types=["sync_analyze"])["total"] == 1
     assert api.post(f"/api/jobs/{job_id}/resume", json={}).status_code == 200
     api.run_jobs()
     job = api.get(f"/api/jobs/{job_id}").json()
     assert job["status"] == "completed", job
     analysis_id = job["items"][0]["validation"]["analysis_id"]
     assert api.get(f"/api/sync/analyses/{analysis_id}").json()["outcome"] == "candidate"
+
+
+def test_reused_keys_never_authorize_a_different_request(api: Any, movie: Path) -> None:
+    target = movie / TARGET
+    original = target.read_bytes()
+    iid = item_id(api)
+    store = api.services.store
+    key = "analyze-key-0001"
+    request = {"item_id": iid, "filename": TARGET, "reference": AUDIO, "idempotency_key": key}
+    first = api.post("/api/sync/analyze", json=request)
+    assert first.status_code == 201, first.text
+    job_id = first.json()["job"]["id"]
+
+    # The identical request finds the same job instead of starting another.
+    repeat = api.post("/api/sync/analyze", json=request)
+    assert repeat.status_code == 200
+    assert repeat.json()["job"]["id"] == job_id and repeat.json()["created"] is False
+    # The same key with another target, reference or stream is refused.
+    for change in (
+        {"filename": REFERENCE},
+        {"reference": {"type": "external", "filename": REFERENCE}},
+        {"reference": AUDIO | {"stream": 1}},
+        {"reference": AUDIO | {"video": "Other.mkv"}},
+    ):
+        response = api.post("/api/sync/analyze", json=request | change)
+        assert response.status_code == 422, (change, response.text)
+        assert "different request" in response.json()["detail"]
+    assert store.list(types=["sync_analyze"])["total"] == 1
+
+    api.run_jobs()
+    analysis_id = api.get(f"/api/jobs/{job_id}").json()["items"][0]["validation"]["analysis_id"]
+    plan, _ = apply(api, analysis_id)
+    assert plan["executable"], plan
+    # An analysis key never confirms a replacement.
+    assert api.confirm(plan, key=key).status_code == 422
+    assert store.list(types=["sync_apply"])["total"] == 0
+
+    confirmed = api.confirm(plan, key="apply-key-0001")
+    assert confirmed.status_code == 201, confirmed.text
+    apply_job = confirmed.json()["job"]["id"]
+    # Repeating the confirmation, or confirming the same plan again, is the same job.
+    assert api.confirm(plan, key="apply-key-0001").json()["job"]["id"] == apply_job
+    assert api.confirm(plan, key="apply-key-0002").json()["job"]["id"] == apply_job
+    # The confirmation key cannot approve another plan for the same subtitle.
+    second, _ = apply(api, analysis_id)
+    reused = api.confirm(second, key="apply-key-0001")
+    assert reused.status_code == 422 and "different request" in reused.json()["detail"]
+    other = api.confirm(second, key="apply-key-0003")
+    assert other.status_code == 409, other.text  # the subtitle is reserved by the first job
+    assert store.list(types=["sync_apply"])["total"] == 1
+
+    api.run_jobs()
+    assert api.get(f"/api/jobs/{apply_job}").json()["status"] == "completed"
+    expected = api.get(f"/api/sync/analyses/{analysis_id}/download").content
+    assert target.read_bytes() == expected != original
+    history = api.get(f"/api/library/items/{iid}/subtitle-history").json()
+    assert [op["kind"] for op in history["operations"]] == ["sync_apply"]
+    assert len(history["backups"]) == 1 and history["backups"][0]["sha256"] == sha(original)
+    # Once applied, a repeat neither runs again nor allows a new replacement.
+    assert api.confirm(plan, key="apply-key-0001").json()["job"]["id"] == apply_job
+    third, _ = apply(api, analysis_id)
+    assert not third["executable"] and "already applied" in third["blockers"][0]
+    api.run_jobs()
+    assert target.read_bytes() == expected
+    assert len(api.get(f"/api/library/items/{iid}/subtitle-history").json()["backups"]) == 1
 
 
 def test_batch_analysis_review_and_apply(api: Any, media: Path, clip_video: Path) -> None:

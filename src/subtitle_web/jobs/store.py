@@ -435,8 +435,14 @@ class JobStore:
         idempotency_key: str,
         openai_configured: bool,
         override_confirmed: bool = False,
+        request_hash: str | None = None,
     ) -> CreatedJob:
-        request_hash = hashlib.sha256(f"{plan['id']}:{plan_hash}".encode()).hexdigest()
+        # What the key stands for: by default the confirmed plan. A request that
+        # builds its plan itself (Auto Sync analysis) passes the hash of what it
+        # asked for, so repeating it finds the same job and changing it is refused.
+        request_hash = (
+            request_hash or hashlib.sha256(f"{plan['id']}:{plan_hash}".encode()).hexdigest()
+        )
         body = plan["body"]
         kind = plan["kind"]
         with self.db.transaction() as conn:
