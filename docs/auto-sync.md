@@ -303,9 +303,28 @@ builds without a compiler.
 ## ARM64
 
 Developed and measured on the deployment host class: Apple M1, Fedora Asahi,
-Linux aarch64, Python 3.12. FFsubsync, WebRTC VAD and numpy run natively. The
-candidate Docker image (linux/arm64) was validated the same way
-(deployment.md §14d).
+Linux aarch64, Python 3.12. FFsubsync, WebRTC VAD and numpy run natively from
+prebuilt wheels; the image build needs no compiler.
+
+The linux/arm64 candidate image was run with the production compose limits:
+
+- **Limits:** 1 GiB memory, 2 CPUs, 256 pids, read-only root, 64 MiB `/tmp`,
+  no capabilities, uid 1000.
+- **Test media:** the synthetic media above.
+- **Results:**
+  - Audio sync and reference sync with a frame-rate correction both worked,
+    as did apply, backup and a byte-exact restore.
+  - An unrelated subtitle was rejected.
+  - The 2-hour AC-3 film synchronized in about 25 s.
+  - Cancelling stopped the worker and ffmpeg within a second and removed the
+    working directory.
+  - Stopping the container mid-analysis marked the job *interrupted*. After a
+    restart it resumed to the same result.
+- **Peak use:** container memory peaked at 565 MiB, including page cache from
+  reading the 2-hour file. At most 21 processes ran, and the 64 MiB `/tmp` was
+  not used.
+- **Image size:** 25 MB larger compressed than v1.2 (245 MB against 221 MB)
+  and 109 MB larger unpacked.
 
 ## Benchmark results
 
