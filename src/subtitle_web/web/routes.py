@@ -16,7 +16,7 @@ from urllib.parse import quote, urlsplit
 import pysubs2
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from subtranslate.exceptions import SubtitleError
 from subtranslate.srt import load_subtitles
 
@@ -719,6 +719,9 @@ class ConfirmBody(BaseModel):
     # Required (in addition to ``confirm``) for plans that retranslate despite
     # existing target-language subtitles.
     override_confirmed: bool = False
+    # Required (in addition to ``confirm``) for an Auto Sync result whose
+    # localized synchronization could not be verified (individual review).
+    review_acknowledged: StrictBool = False
 
 
 @api.post("/jobs", status_code=201)
@@ -742,6 +745,7 @@ def create_job(body: ConfirmBody, request: Request, response: Response) -> dict[
         idempotency_key=body.idempotency_key,
         openai_configured=svc.config.openai_configured,
         override_confirmed=body.override_confirmed,
+        review_acknowledged=body.review_acknowledged,
     )
     svc.worker.wake()
     if not created.created:

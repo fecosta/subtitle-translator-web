@@ -39,6 +39,7 @@ import pysubs2
 from .config import AppConfig
 from .db import Database
 from .engine import autosync as engine
+from .engine import localized as local_check
 from .engine.timing import (
     TimingError,
     decode_for_parsing,
@@ -924,8 +925,16 @@ class SyncService:
                 crosscheck_result=check,
             )
             timing = candidate.to_dict()
+            # v1.4.0: localized consistency, judged separately from the global
+            # assessment (audio method only; never promotes a rejected result).
+            localized = (
+                local_check.assess((raw.get("evidence") or {}).get("localized"))
+                if params["method"] == "audio"
+                else None
+            )
             result = {
                 "evidence": raw.get("evidence") or {},
+                "localized": localized,
                 "reasons": verdict.reasons,
                 "warnings": verdict.warnings + self._timing_warnings(candidate),
                 "displacement_ms": verdict.displacement_ms,
@@ -1113,7 +1122,39 @@ class SyncService:
             view["current"] = self._current_state(row)
             if view["current"].get("changed"):
                 view["applicable"] = False
+        view.update(self._review(row, result, view["applicable"]))
+        if view["review"]["tier"] == local_check.BLOCKED:
+            view["applicable"] = False
         return view
+
+    @staticmethod
+    def _review(row: dict[str, Any], result: dict[str, Any], applicable: bool) -> dict[str, Any]:
+        """Localized consistency and what it allows (v1.4.0 policy), decided by the server.
+
+        ``review.tier``: ``ordinary`` (confirmed replacement, batch approval),
+        ``individual`` (one at a time, with an explicit acknowledgment; never in
+        a batch) or ``blocked`` (preview and download only). Only a globally
+        accepted candidate has a tier; the localized result never makes any
+        other outcome applicable.
+        """
+        local = local_check.current(row["method"], result.get("localized"))
+        review: dict[str, Any] = {"tier": None, "reason": None, "acknowledgment": None}
+        if row["outcome"] == "candidate":
+            review["tier"] = local_check.tier(row["method"], result.get("localized"))
+            if review["tier"] == local_check.BLOCKED and local is not None:
+                review["reason"] = local_check.blocked_reason(local)
+            elif review["tier"] == local_check.INDIVIDUAL and local is not None:
+                review["reason"] = (
+                    f"{local['label']}: review this result on its own; it is never part of a "
+                    "batch replacement"
+                )
+                review["acknowledgment"] = local_check.ACKNOWLEDGMENT[local["status"]]
+        return {
+            "localized": local,
+            "review": review,
+            "batch_eligible": applicable and review["tier"] == local_check.ORDINARY,
+            "individual_review": applicable and review["tier"] == local_check.INDIVIDUAL,
+        }
 
     def _current_state(self, row: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -1199,7 +1240,7 @@ class SyncService:
             row = self._row(analysis_id)
             if row is None:
                 raise _plan_error("Analysis not found")
-            entries.append(self._apply_entry(seq, row, seen))
+            entries.append(self._apply_entry(seq, row, seen, single=len(ids) == 1))
             libraries.add(row["library_key"])
         if len(libraries) > 1:
             raise _plan_error("All subtitles of one apply plan must be in the same library")
@@ -1207,6 +1248,9 @@ class SyncService:
         blockers = [] if ready else ["No selected synchronized version can be applied."]
         if len(entries) == 1 and not ready:
             blockers = [entries[0]["reason"]]
+        review = [e["review"] for e in ready if e.get("review")]
+        if review and len(ready) != 1:  # never reached: individual review is one subtitle per plan
+            blockers.append("Results that need individual review are applied one at a time")
         first = entries[0]
         body = {
             "kind": "sync_apply",
@@ -1227,10 +1271,13 @@ class SyncService:
             ],
             "executable": not blockers,
         }
+        if review:
+            # Confirming requires review_acknowledged in addition to confirm.
+            body["review"] = review[0]
         return self.planner.store_plan("sync_apply", body)
 
     def _apply_entry(
-        self, seq: int, row: dict[str, Any], seen: set[tuple[str, str]]
+        self, seq: int, row: dict[str, Any], seen: set[tuple[str, str]], *, single: bool
     ) -> dict[str, Any]:
         reference = json.loads(row["reference_json"] or "{}")
         entry: dict[str, Any] = {
@@ -1259,6 +1306,15 @@ class SyncService:
         why = self._state_blocker(row)
         if why:
             return skip(why)
+        result = json.loads(row["result_json"] or "{}")
+        local = local_check.current(row["method"], result.get("localized"))
+        review_tier = local_check.tier(row["method"], result.get("localized"))
+        if review_tier == local_check.INDIVIDUAL and not single:
+            return skip(
+                f"Individual review required ({local['label'].lower()}): open this result and "
+                "apply it on its own"
+            )
+        entry["localized"] = None if local is None else local["status"]
         key = (row["library_key"], row["subtitle_rel"])
         if key in seen:
             return skip("Another selected analysis replaces the same subtitle")
@@ -1325,9 +1381,21 @@ class SyncService:
                     "method": row["method"],
                     "reference_label": reference.get("label"),
                     "engine": f"{row['engine']} {row['engine_version'] or ''}".strip(),
+                    "localized": entry["localized"],
+                    "localized_policy": local_check.POLICY_VERSION if local is not None else None,
+                    "review_required": review_tier == local_check.INDIVIDUAL,
                 }
             },
         )
+        if review_tier == local_check.INDIVIDUAL:
+            entry["review"] = {
+                "analysis_id": row["analysis_id"],
+                "status": local["status"],
+                "label": local["label"],
+                "summary": local["summary"],
+                "statement": local_check.ACKNOWLEDGMENT[local["status"]],
+                "policy": local_check.POLICY_VERSION,
+            }
         return entry
 
     @staticmethod
@@ -1343,6 +1411,10 @@ class SyncService:
             return f"{engine.OUTCOMES.get(row['outcome'], row['outcome'])}: not applicable"
         if row["expires_at"] < time.time():
             return "The analysis has expired; analyze the subtitle again"
+        result = json.loads(row["result_json"] or "{}")
+        local = local_check.current(row["method"], result.get("localized"))
+        if local is not None and local_check.TIERS.get(local["status"]) == local_check.BLOCKED:
+            return local_check.blocked_reason(local)
         return None
 
     def _candidate_blocker(self, row: dict[str, Any]) -> str | None:
@@ -1355,17 +1427,25 @@ class SyncService:
             return "The stored synchronized version failed verification; analyze again"
         return None
 
-    def apply_blocker(self, analysis_id: str) -> str | None:
+    def apply_blocker(self, analysis_id: str, *, acknowledged: bool = False) -> str | None:
         """Why a confirmed apply must not replace the subtitle now, or None.
 
         The apply job calls this right before replacing, after the plan was
         confirmed: the analysis may have been discarded or have expired, the
         stored copy may be gone, or the reference may have changed meanwhile.
+        A result that needs individual review is replaced only by a job whose
+        confirmation acknowledged it (``acknowledged``).
         """
         row = self._row(analysis_id)
         if row is None:
             return "The analysis is no longer recorded; analyze the subtitle again"
         reference = json.loads(row["reference_json"] or "{}")
+        result = json.loads(row["result_json"] or "{}")
+        if (
+            local_check.tier(row["method"], result.get("localized")) == local_check.INDIVIDUAL
+            and not acknowledged
+        ):
+            return "This result needs individual review, and it was not acknowledged"
         return (
             self._state_blocker(row)
             or self._candidate_blocker(row)
