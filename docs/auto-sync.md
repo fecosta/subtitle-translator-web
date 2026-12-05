@@ -1,4 +1,4 @@
-# Auto Sync — automatic subtitle synchronization (v1.3, audio assessment v1.3.1)
+# Auto Sync — automatic subtitle synchronization (v1.3, audio assessment v1.3.1, localized verification v1.4.0)
 
 Auto Sync corrects the timing of an external `.srt` subtitle that is
 consistently early, late, or progressively drifting. It aligns the subtitle
@@ -38,8 +38,10 @@ different cut (missing scenes, inserted recaps, ad breaks) needs several
 different offsets. Auto Sync cannot fix that. Against a reference subtitle it
 usually reports a low-quality alignment; against the video's audio, an
 ambiguous one when a third or more of the subtitle is affected. A difference
-confined to a short stretch, such as the last tenth of the subtitle, is not
-detected (see *Known limitations*).
+confined to a short stretch, such as the last tenth of the subtitle, passes
+the global assessment; since v1.4.0 the audio method's localized check
+reports it as a *potential localized mismatch* and does not offer the
+replacement (see *Localized consistency verification*).
 
 ## References
 
@@ -143,7 +145,9 @@ candidate result.
 ## Quality assessment
 
 Every analysis gets exactly one classification. Only **candidate** results can
-be downloaded or applied.
+be downloaded or applied. Audio candidates also get a separate localized
+result (v1.4.0) that decides whether, and how, they can be applied (see
+*Localized consistency verification*).
 
 | Classification | Meaning |
 |---|---|
@@ -302,9 +306,11 @@ Library → select items (or *select all matching*, or a TV show/season scope)
    one analysis job. It only reads files.
 3. The job's **Review results** tab lists every analyzed subtitle with its
    classification, correction and overlap (audio: agreement and the
-   beginning/middle/end check), and a **Review** link to the full
-   result and preview. Only candidates can be selected; everything else is
-   excluded with its reason.
+   beginning/middle/end check), the localized result and what it allows
+   (v1.4.0), and a **Review** link to the full result and preview. Only
+   candidates eligible for batch approval can be selected; everything else
+   is excluded with its reason. A result that needs individual review is
+   applied on its own from its **Review** window.
 4. **Apply selected with backup…** builds one apply plan. It shows the number
    of files to replace, each offset and speed, and the reference. Confirming
    it is the only step that replaces files, each with its own verified
@@ -806,12 +812,15 @@ read equalled the file size in both versions); nothing was applied.
 the application's code and without writing to the library:
 
 ```sh
-# media.tsv, outside the repository: key<TAB>video<TAB>PT-BR subtitle, one medium per line
+# media.tsv, outside the repository: key<TAB>video<TAB>subtitle[<TAB>other episode's subtitle], one per line
 uv run python -m tests.realmedia_eval ~/eval/media.tsv ~/eval/results.jsonl 2>/dev/null
 ```
 
 Each medium is decoded once (about 10–100 s on an M1 for 20–140 minutes),
-then each case takes 1–2 s. Positives and negatives are counted as expected
+then each case takes 1–2 s. Since v1.4.0 each row also has the localized
+result (`localized`, one letter per section in `localized_sections`), the
+review tier of a candidate and `new_overlaps` (overlapping entries the copy
+has beyond its original: the localized cases must have none). Positives and negatives are counted as expected
 or WRONG; the boundary cases are counted as accepted or rejected, since some
 are accepted by design. Keep the list, the results and any copies out of
 Git: they name your media. Use separate lists for media used to adjust
@@ -848,6 +857,208 @@ there were no other observations. This accepts the perceptual quality of
 these three corrections. It does not show that every audio candidate is
 right, and no library subtitle was replaced for it.
 
+## Localized consistency verification (v1.4.0)
+
+The global assessment above decides whether **one** offset and one speed fit
+the subtitle as a whole. It cannot see a stretch of a few percent of the
+entries that needs another correction: in the hybrid-sync research, v1.3.1
+accepted 53 of 53 end cuts (the last 10–15 % of the lines 4 s early or late)
+on the media where it accepted the subtitle at all, and most short blocks
+moved by 4 s ([research report](research/hybrid-auto-sync-feasibility.md)).
+v1.4.0 adds a **separate localized assessment** to the audio method. It does
+not change the correction, the global classification or any threshold of
+the global assessment. It never makes a rejected result applicable.
+
+It reuses the speech the analysis has already detected: no second decode, no
+extra NAS read, no model, no new process or service. Whisper, speech
+recognition and text matching are not part of v1.4.0.
+
+### How sections are built
+
+1. The subtitle is corrected (offset and speed) exactly as the synchronized
+   copy would be, so every entry has its time **on the video**.
+2. **Windows** of 5 % of the entries (at least 8), overlapping by half, each
+   aligned on its own against the detected speech over ±8 s. Each window
+   reports its best fit, the median fit over all shifts (what unrelated
+   offsets give), the shift of the best fit, and how much of its best
+   above-median fit it keeps within 0.3 s of the correction.
+3. A window **disagrees** with the correction when it keeps less than 30 % of
+   its best fit there **and** that best fit lies at least 2 s away. A window
+   with less than 3 s of subtitle time, or mostly outside the video, is not
+   measured. A window that fits no offset better than unrelated ones (no
+   speech nearby, or speech everywhere) is not measured either.
+4. The **sections** shown are consecutive runs of about 5 % of the entries
+   (about 20 per subtitle; at least 8 entries each). Their start and end are
+   the corrected times of their first and last entries, so a section is as
+   long on the video as its dialogue, not a fixed share of the running time.
+   A window covers a section when they share at least half a window step.
+
+The rule, the 5 % windows and both thresholds are the research's method B,
+chosen on calibration media only (two films and a dense sitcom) and
+evaluated unchanged on five other media. Nothing was tuned for v1.4.0.
+
+### Classifications
+
+| Localized result | Meaning | Globally accepted candidate |
+|---|---|---|
+| **Locally consistent** | Every measured window keeps its fit at the correction. Not a guarantee of perfect timing | Preview, download, confirmed replacement; eligible for batch approval |
+| **Potential localized mismatch** | Two consecutive (overlapping) windows disagree: that part fits the speech clearly better at another offset | Preview and download only. Replacement is not offered, and no acknowledgment overrides it. Inspect it in playback, try another reference, or adjust manually |
+| **Ambiguous localized evidence** | Only isolated windows disagree. Dense dialogue does this: a window fits many offsets almost equally | Preview and download; replacement only after an individual review and an explicit acknowledgment; never in a batch |
+| **Insufficient localized evidence** | Fewer than half of the windows could be measured. Missing evidence is not a successful check | As *ambiguous* |
+| **Localized verification not performed** | Recorded before v1.4.0, under another policy version, or the measurement failed | Preview and download only; analyze again before replacing |
+
+Precedence: a mismatch wins even when fewer than half of the windows could
+be measured. The research reported *insufficient* first; v1.4.0 never hides
+measured disagreement behind missing evidence elsewhere. On the evaluation
+below this changed 2 of 487 cases, both unrelated subtitles that the global
+assessment rejects anyway. Silence alone is never a mismatch: a window
+without speech near it is "not measured".
+
+Reference-subtitle analyses (external or embedded) are **not** checked
+locally and keep their v1.3 behaviour. Results that the global assessment
+rejects show "not used: alignment rejected": the localized result does not
+explain a rejected alignment.
+
+### Review and batch rules
+
+All of these are enforced by the server. Disabled buttons only mirror them.
+
+- **One result** (Auto Sync dialog): *Apply with backup…* for a consistent
+  result. For an ambiguous or insufficient one the button reads *Review and
+  apply with backup…*. Its plan states the localized result, and confirming
+  requires an extra checkbox acknowledging that localized synchronization
+  could not be verified. The server refuses the confirmation without it
+  (`review_acknowledged`, HTTP 409). The acknowledgment is recorded in the
+  job's parameters and log.
+- **Batch review**: a *Localized* column shows each result and what it
+  allows: *Eligible for batch approval*, *Individual review required*,
+  *Replacement not offered*, *Analyze again* or *Not applicable*. Only
+  eligible results can be selected. An apply plan with several analyses
+  skips every result that needs individual review ("open this result and
+  apply it on its own"), so a batch confirmation cannot acknowledge one.
+  Each is opened with **Review** and applied on its own from there.
+- **Right before replacing**, the apply job checks the stored result again.
+  A result that needs individual review is replaced only by a job whose
+  confirmation acknowledged that very analysis; a mismatch or an older
+  analysis is never replaced. Everything else (backup, hashes, reference and
+  video identity, expiry, idempotency, restoration) is unchanged.
+- The browser never sends a classification: plans and confirmations name an
+  analysis, and the server reads its stored result.
+
+### Reading the result
+
+The result shows the **global alignment** (classification, offset, speed,
+agreement, the three parts) and, separately, the **localized consistency**: a
+summary, a timeline of the sections on the video's running time, and the
+details of a section. Each section is a button (Tab, then Enter or Space)
+and has its own pattern and label, not only a colour: solid for consistent,
+diagonal stripes for a potential mismatch, vertical stripes for ambiguous,
+fine hatching for insufficient. Grey gaps are stretches without subtitle
+entries. The details give the section's entries and video time, the
+localized result and its reason, how far away the section fits best, the
+detected speech under its subtitle time and, for sections to check, a
+**playback checkpoint**.
+
+To inspect a suspicious part: download the synchronized copy, play the
+video from the checkpoint with that copy loaded, then with the original.
+A potential mismatch typically shows as lines consistently early or late by
+about the deviation shown, from a scene change onwards. If only that part is
+off, the subtitle is probably for another cut: look for one that matches the
+release, or adjust it manually (Auto Sync does not correct parts separately).
+
+### Evaluation of the implementation (2026-12-05)
+
+The production code (worker measurement, application classification and
+the unchanged global assessment) was run on every case of the research:
+8 media, PT-BR and English subtitles, 499 cases, built by
+`tests/realmedia_eval.py` from in-memory copies. It reused the speech that
+the worker's own extraction had decoded once per medium. Calibration media
+F2, F4, E1; evaluation media F1, F3, F5, E2, E3 (the research's split). Every
+localized case is **structurally valid**: 0 of 160 has more overlapping
+entries than its original, 0 failed the cross-check, and none was rejected
+as *failed*. Detection therefore comes from the localized check, not from a
+structural safeguard.
+
+| Cases the global assessment accepted | Consistent | Ambiguous | Insufficient | Potential mismatch |
+|---|---|---|---|---|
+| Correct alignments (124 of 144; 2 cannot be built, 18 rejected on one sparse film) | 106 | 18 | 0 | **0** |
+| End cuts, last 10 % or 15 % moved ±4 s (53 of 64) | 0 | 0 | 0 | **53 (100 %)** |
+| Short blocks, 4 % of the lines moved ±4 s (82 of 96) | 24 | 40 | 0 | 18 |
+| Other boundary cases (10 of 96) | 2 | 4 | 0 | 4 |
+| Negatives: other title, other episode, other cut, drift, sparse, forced-like (0 of 99) | — | — | — | — |
+
+- **End cuts**: 12 of 12 and 11 of 11 on the calibration media (PT-BR,
+  English), 16 of 16 and 14 of 14 on the evaluation media. Counting the
+  cuts the global assessment rejected too, 62 of 64 are localized
+  mismatches.
+- **Correct alignments**: no false mismatch. All 18 ambiguous ones are the
+  dense-dialogue sitcom (E1, calibration; speech in 57 % of its running
+  time), whose 9 positives per language are all ambiguous. The other
+  sitcom (E3, evaluation) kept all of its. Of the 117 positives that are
+  *candidates*, **101 are eligible for ordinary (batch) approval** and
+  **16 only for individual review** (7 more are *already synchronized*).
+  As in the research, this is 85 % (106 of 124) locally consistent, under
+  the 95 % target. Individual review is not acceptance.
+- **Short blocks**: 18 of 82 caught, 40 ambiguous (individual review), 24
+  not detected.
+- **Negatives**: none globally accepted, so none applicable; localized
+  results cannot change that.
+- **Fidelity to the research**: the same classification as method B in 485
+  of 487 cases. The 2 differences are the precedence rule above. The global
+  outcome, offset and speed were identical in every case.
+- **Reference subtitles (regression)**: 40 reference-subtitle cases on the
+  8 media (PT-BR against English: unchanged, +2.5 s, 25 fps; another
+  title's English subtitle; a forced-like reference) gave identical
+  classifications, reasons, warnings, agreement, offset and speed with the
+  v1.3.1 and v1.4.0 code, and no localized result.
+
+Positives of one medium share its audio and subtitle, so these are 8 media,
+not 124 independent trials. The true timing of the unchanged subtitles is
+not known without playback.
+
+### Resources
+
+- Localized measurement: 0.001–0.158 s per case (median 0.093 s) on the 497
+  analyzed cases; 0.47 s and 20 MiB of allocations on a synthetic
+  4.4-hour timeline with 3,600 entries.
+- A real analysis of a 2-hour film (890 entries) through the production
+  worker: 46.5 s in all, of which 0.11 s localized; the video was read once
+  (NAS bytes read: 0.994 of the file size); largest process 327 MiB (v1.3.1:
+  330–342 MiB for films); localized allocations at most 14 MiB, after the
+  FFsubsync step. A 22-minute episode: 8.4 s, 0.03 s localized.
+- No dependency, schema, configuration, container limit, process or
+  service changed. Results are stored in the existing analysis record.
+
+### Compatibility
+
+- The localized result is stored with each analysis (`result_json`,
+  policy version 1); no database migration.
+- **Audio analyses recorded by v1.3.x** show *Localized verification not
+  performed* and cannot be applied: analyze again. Their downloads and
+  history are unchanged, and nothing about earlier replacements is
+  re-judged. Backups and restoration are unchanged.
+- Reference-subtitle analyses of any version behave as before.
+
+### Known false positives and false negatives
+
+- **Dense dialogue** is reported *ambiguous* rather than consistent (E1:
+  every correct alignment). It needs an individual review.
+- **Short stretches** (a 4 % block) are often only ambiguous or missed; the
+  check needs two consecutive windows to disagree.
+- **Short subtitles** (under about 160 entries) have windows of 8 entries,
+  more than 5 %: on the 37-entry test clip, the last 15 % moved by 4 s was
+  ambiguous or not detected.
+- **Deviations under 2 s** are not reported; the global assessment still
+  judges them as before. Deviations of more than 8 s fall outside a
+  window's search (only 4 s was evaluated).
+- **Sparse speech** (few detected lines) gives *insufficient* or
+  *ambiguous* results; a window with one heard line can fit it to another.
+- **Music, singing and effects** detected as speech can make a window fit
+  elsewhere; isolated ones give *ambiguous*.
+- All localized errors evaluated are synthetic (moved by line index). Real
+  different cuts may behave differently. A consistent result does not
+  guarantee perfect playback.
+
 ## Known limitations: when synchronization is unreliable
 
 - **The audio method's evidence is a timing pattern, measured on 14 media.**
@@ -872,7 +1083,10 @@ right, and no library subtitle was replaced for it.
   rejected (42 of 42), a 1.5 s drift in 13 of 14 and a third 0.5 s off in
   11 of 14. **A different cut affecting only the last 10–15 % of the lines
   was never detected** (0 of 28), and a short block moved by 4 s was stopped
-  only by the cross-check (10 of 14). A drift under about 1 s over the
+  only by the cross-check (10 of 14). *v1.4.0: the localized check reports
+  such end cuts as potential mismatches (53 of 53 that the global
+  assessment accepts) and catches some short blocks (18 of 82, 40 more
+  ambiguous); see* Localized consistency verification. A drift under about 1 s over the
   running time that is not a standard frame-rate conversion can also pass.
   Check the end of the video in playback. The result says so next to the
   preview of every accepted alignment.

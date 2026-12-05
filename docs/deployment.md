@@ -456,6 +456,65 @@ Then, in the browser (MacBook):
    affects only the end of the subtitle is not detected
    ([known limitations](auto-sync.md#known-limitations-when-synchronization-is-unreliable)).
 
+## 14f. Update to v1.4.0 (localized sync verification)
+
+v1.4.0 adds a localized consistency check to Auto Sync's audio method and
+review rules for the results it cannot verify
+([auto-sync.md](auto-sync.md#localized-consistency-verification-v140)).
+
+- **Baseline**: v1.4.0 is built on v1.3.1 (commit `c9a23fe`). Deploy it only
+  after v1.3.1 has passed its playback acceptance and has been merged
+  ([§14e](#14e-update-to-v131-audio-assessment)); merging v1.4.0 brings the
+  v1.3.1 commits with it.
+- **Unchanged**: dependencies, database schema (the localized result is
+  stored in the existing analysis record), configuration, compose, limits,
+  secrets, ports, the sequential job model. No new process, service or model.
+- **Behaviour on upgrade**: audio analyses recorded by v1.3.x show
+  *Localized verification not performed* and can no longer be applied;
+  analyze again. Reference-subtitle analyses are unaffected. Subtitles already
+  synchronized are not re-judged, and their backups stay restorable.
+- **Resources**: the localized check reuses the decoded speech: about 0.1 s
+  per film and at most about 20 MiB of extra allocations; no extra NAS read.
+
+Update procedure: steps 1–5 and 7–11 of [§14d](#14d-update-to-v13-auto-sync),
+with the v1.4.0 release in step 1. In step 5, the current image is the
+previous release (v1.3.1 once it is deployed):
+
+```bash
+docker tag subtitle-translator-web:local subtitle-translator-web:previous   # v1.3.1
+docker compose exec subtitle-translator python -c "import subtitle_web; print(subtitle_web.__version__)"   # after step 9: 1.4.0
+```
+
+Then, in the browser (MacBook):
+
+1. Settings → System shows version 1.4.0 and *Auto Sync* available.
+2. Open the Auto Sync result of an earlier audio analysis: it reads
+   *Localized verification not performed*, *Fresh analysis required*, and
+   *Apply* is disabled. Download still works.
+3. Analyze, with the video audio, a movie whose subtitle is believed
+   correct. The result shows the global alignment and, separately,
+   *Localized consistency* with a timeline of about 20 sections. Select a
+   section with the keyboard (Tab, Enter) and read its details.
+4. Analyze a dense-dialogue episode (a sitcom). If it is *ambiguous*, the
+   button reads *Review and apply with backup…* and the plan requires the
+   individual-review checkbox. Cancel the plan without confirming.
+5. In a batch review, results that need individual review cannot be
+   selected, and *Select all applicable* leaves them out.
+6. Playback acceptance before any real replacement:
+   [auto-sync.md](auto-sync.md#reading-the-result). Download the copy, play
+   the video from each checkpoint shown and at the beginning, middle and end,
+   and apply only a copy that is clearly better.
+
+**Rollback**: to `:previous` (v1.3.1) or `:v1.3.0`, with no data change
+(step 18 with `ST_IMAGE_TAG=previous`). Before rolling back, do not leave
+unconfirmed apply plans: v1.3.x ignores a plan's review requirement, so let
+them expire (`ST_PLAN_TTL_MINUTES`, 60 by default) or restart after they
+have. After the rollback, audio candidates are judged by v1.3.x rules only,
+so the localized check and its review rules no longer apply. Subtitles
+replaced under v1.4.0 stay as they are; each has a verified backup in
+History. The extra `localized` data in analysis records and the `review`
+entry in job parameters are ignored by v1.3.x.
+
 ## 15. Back up application data
 
 `subtitle-web backup` takes a consistent online snapshot: it uses the SQLite
