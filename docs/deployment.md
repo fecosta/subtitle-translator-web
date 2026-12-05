@@ -510,7 +510,13 @@ Then, in the browser (MacBook):
 unconfirmed apply plans: v1.3.x ignores a plan's review requirement, so let
 them expire (`ST_PLAN_TTL_MINUTES`, 60 by default) or restart after they
 have. After the rollback, audio candidates are judged by v1.3.x rules only,
-so the localized check and its review rules no longer apply. Subtitles
+so the localized check and its review rules no longer apply: results that
+v1.4.0 did not offer (potential mismatch) or kept for individual review
+become applicable again, in a batch too. Discard those analyses before
+rolling back, or do not apply them afterwards. Apply plans and queued apply
+jobs created by v1.3.x before the upgrade fail safely per item under v1.4.0
+(their audio analyses are *not evaluated*); confirm or let them finish
+before upgrading. Subtitles
 replaced under v1.4.0 stay as they are; each has a verified backup in
 History. The extra `localized` data in analysis records and the `review`
 entry in job parameters are ignored by v1.3.x.

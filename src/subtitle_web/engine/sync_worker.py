@@ -725,7 +725,7 @@ def analyze(request: dict[str, Any]) -> dict[str, Any]:
                 corrected_entries(target, round(float(offset) * 1000), float(scale)),
             )
         except Exception as exc:  # noqa: BLE001 - reported, never raised
-            proof["localized"] = {"version": 1, "error": f"{type(exc).__name__}: {exc}"[:300]}
+            proof["localized"] = {"version": 1, "error": type(exc).__name__}  # no paths
     return {
         "protocol": PROTOCOL_VERSION,
         "engine": "ffsubsync",

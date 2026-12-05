@@ -91,7 +91,7 @@ function localizedTimeline(a) {
   const present = Object.keys(LOCAL).filter((k) => sections.some((s) => s.status === k));
   return html`<div class="loc-timeline" data-loc-timeline>
     <div class="loc-track" role="group" aria-label="Localized consistency of ${sections.length} subtitle sections on the video timeline">
-      ${sections.map((s) => html`<button type="button" class="loc-seg loc-${s.status}" data-loc-section="${s.index}"
+      ${sections.map((s) => html`<button type="button" class="loc-seg loc-${s.status}" data-loc-section="${s.index}" aria-pressed="false"
         data-x="${x(s.start_ms)}" data-w="${Math.max(0.4, x(s.end_ms) - x(s.start_ms)).toFixed(3)}"
         aria-label="Section ${s.index}, ${clock(s.start_ms)} to ${clock(s.end_ms)}: ${LOCAL[s.status][2]}"
         title="${clock(s.start_ms)}–${clock(s.end_ms)} · ${LOCAL[s.status][2]}"></button>`)}</div>
@@ -131,7 +131,7 @@ export function bindLocalized(root, getAnalysis) {
     const box = root.querySelector("[data-loc-details]");
     if (!s || !box) return;
     setHTML(box, sectionDetail(s));
-    root.querySelectorAll(".loc-seg[aria-pressed]").forEach((b) => b.removeAttribute("aria-pressed"));
+    root.querySelectorAll(".loc-seg[aria-pressed]").forEach((b) => b.setAttribute("aria-pressed", "false"));
     root.querySelector(`.loc-seg[data-loc-section="${s.index}"]`)?.setAttribute("aria-pressed", "true");
   });
 }
@@ -276,8 +276,8 @@ export function syncResult(a) {
   const d = a.displacement_ms || {};
   const reasonTone = { candidate: "success", in_sync: "info", failed: "danger", low_quality: "warning", ambiguous: "warning" }[a.outcome] || "info";
   return html`<div class="stack-sm" data-sync-result data-outcome="${a.outcome}">
-    <div class="results-meta"><span class="visually-hidden">Global alignment:</span>${outcomeBadge(a)}
-      ${a.localized && measured ? html`<span class="visually-hidden">Localized consistency:</span>${localizedBadge(a)}` : ""}
+    <div class="results-meta">${localizedShown(a) ? html`<span class="muted small">Global</span>` : html`<span class="visually-hidden">Global alignment:</span>`}${outcomeBadge(a)}
+      ${localizedShown(a) && measured ? html`<span class="muted small">Localized</span>${localizedBadge(a)}` : ""}
       ${a.status === "applied" ? badge("Applied", "success") : ""}
       ${a.status === "discarded" ? badge("Discarded", "muted") : ""}
       ${a.expired ? badge("Expired: analyze again", "warning") : ""}
@@ -290,7 +290,7 @@ export function syncResult(a) {
       ? callout(reasonTone === "success" ? "info" : reasonTone, a.reasons?.length > 1
         ? html`<ul class="sync-reasons">${a.reasons.map((r) => html`<li>${r}</li>`)}</ul>` : a.reasons?.[0] || a.message) : ""}
     ${measured ? html`<div class="stat-row" data-sync-stats>
-        <div class="stat ${a.outcome === "candidate" ? "stat-accent" : ""}"><span>Offset</span><strong data-stat="offset">${fmtOffset(a.offset_ms)}</strong>
+        <div class="stat ${a.outcome === "candidate" && a.review?.tier !== "blocked" ? "stat-accent" : ""}"><span>Offset</span><strong data-stat="offset">${fmtOffset(a.offset_ms)}</strong>
           <small>${weak ? "best alignment found; not recommended"
             : a.offset_ms > 0 ? "subtitles later (delay)" : a.offset_ms < 0 ? "subtitles earlier (advance)" : "no shift"}</small></div>
         <div class="stat"><span>Speed</span><strong data-stat="scale">${speed}</strong><small>${speedNote}</small></div>

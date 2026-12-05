@@ -226,6 +226,18 @@ def test_failed_localized_measurement_is_not_evaluated(api: Any, movie: Path) ->
     view = api.get(f"/api/sync/analyses/{analysis['analysis_id']}").json()
     assert view["localized"]["status"] == "not_evaluated" and not view["applicable"]
     assert "failed" in view["review"]["reason"]
+    # A stored status the policy does not recognize fails closed, at plan time too.
+    result["localized"] = {**result["localized"], "status": "verified", "policy": 1}
+    with api.services.db.transaction() as conn:
+        conn.execute(
+            "UPDATE sync_analyses SET result_json = ? WHERE analysis_id = ?",
+            (json.dumps(result), analysis["analysis_id"]),
+        )
+    view = api.get(f"/api/sync/analyses/{analysis['analysis_id']}").json()
+    assert view["localized"]["status"] == "not_evaluated" and not view["applicable"]
+    plan, _ = apply(api, analysis["analysis_id"])
+    assert not plan["executable"] and plan["blockers"]
+    assert api.services.sync.apply_blocker(analysis["analysis_id"], acknowledged=True)
 
 
 def test_globally_rejected_result_is_never_promoted(api: Any, movie: Path) -> None:

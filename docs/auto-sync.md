@@ -904,15 +904,25 @@ evaluated unchanged on five other media. Nothing was tuned for v1.4.0.
 | **Locally consistent** | Every measured window keeps its fit at the correction. Not a guarantee of perfect timing | Preview, download, confirmed replacement; eligible for batch approval |
 | **Potential localized mismatch** | Two consecutive (overlapping) windows disagree: that part fits the speech clearly better at another offset | Preview and download only. Replacement is not offered, and no acknowledgment overrides it. Inspect it in playback, try another reference, or adjust manually |
 | **Ambiguous localized evidence** | Only isolated windows disagree. Dense dialogue does this: a window fits many offsets almost equally | Preview and download; replacement only after an individual review and an explicit acknowledgment; never in a batch |
-| **Insufficient localized evidence** | Fewer than half of the windows could be measured. Missing evidence is not a successful check | As *ambiguous* |
+| **Insufficient localized evidence** | Fewer than half of the windows could be measured, or a section has no measured window at all (no detected speech near it, or past the end of the media). Missing evidence is not a successful check | As *ambiguous* |
 | **Localized verification not performed** | Recorded before v1.4.0, under another policy version, or the measurement failed | Preview and download only; analyze again before replacing |
 
-Precedence: a mismatch wins even when fewer than half of the windows could
-be measured. The research reported *insufficient* first; v1.4.0 never hides
-measured disagreement behind missing evidence elsewhere. On the evaluation
-below this changed 2 of 487 cases, both unrelated subtitles that the global
-assessment rejects anyway. Silence alone is never a mismatch: a window
-without speech near it is "not measured".
+Two departures from the research rule, both conservative:
+
+- A mismatch wins even when fewer than half of the windows could be
+  measured. The research reported *insufficient* first; v1.4.0 never hides
+  measured disagreement behind missing evidence elsewhere. On the evaluation
+  below this changed 2 of 487 cases, both unrelated subtitles that the
+  global assessment rejects anyway.
+- A section without any measured window makes the result *insufficient*,
+  even when more than half of the windows were measured. The research rule
+  would call it consistent, so a stretch without detected speech at the end,
+  or entries past the end of the media, could hide an end cut. This was
+  added after the independent review (below); it changed none of the 499
+  evaluation cases, none of which had such a section among the accepted ones.
+
+Silence alone is never a mismatch: a window without speech near it is "not
+measured".
 
 Reference-subtitle analyses (external or embedded) are **not** checked
 locally and keep their v1.3 behaviour. Results that the global assessment
@@ -950,7 +960,10 @@ All of these are enforced by the server. Disabled buttons only mirror them.
 The result shows the **global alignment** (classification, offset, speed,
 agreement, the three parts) and, separately, the **localized consistency**: a
 summary, a timeline of the sections on the video's running time, and the
-details of a section. Each section is a button (Tab, then Enter or Space)
+details of a section. "Fits 4.0 s later" means that the section's lines fit
+the speech best 4 s after where the correction puts them: they appear about
+4 s too early in the synchronized copy ("earlier": too late). Each section
+is a button (Tab, then Enter or Space)
 and has its own pattern and label, not only a colour: solid for consistent,
 diagonal stripes for a potential mismatch, vertical stripes for ambiguous,
 fine hatching for insufficient. Grey gaps are stretches without subtitle
@@ -1005,7 +1018,12 @@ structural safeguard.
   results cannot change that.
 - **Fidelity to the research**: the same classification as method B in 485
   of 487 cases. The 2 differences are the precedence rule above. The global
-  outcome, offset and speed were identical in every case.
+  outcome, offset and speed were identical in every case. The independent
+  review also compared the worker's window measurements with the research
+  functions on 1,156 synthetic windows: identical.
+- **After the remediation** (unmeasured sections, fail-closed status
+  checks), the whole evaluation was run again: all 499 classifications,
+  corrections and review tiers were identical.
 - **Reference subtitles (regression)**: 40 reference-subtitle cases on the
   8 media (PT-BR against English: unchanged, +2.5 s, 25 fps; another
   title's English subtitle; a forced-like reference) gave identical
@@ -1028,6 +1046,34 @@ not known without playback.
   FFsubsync step. A 22-minute episode: 8.4 s, 0.03 s localized.
 - No dependency, schema, configuration, container limit, process or
   service changed. Results are stored in the existing analysis record.
+
+### Independent review
+
+The implementation had one review, by another model from the same vendor.
+That model did not have the implementation's conversation. It is not a human
+or a different organization, so its independence is limited. It reproduced
+the research measurements exactly and found the server enforcement sound.
+Its findings and what was done:
+
+- A stored localized status the policy did not know was treated as
+  applicable at plan time while shown as blocked: now every check fails
+  closed (*not evaluated*). Not reachable without editing the database.
+- An unmeasured tail (no detected speech, or entries past the end of the
+  media) could hide an end cut: such sections now make the result
+  *insufficient* (see the departures above).
+- A mismatch section could show the deviation of a nearby isolated window:
+  it now shows the deviation of the consecutive run.
+- The global badge of a blocked result looked like a recommendation: the
+  result now labels *Global* and *Localized* visibly and drops the offset
+  highlight when replacement is not offered.
+- Smaller items: the measurement error no longer carries file paths;
+  timeline buttons always report their pressed state; the evaluation tool's
+  overlap count includes entries nested in a long one; a test over-stated
+  what synthetic dense dialogue shows; rollback notes (below and in the
+  runbook).
+- Not changed: a 4 % block is often missed (documented above); section
+  "entries" are positions in time order, which equal the cue numbers of an
+  ordered SRT.
 
 ### Compatibility
 
@@ -1053,6 +1099,9 @@ not known without playback.
   window's search (only 4 s was evaluated).
 - **Sparse speech** (few detected lines) gives *insufficient* or
   *ambiguous* results; a window with one heard line can fit it to another.
+- **Parts without detected speech** (a long silent or music-only stretch, or
+  subtitle entries past the end of the media) are *insufficient*, never
+  consistent, so they need individual review even when the rest agrees.
 - **Music, singing and effects** detected as speech can make a window fit
   elsewhere; isolated ones give *ambiguous*.
 - All localized errors evaluated are synthetic (moved by line index). Real

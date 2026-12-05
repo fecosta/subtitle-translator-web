@@ -90,6 +90,8 @@ def _shift_scene(start: float, end: float, ms: int) -> Callable[[list], list]:
     def change(events: list) -> list:
         n = len(events)
         moved = [e for i, e in enumerate(events) if start * n <= i < end * n]
+        if not moved:
+            return events
         for e in moved:
             e.start, e.end = max(0, e.start + ms), max(0, e.end + ms)
         a, b = min(e.start for e in moved), max(e.end for e in moved)
@@ -104,10 +106,15 @@ def _shift_scene(start: float, end: float, ms: int) -> Callable[[list], list]:
 
 
 def overlaps(data: bytes) -> int:
-    """Consecutive entries (by start) that overlap: a structural property of the copy."""
+    """Entries that start before an earlier entry (by start) has ended: a structural
+    property of the copy."""
     subs = pysubs2.SSAFile.from_string(_parse_entries(data)[0], format_="srt")
-    events = sorted(subs.events, key=lambda e: e.start)
-    return sum(1 for a, b in zip(events, events[1:], strict=False) if b.start < a.end)
+    count, shown_until = 0, None
+    for e in sorted(subs.events, key=lambda e: e.start):
+        if shown_until is not None and e.start < shown_until:
+            count += 1
+        shown_until = e.end if shown_until is None else max(shown_until, e.end)
+    return count
 
 
 def _drift(factor: float) -> Callable[[list], list]:

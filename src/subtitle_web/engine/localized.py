@@ -17,13 +17,18 @@ on held-out media (docs/research/hybrid-auto-sync-feasibility.md, method B):
 * **mismatch** – two consecutive (overlapping) windows disagree;
 * **ambiguous** – only isolated windows disagree (dense dialogue does this:
   a window's fit hardly changes with the offset there);
-* **insufficient** – fewer than half of the windows could be measured;
-* **consistent** – every measured window keeps its fit at the correction.
+* **insufficient** – fewer than half of the windows could be measured, or a
+  section has no measured window at all (no speech near it, or past the end
+  of the media);
+* **consistent** – every section has measured evidence and every measured
+  window keeps its fit at the correction.
 
-Precedence differs from the research rule in one place: two consecutive
+Two departures from the research rule, both conservative: two consecutive
 disagreeing windows are reported as a mismatch even when fewer than half of
-the windows could be measured (the research reported *insufficient* first).
-Measured disagreement is never hidden by missing evidence elsewhere.
+the windows could be measured (the research reported *insufficient* first),
+and a section without any measured window is *insufficient* rather than
+silently consistent (an unmeasured tail could hide an end cut). Measured
+disagreement is never hidden by missing evidence elsewhere.
 
 Silence alone is never a timing error: a window without speech near it has no
 above-median fit and is "not measured", never "disagrees".
@@ -119,22 +124,18 @@ def assess(raw: dict[str, Any] | None) -> dict[str, Any]:
     windows = list(raw.get("windows") or [])
     sections_raw = list(raw.get("sections") or [])
     flags = [disagrees(w) for w in windows]
-    in_run = [
-        f and ((i > 0 and flags[i - 1]) or (i + 1 < len(flags) and flags[i + 1]))
-        for i, f in enumerate(flags)
-    ]
+    in_run = [False] * len(flags)
+    start = 0
+    for i in range(len(flags) + 1):
+        if i == len(flags) or not flags[i]:
+            if i - start >= MIN_CONSECUTIVE:
+                in_run[start:i] = [True] * (i - start)
+            start = i + 1
     count = sum(1 for w in windows if measured(w))
-    if any(in_run):
-        status = "mismatch"
-    elif not windows or count < MIN_MEASURED_SHARE * len(windows):
-        status = "insufficient"
-    elif any(flags):
-        status = "ambiguous"
-    else:
-        status = "consistent"
 
     step = max(1, int(raw.get("step_entries") or 1))
     sections = []
+    unmeasured_sections = 0
     for number, sec in enumerate(sections_raw):
         first, last = int(sec["first"]), int(sec["last"])
         # A window covers a section when they share at least half a step of entries.
@@ -152,8 +153,12 @@ def assess(raw: dict[str, Any] | None) -> dict[str, Any]:
             state = "insufficient"
         else:
             state = "consistent"
+        if not any(measured(w) for w in cover):
+            unmeasured_sections += 1
+        # The deviation shown comes from the windows that decided the section's state.
+        decisive = in_run if state == "mismatch" else flags
         worst = min(
-            (windows[i] for i in covering if flags[i]),
+            (windows[i] for i in covering if decisive[i]),
             key=lambda w: float(w["retained"]),
             default=None,
         )
@@ -192,6 +197,20 @@ def assess(raw: dict[str, Any] | None) -> dict[str, Any]:
             }
         )
 
+    if any(in_run):
+        status = "mismatch"
+    elif (
+        not windows
+        or count < MIN_MEASURED_SHARE * len(windows)
+        or not sections
+        or unmeasured_sections
+    ):
+        status = "insufficient"
+    elif any(flags):
+        status = "ambiguous"
+    else:
+        status = "consistent"
+
     flagged = (
         [s for s in sections if s["status"] == status]
         if status in ("mismatch", "ambiguous")
@@ -209,6 +228,12 @@ def assess(raw: dict[str, Any] | None) -> dict[str, Any]:
             f"{len(flagged)} section(s) could not be confirmed: isolated parts fit other offsets "
             "almost as well, which dense dialogue often causes."
         )
+    elif status == "insufficient" and windows and count >= MIN_MEASURED_SHARE * len(windows):
+        summary = (
+            f"{unmeasured_sections} section(s) could not be checked: no detected speech near "
+            "them, or they lie past the end of the media. Missing evidence is not a "
+            "successful check."
+        )
     elif status == "insufficient":
         summary = (
             f"Only {count} of {len(windows)} parts of the subtitle could be checked on their own."
@@ -224,6 +249,7 @@ def assess(raw: dict[str, Any] | None) -> dict[str, Any]:
         "windows": len(windows),
         "measured": count,
         "disagreeing": sum(flags),
+        "unmeasured_sections": unmeasured_sections,
         "sections": sections,
         "seconds": raw.get("seconds"),
         "rule": {
@@ -254,6 +280,8 @@ def current(method: str | None, stored: dict[str, Any] | None) -> dict[str, Any]
         return _not_evaluated(
             "This analysis was made under an earlier localized-verification policy; analyze again"
         )
+    if stored.get("status") not in STATUSES:
+        return _not_evaluated("The localized verification record is not recognized; analyze again")
     return stored
 
 

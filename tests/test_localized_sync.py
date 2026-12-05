@@ -193,12 +193,46 @@ def test_sparse_speech_needs_review_and_is_never_verified() -> None:
     assert local_check.tier("audio", result) == local_check.INDIVIDUAL
 
 
-def test_dense_dialogue_is_never_called_consistent_on_flat_evidence() -> None:
-    """Back-to-back speech: a window fits many offsets almost equally (research: E1)."""
+def test_speech_heard_everywhere_is_insufficient_never_consistent() -> None:
+    """Degenerate flat evidence (speech detected everywhere): no window fits any offset
+    better than the others, so nothing is measured. Realistic dense dialogue is not
+    this; on real media it gave *ambiguous* (research: E1), which synthetic speech
+    does not reproduce."""
     spoken = dialogue(gap=(0.05, 0.2))
-    ref = np.ones_like(speech_of(spoken))  # the detector hears speech everywhere
+    ref = np.ones_like(speech_of(spoken))
     result = classify(ref, displayed(spoken))
-    assert result["status"] == "insufficient"  # no window fits any offset better than others
+    assert result["status"] == "insufficient"
+
+
+def test_an_unmeasured_tail_cannot_hide_an_end_cut() -> None:
+    """No speech detected in the last 40 %, and the last 15 % moved by 4 s: still more
+    than half of the windows are measured, but those sections were never checked."""
+    spoken = dialogue()
+    ref = speech_of(spoken)
+    ref[spoken[int(0.6 * len(spoken))][0] // 10 :] = 0
+    entries = shifted(displayed(spoken), 0.85, 1.0, 4000)
+    result = classify(ref, entries)
+    assert result["measured"] >= 0.5 * result["windows"]
+    assert result["status"] == "insufficient", result["summary"]
+    assert result["unmeasured_sections"] >= 1 and "could not be checked" in result["summary"]
+    assert local_check.tier("audio", result) == local_check.INDIVIDUAL
+    assert result["sections"][-1]["status"] == "insufficient"
+
+
+def test_entries_past_the_end_of_the_media_are_not_consistent() -> None:
+    """A subtitle for a longer cut: the media ends at 70 % of its entries."""
+    spoken = dialogue()
+    entries = displayed(spoken)
+    ref = speech_of(spoken)[: entries[int(0.7 * len(entries))][0] // 10]
+    result = classify(ref, entries)
+    assert result["status"] == "insufficient", result["summary"]
+    assert local_check.tier("audio", result) != local_check.ORDINARY
+
+
+def test_tiny_subtitles_have_no_windows_and_are_insufficient() -> None:
+    spoken = dialogue(4)
+    result = classify(speech_of(spoken), displayed(spoken))
+    assert result["windows"] == 0 and result["status"] == "insufficient"
 
 
 # ------------------------------------------------------ classification rules
@@ -251,6 +285,17 @@ def test_isolated_disagreement_is_ambiguous_and_consecutive_is_mismatch() -> Non
     assert result["status"] == "mismatch"
     # The sections the two windows cover are mismatches, with the measured deviation.
     assert [s["index"] for s in result["sections"] if s["status"] == "mismatch"] == [11, 12]
+    # A section's deviation comes from the consecutive run, not from a nearby isolated
+    # window that happens to keep less of its fit.
+    three = [*two]
+    three[23] = window(230, retained=0.0, best=-6.0)  # isolated; also covers section 12
+    result = local_check.assess(raw(three))
+    by_index = {s["index"]: s for s in result["sections"]}
+    assert by_index[12]["status"] == "mismatch" and by_index[12]["deviation_seconds"] > 0
+    runs = [window(i) for i in range(0, 390, 10)]
+    for i in (5, 6, 7):
+        runs[i] = window(i * 10, retained=0.1, best=4.0)
+    assert local_check.assess(raw(runs))["status"] == "mismatch"  # runs longer than two count
 
 
 def test_a_disagreement_needs_both_a_lost_fit_and_a_distant_best() -> None:
@@ -281,6 +326,11 @@ def test_not_evaluated_and_failed_assessments() -> None:
     assert local_check.assess({"version": 1, "windows": [], "sections": []})["status"] == (
         "insufficient"
     )
+    # A stored record the policy does not recognize fails closed.
+    ok = local_check.assess(raw([window(i) for i in range(0, 390, 10)]))
+    unknown = {**ok, "status": "verified"}
+    assert local_check.current("audio", unknown)["status"] == "not_evaluated"
+    assert local_check.tier("audio", unknown) == local_check.BLOCKED
 
 
 def test_policy_tiers_and_older_analyses() -> None:

@@ -1137,7 +1137,13 @@ class SyncService:
         accepted candidate has a tier; the localized result never makes any
         other outcome applicable.
         """
-        local = local_check.current(row["method"], result.get("localized"))
+        # Only an accepted alignment is judged by the current policy; any other outcome
+        # keeps whatever was stored (nothing, for analyses that failed or are running).
+        local = (
+            local_check.current(row["method"], result.get("localized"))
+            if row["outcome"] in ("candidate", "in_sync")
+            else result.get("localized")
+        )
         review: dict[str, Any] = {"tier": None, "reason": None, "acknowledgment": None}
         if row["outcome"] == "candidate":
             review["tier"] = local_check.tier(row["method"], result.get("localized"))
@@ -1413,8 +1419,8 @@ class SyncService:
             return "The analysis has expired; analyze the subtitle again"
         result = json.loads(row["result_json"] or "{}")
         local = local_check.current(row["method"], result.get("localized"))
-        if local is not None and local_check.TIERS.get(local["status"]) == local_check.BLOCKED:
-            return local_check.blocked_reason(local)
+        if local_check.tier(row["method"], result.get("localized")) == local_check.BLOCKED:
+            return local_check.blocked_reason(local or local_check.current("audio", None))
         return None
 
     def _candidate_blocker(self, row: dict[str, Any]) -> str | None:
