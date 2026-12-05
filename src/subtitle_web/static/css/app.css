@@ -983,3 +983,27 @@ dialog.modal[open] ~ dialog.modal[open]::backdrop { background: rgb(0 0 0 / 22%)
 .sync-reasons { margin: 0; padding-left: 1.1em; list-style: disc; }
 .sync-reasons li + li { margin-top: 3px; }
 [data-sync-results] td.sync-subject { min-width: 11rem; overflow-wrap: anywhere; }
+
+/* Localized consistency (Auto Sync v1.4.0): sections on the video timeline.
+   Colour is never the only cue: each result has its own pattern, a text legend and labels. */
+.text-muted { color: var(--muted); }
+.loc-panel { border-top: 1px solid var(--border); padding-top: 12px; }
+.loc-timeline { display: grid; gap: 4px; }
+.loc-track { position: relative; height: 28px; border-radius: var(--radius-xs); background: var(--neutral-soft);
+  border: 1px solid var(--border); overflow: hidden; }
+.loc-seg { position: absolute; top: 0; bottom: 0; left: var(--x, 0); width: var(--w, 0); min-width: 3px; padding: 0;
+  border: 0; border-right: 1px solid var(--surface); cursor: pointer; }
+.loc-seg:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; z-index: 1; }
+.loc-seg[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--text); z-index: 1; }
+.loc-consistent { background: var(--success); }
+.loc-mismatch { background: repeating-linear-gradient(135deg, var(--danger) 0 5px, var(--danger-soft) 5px 8px); }
+.loc-ambiguous { background: repeating-linear-gradient(90deg, var(--warning) 0 4px, var(--warning-soft) 4px 7px); }
+.loc-insufficient { background: repeating-linear-gradient(45deg, var(--neutral) 0 2px, var(--neutral-soft) 2px 7px); }
+.loc-not_evaluated { background: var(--neutral-soft); }
+.loc-gap { background: var(--neutral-soft); }
+.loc-axis { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
+.loc-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0; padding: 0; list-style: none; color: var(--text-2, var(--text)); }
+.loc-legend li { display: inline-flex; align-items: center; gap: 6px; }
+.loc-swatch { display: inline-block; width: 18px; height: 12px; border-radius: 2px; border: 1px solid var(--border-strong); }
+.loc-detail { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2, var(--bg)); }
+.loc-detail .kv { margin: 0; }

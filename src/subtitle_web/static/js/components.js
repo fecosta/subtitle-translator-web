@@ -723,7 +723,10 @@ function specialEntries(plan) {
   if (plan.kind === "sync_apply") {
     return simpleEntries(plan, (e) => e.status === "READY"
       ? html`<strong>${fmtOffset(e.offset_ms)}</strong>${e.scale && Math.abs(e.scale - 1) > 1e-12 ? html` · ${e.scale_label}` : ""}
-        <div class="muted">Reference: ${e.reference_label || "—"}</div><div>→ <code>${e.output_name}</code> (replaced after a verified backup)</div>`
+        <div class="muted">Reference: ${e.reference_label || "—"}</div>
+        ${e.localized ? html`<div class="muted">Localized consistency: ${{ consistent: "consistent", ambiguous: "ambiguous (individual review)",
+          insufficient: "insufficient evidence (individual review)" }[e.localized] || e.localized}</div>` : ""}
+        <div>→ <code>${e.output_name}</code> (replaced after a verified backup)</div>`
       : e.reason, { cards: true });
   }
   return null;
@@ -902,7 +905,14 @@ function acknowledgment(plan) {
       the library changes. No OpenAI requests and no OpenSubtitles allowance.</span></label>`;
   }
   if (plan.kind === "sync_apply") {
-    return html`<label class="check"><input type="checkbox" name="ack" required>
+    const review = plan.review;
+    return html`${review ? html`<div class="callout callout-warning" data-review-required>${icon("alert")}<div>
+        <strong>Individual review: ${review.label.toLowerCase()}.</strong> ${review.summary}
+        <div class="small">Play the video with the synchronized copy, especially the sections marked in the result, before or
+        after replacing. The backup below allows restoring the current file.</div></div></div>
+      <label class="check override-ack" data-review-ack><input type="checkbox" name="review_ack" required>
+        <span><strong>I reviewed this result individually.</strong> ${review.statement}</span></label>` : ""}
+      <label class="check"><input type="checkbox" name="ack" required>
       <span>Replace <strong>${fmtInt(t.apply)}</strong> subtitle file(s) with the reviewed synchronized version(s).
       Each current file is backed up to application storage and verified first, and is checked again right before it is
       replaced; it can be restored from its history. No OpenAI requests are made.</span></label>`;
@@ -966,6 +976,7 @@ export function confirmPlan(plan, { onStarted } = {}) {
         const result = await api.post("/api/jobs", {
           plan_id: plan.id, plan_hash: plan.plan_hash, confirm: true, idempotency_key: idempotencyKey,
           override_confirmed: Boolean(override && form.elements.override_ack?.checked),
+          review_acknowledged: Boolean(plan.review && form.elements.review_ack?.checked),
         });
         modal.close();
         toast(result.created ? `Job #${result.job.id} started` : `Job #${result.job.id} was already started`, "success");
