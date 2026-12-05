@@ -414,6 +414,163 @@ def sections(
     return found
 
 
+# Localized consistency (v1.4.0): the method of the hybrid-sync research
+# (docs/research/hybrid-auto-sync-feasibility.md, method B), unchanged.
+LOCAL_SEARCH = 800  # each window is searched over +-8 s (10 ms samples)
+LOCAL_ENTRY_SHARE = 0.05  # windows of 5 % of the entries, overlapping by half
+LOCAL_MIN_ENTRIES = 8  # ... and never fewer entries than this
+LOCAL_NEAR = 30  # "at the correction": within +-0.3 s
+LOCAL_MIN_SUBTITLE = 300  # a window needs 3 s of subtitle time to be measured
+LOCAL_MIN_COVER = 0.5  # ... and half of its subtitle time inside the media at most shifts
+
+
+def corrected_entries(path: Path, offset_ms: int, scale: float) -> list[tuple[int, int]]:
+    """``(start, end)`` in ms of every entry after the correction, as the candidate has them.
+
+    The same arithmetic as the application's ``transform_srt`` (half-up
+    rounding, starts clamped at zero), so the windows are measured on the
+    timeline of the synchronized copy, i.e. on the media's own timeline.
+    """
+    import pysubs2
+
+    from .timing import map_time
+
+    subs = pysubs2.SSAFile.from_string(path.read_text(encoding="utf-8"), format_="srt")
+    out = [
+        (max(0, map_time(e.start, scale, offset_ms)), map_time(e.end, scale, offset_ms))
+        for e in subs.events
+    ]
+    return sorted(out)
+
+
+def _window_fit(ref: Any, entries: list[tuple[int, int]], a: int, b: int) -> dict[str, Any] | None:
+    """Fit of the entries starting in samples ``[a, b)`` at every shift within ``LOCAL_SEARCH``.
+
+    ``fit(d)`` is the share of the window's subtitle time that falls on
+    detected speech when the window moves by ``d`` samples (positive: later),
+    counting only subtitle time that stays inside the media. Reports the best
+    fit, the median fit over all shifts (what unrelated offsets give), the
+    shift of the best fit (of equally good ones, the nearest to the
+    correction), ``retained`` (the share of the best above-median fit reached
+    within ``LOCAL_NEAR`` of the correction) and the right end of the plateau
+    around the best fit.
+    """
+    import numpy as np
+
+    sel = [e for e in entries if a <= e[0] // 10 < b]
+    if not sel:
+        return None
+    d = LOCAL_SEARCH
+    lo = max(0, min(e[0] for e in sel) // 10 - d - 1)
+    hi = min(len(ref), max(e[1] for e in sel) // 10 + d + 1)
+    if hi - lo <= 2 * d:
+        return None
+    sub = np.zeros(hi - lo)
+    for s, t in sel:
+        sub[max(0, s // 10 - lo) : max(0, min(hi, t // 10) - lo)] = 1
+    r = ref[lo:hi]
+    known = np.ones(hi - lo)
+    shifts = np.arange(-d, d + 1)
+    size = 1 << int(np.ceil(np.log2(2 * len(sub) + 1)))
+    sf = np.conj(np.fft.rfft(sub, size))
+    hits = np.rint(np.fft.irfft(np.fft.rfft(r, size) * sf, size)[shifts % size])
+    cover = np.rint(np.fft.irfft(np.fft.rfft(known, size) * sf, size)[shifts % size])
+    total = float(sub.sum())
+    base_info = {
+        "lines": len(sel),
+        "subtitle_seconds": round(total / 100, 1),
+        "speech_seconds": round(float(r[sub > 0].sum()) / 100, 1),
+    }
+    ok = cover >= LOCAL_MIN_COVER * total
+    if ok.sum() < len(shifts) * 0.5 or total < LOCAL_MIN_SUBTITLE:
+        return {**base_info, "usable": False}
+    f = np.where(ok, hits / np.maximum(cover, 1), np.nan)
+    top = float(np.nanmax(f))
+    base = float(np.nanmedian(f))
+    ties = np.flatnonzero(f >= top - 1e-9)
+    best = int(shifts[ties[np.argmin(np.abs(shifts[ties]))]])
+    near = float(np.nanmax(f[np.abs(shifts) <= LOCAL_NEAR]))
+    at = f[d]
+    edge = None
+    if top > base:
+        good = np.nan_to_num(f, nan=-1) >= base + EDGE_SHARE * (top - base)
+        i = int(np.flatnonzero(shifts == best)[0])
+        while i + 1 < len(shifts) and good[i + 1]:
+            i += 1
+        edge = int(shifts[i])
+    return {
+        **base_info,
+        "usable": True,
+        "fit_at_correction": None if np.isnan(at) else round(float(at), 3),
+        "top": round(top, 3),
+        "base": round(base, 3),
+        "best_s": best / 100,
+        "edge_s": None if edge is None else edge / 100,
+        "retained": round((near - base) / (top - base), 3) if top > base else None,
+    }
+
+
+def localized(reference: Any, entries: list[tuple[int, int]]) -> dict[str, Any]:
+    """Each run of 5 % of the corrected entries aligned on its own against the detected speech.
+
+    Windows hold ``max(8, 5 %)`` consecutive entries and overlap by half. Each
+    records its entries (``first``, ``last``, 0-based), its span on the media
+    timeline (``start_ms``, ``end_ms``, from the corrected entries) and its
+    fit (``_window_fit``). The classification is the application's
+    (``engine/localized.py``). It reuses the speech already detected.
+    """
+    import numpy as np
+
+    started = time.monotonic()
+    ref = (np.asarray(reference, dtype=float) >= 0.5).astype(float)
+    n = len(entries)
+    size = max(LOCAL_MIN_ENTRIES, int(LOCAL_ENTRY_SHARE * n))
+    step = max(1, size // 2)
+    windows = []
+    for i in range(0, max(0, n - size // 2), step):
+        part = entries[i : i + size]
+        if not part:
+            break
+        fit = _window_fit(ref, entries, part[0][0] // 10, part[-1][0] // 10 + 1)
+        windows.append(
+            {
+                "first": i,
+                "last": i + len(part) - 1,
+                "start_ms": int(part[0][0]),
+                "end_ms": int(max(e[1] for e in part)),
+                **(fit or {"usable": False}),
+            }
+        )
+    # Sections shown to people: consecutive runs of two steps (about 5 % of the
+    # entries each), with their span on the media timeline.
+    sections = []
+    for i in range(0, n, 2 * step):
+        part = entries[i : i + 2 * step]
+        if sections and len(part) < step:  # a short tail joins the previous section
+            sections[-1].update(
+                last=n - 1, end_ms=max(sections[-1]["end_ms"], *(int(e[1]) for e in part))
+            )
+            break
+        sections.append(
+            {
+                "first": i,
+                "last": i + len(part) - 1,
+                "start_ms": int(part[0][0]),
+                "end_ms": int(max(e[1] for e in part)),
+            }
+        )
+    return {
+        "version": 1,
+        "entries": n,
+        "window_entries": size,
+        "step_entries": step,
+        "sections": sections,
+        "search_seconds": LOCAL_SEARCH / 100,
+        "windows": windows,
+        "seconds": round(time.monotonic() - started, 3),
+    }
+
+
 def evidence(
     reference: Any,
     target_scaled: Any,
@@ -560,6 +717,15 @@ def analyze(request: dict[str, Any]) -> dict[str, Any]:
         audio=mode == "audio",
         section_window=round(float(request.get("section_window_seconds", 0.3)) * SAMPLE_RATE),
     )
+    if mode == "audio":
+        # Never fails the analysis: without it the result is "not evaluated".
+        try:
+            proof["localized"] = localized(
+                reference_speech,
+                corrected_entries(target, round(float(offset) * 1000), float(scale)),
+            )
+        except Exception as exc:  # noqa: BLE001 - reported, never raised
+            proof["localized"] = {"version": 1, "error": f"{type(exc).__name__}: {exc}"[:300]}
     return {
         "protocol": PROTOCOL_VERSION,
         "engine": "ffsubsync",
