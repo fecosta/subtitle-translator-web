@@ -16,7 +16,13 @@ import pytest
 from subtitle_web.engine import autosync as engine
 from subtitle_web.engine.timing import transform_srt
 
-from .sync_fixtures import make_video, srt_bytes, unrelated_entries
+from .sync_fixtures import (
+    make_sparse_video,
+    make_video,
+    sparse_entries,
+    srt_bytes,
+    unrelated_entries,
+)
 
 pytestmark = pytest.mark.ffmpeg
 
@@ -92,11 +98,24 @@ def test_sources_list_audio_and_references(api: Any, movie: Path) -> None:
     assert str(movie) not in json.dumps(sources)  # never an absolute path
 
 
-def test_analyze_review_download_apply_and_restore(api: Any, movie: Path) -> None:
+def test_analyze_review_download_apply_and_restore(
+    api: Any, movie: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     target = movie / TARGET
     original = target.read_bytes()
     iid = item_id(api)
+    requests: list[dict[str, Any]] = []
+    real = engine.run_engine
+
+    def recorded(request: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        requests.append(dict(request))
+        return real(request, **kwargs)
+
+    monkeypatch.setattr(engine, "run_engine", recorded)
     analysis = analyze(api, iid, AUDIO)
+    monkeypatch.setattr(engine, "run_engine", real)
+    # The sections are measured with the tolerance they are judged on.
+    assert requests[0]["section_window_seconds"] == engine.SECTION_TOLERANCE_MS / 1000
     assert analysis["outcome"] == "candidate", analysis
     assert analysis["applicable"] and analysis["has_candidate"]
     assert analysis["scale"] == pytest.approx(25 / 23.976)
@@ -105,6 +124,14 @@ def test_analyze_review_download_apply_and_restore(api: Any, movie: Path) -> Non
     assert analysis["method_label"] == "Video audio" and "Audio 1" in analysis["reference"]["label"]
     assert set(analysis["displacement_ms"]) == {"beginning", "middle", "end"}
     assert len(analysis["samples"]) >= 3 and analysis["agreement"] > 0.7
+    # v1.3.1: the audio method reports its three sections and the rule they are judged on.
+    sections = analysis["evidence"]["sections"]
+    assert [s["section"] for s in sections] == ["beginning", "middle", "end"]
+    assert all(s["retained"] >= analysis["min_section_retained"] for s in sections)
+    assert analysis["section_tolerance_ms"] == engine.SECTION_TOLERANCE_MS
+    spread = engine.edge_spread(sections)
+    assert spread is not None and spread[0] * 1000 <= analysis["max_edge_spread_ms"]
+    assert analysis["evidence"]["overlap_seconds"] > 0
     assert analysis["current"] == {"changed": False}
     # Analysis is read-only: no library change, no backup.
     assert target.read_bytes() == original
@@ -156,6 +183,9 @@ def test_reference_subtitle_method(api: Any, movie: Path) -> None:
     assert analysis["outcome"] == "candidate", analysis
     assert analysis["offset_ms"] == -3200 and analysis["method"] == "subtitle"
     assert analysis["reference"]["filename"] == REFERENCE
+    # The reference-subtitle method keeps its v1.3.0 evidence and rules.
+    assert "sections" not in analysis["evidence"]
+    assert "overlap_seconds" not in analysis["evidence"]
 
 
 def test_embedded_reference_method(api: Any, media: Path, real_probe: None) -> None:
@@ -572,6 +602,74 @@ def test_batch_analysis_review_and_apply(api: Any, media: Path, clip_video: Path
     entries = {e["label"].split("/")[0]: e for e in response.json()["entries"]}
     assert entries["Beta"]["status"] == "ANALYZE"
     assert entries["Alpha"]["status"] == "REVIEW"  # no reference subtitle
+
+
+def test_batch_offers_only_confirmed_audio_corrections(
+    api: Any, media: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Real-media-like batch (v1.3.1): sparse speech, display tails; only sound results apply."""
+    video = make_sparse_video(tmp_path_factory.mktemp("sparse") / "sparse.mkv")
+    entries = sparse_entries()
+    cut = entries[2 * len(entries) // 3][0]
+    subtitles = {
+        "Late": srt_bytes(entries, offset=-2.5),
+        "Synced": srt_bytes(entries),
+        "Recut": srt_bytes([(s + 4, e + 4, t) if s >= cut else (s, e, t) for s, e, t in entries]),
+        "Other": srt_bytes(
+            [(s + 1, e + 1, t) for s, e, t in unrelated_entries(seed=5)]
+            + [(s + 200, e + 200, t) for s, e, t in unrelated_entries(seed=6)]
+        ),
+    }
+    for name, data in subtitles.items():
+        folder = media / "movies" / name
+        folder.mkdir(parents=True)
+        os.link(video, folder / f"{name}.mkv")
+        (folder / f"{name}.pt-BR.srt").write_bytes(data)
+    api.scan("library")
+    items = api.get("/api/library/items", params={"library": "movies"}).json()["items"]
+    response = api.post(
+        "/api/plans/sync-analysis",
+        json={
+            "library": "movies",
+            "item_ids": [i["id"] for i in items],
+            "language": "pt-BR",
+            "method": "audio",
+        },
+    )
+    assert response.status_code == 201, response.text
+    job = api.confirm(response.json()).json()["job"]
+    api.run_jobs()
+    review = api.get(f"/api/sync/jobs/{job['id']}/analyses").json()
+    found = {a["filename"].split(".")[0]: a for a in review["analyses"]}
+    assert {name: a["outcome"] for name, a in found.items()} == {
+        "Late": "candidate",
+        "Synced": "in_sync",
+        "Recut": "ambiguous",
+        "Other": "low_quality",
+    }
+    assert [name for name, a in found.items() if a["applicable"]] == ["Late"]
+    assert abs(found["Late"]["offset_ms"] + 2500) <= 250
+    for name in ("Recut", "Other"):
+        assert found[name]["reasons"] and not found[name]["has_candidate"]
+        assert (
+            api.get(f"/api/sync/analyses/{found[name]['analysis_id']}/download").status_code == 409
+        )
+
+    # Selecting everything still applies only the candidate, and only after confirmation.
+    plan, _ = apply(api, *(a["analysis_id"] for a in found.values()))
+    assert plan["totals"] == {"apply": 1, "skipped": 3}
+    unconfirmed = api.post(
+        "/api/jobs",
+        json={
+            "plan_id": plan["id"],
+            "plan_hash": plan["plan_hash"],
+            "confirm": False,
+            "idempotency_key": os.urandom(8).hex(),
+        },
+    )
+    assert unconfirmed.status_code == 422
+    for name, data in subtitles.items():
+        assert (media / "movies" / name / f"{name}.pt-BR.srt").read_bytes() == data
 
 
 def test_batch_audio_needs_a_choice_for_several_dialogue_tracks(api: Any, media: Path) -> None:

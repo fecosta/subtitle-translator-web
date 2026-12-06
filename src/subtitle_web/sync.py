@@ -767,6 +767,7 @@ class SyncService:
                 "max_file_mb": self.settings.max_temp_file_mb,
                 "nice": self.settings.nice,
                 "min_reference_seconds": engine.MIN_REFERENCE_SECONDS,
+                "section_window_seconds": engine.SECTION_TOLERANCE_MS / 1000,
             }
             media_info: dict[str, Any] | None = None
 
@@ -1089,6 +1090,9 @@ class SyncService:
             "warnings": result.get("warnings") or [],
             "displacement_ms": result.get("displacement_ms") or {},
             "agreement": result.get("agreement"),
+            "section_tolerance_ms": engine.SECTION_TOLERANCE_MS,
+            "min_section_retained": engine.MIN_SECTION_RETAINED,
+            "max_edge_spread_ms": engine.MAX_EDGE_SPREAD_MS,
             "samples": result.get("samples") or [],
             "timing": result.get("timing") or {},
             "media": result.get("media") or {},

@@ -68,9 +68,48 @@ export function syncSamplesTable(analysis) {
     })}</tbody></table></div>`;
 }
 
+/** Audio analyses since v1.3.1 are judged on the speech under the subtitles and on sections (docs/auto-sync.md). */
+const sectionAudio = (a) => a.method === "audio" && a.evidence?.overlap_seconds !== undefined && a.evidence?.overlap_seconds !== null;
+
+/** How each third of the subtitle, aligned on its own, relates to the correction and to the others. */
+function sectionChecks(a) {
+  const parts = a.evidence?.sections || [];
+  const edges = parts.map((s) => s.edge_offset_seconds);
+  const measured = edges.length > 1 && edges.every((e) => e !== null && e !== undefined);
+  const sorted = measured ? [...edges].sort((x, y) => x - y) : [];
+  const spread = measured ? sorted[sorted.length - 1] - sorted[0] : 0;
+  const median = measured ? sorted[Math.floor(sorted.length / 2)] : 0;
+  const middle = measured ? parts[edges.indexOf(median)].section : "";
+  const apart = measured && spread * 1000 > a.max_edge_spread_ms;
+  const farthest = apart ? Math.max(...edges.map((e) => Math.abs(e - median))) : 0;
+  return parts.map((s) => {
+    const delta = Math.round(s.best_offset_seconds * 1000) - a.offset_ms;
+    const kept = s.retained !== null && s.retained !== undefined && s.retained >= a.min_section_retained;
+    const lag = measured ? s.edge_offset_seconds - median : 0;
+    const outlier = apart && lag !== 0 && Math.abs(lag) === farthest;
+    const text = s.retained === null || s.retained === undefined
+      ? (s.speech_seconds_at_best ? "fits no offset better than unrelated ones" : "no speech detected under it")
+      : !kept ? `fits better ${(Math.abs(delta) / 1000).toFixed(2)} s ${delta > 0 ? "later" : "earlier"}`
+        : outlier ? `lines up ${Math.abs(lag).toFixed(2)} s ${lag > 0 ? "later" : "earlier"} than the ${middle}`
+          : "agrees";
+    return { section: s.section, agrees: kept && !outlier, text };
+  });
+}
+
+function sectionSummary(a) {
+  const checks = sectionChecks(a);
+  if (!checks.length) return ["Not measured", false];
+  const off = checks.filter((c) => !c.agrees);
+  if (!off.length) return ["All three agree", true];
+  const name = off[0].section[0].toUpperCase() + off[0].section.slice(1);
+  return [`${name} ${off[0].text}`, false];
+}
+
 function evidenceDetails(a) {
   const ev = a.evidence || {};
   const audio = a.method === "audio";
+  const sectioned = sectionAudio(a);
+  const shorter = Math.min(ev.subtitle_seconds_in_range ?? 0, ev.reference_speech_seconds ?? 0);
   return html`<details class="refine" data-sync-evidence><summary>Evidence details</summary>
     <dl class="kv small">
       <dt>Method</dt><dd>${a.method_label}${audio ? " · WebRTC voice activity detection" : ""}</dd>
@@ -79,9 +118,21 @@ function evidenceDetails(a) {
       <dt>${audio ? "Speech detected" : "Reference subtitle time"}</dt><dd>${ev.reference_speech_seconds ?? "—"} s of ${ev.reference_seconds ?? "—"} s
         (${pct(ev.reference_speech_fraction)})</dd>
       <dt>Subtitle display time</dt><dd>${ev.subtitle_seconds ?? "—"} s</dd>
-      <dt>Overlap before → after</dt><dd>${pct(ev.overlap_before)} → ${pct(ev.overlap_after)}</dd>
-      <dt>Chance-corrected agreement</dt><dd>${a.agreement ?? "—"} <span class="muted">(0 = what unrelated timing overlaps by chance, 1 = complete; at least 0.4 required)</span></dd>
-      <dt>Peak margin</dt><dd>${ev.peak_margin ?? "—"} <span class="muted">(best alignment against the best one more than 2 s away; at least 2 required)</span></dd>
+      ${sectioned ? html`<dt>Speech under the subtitles</dt><dd>${ev.overlap_seconds_before} s → ${ev.overlap_seconds} s
+          <span class="muted">(before → after; after = ${pct(shorter ? ev.overlap_seconds / shorter : null)} of the shorter of detected speech and subtitle time; at least 50% required)</span></dd>
+        <dt>Agreement</dt><dd data-sync-agreement>${a.agreement ?? "—"} <span class="muted">(measured against the largest overlap the detected speech allows;
+          0 = what unrelated timing overlaps by chance, 1 = complete; at least 0.4 required)</span></dd>
+        <dt>Beginning · middle · end</dt><dd data-sync-sections>${sectionChecks(a).map((c, i) => html`${i ? " · " : ""}${c.section} ${c.text}`)}
+          <span class="muted">(each third of the subtitle aligned on its own: within ${(a.section_tolerance_ms / 1000).toFixed(1)} s of the
+          correction it must keep ${Math.round(a.min_section_retained * 100)}% of its best fit, so no other offset fits it clearly better, and the
+          three must line up with the start of the speech within ${(a.max_edge_spread_ms / 1000).toFixed(1)} s of each other)</span></dd>
+        <dt>Subtitle time on detected speech</dt><dd>${pct(ev.overlap_before)} → ${pct(ev.overlap_after)}
+          <span class="muted">(limited by how much of the dialogue the detector recognizes; not used for the decision)</span></dd>
+        <dt>Peak margin</dt><dd>${ev.peak_margin ?? "—"} <span class="muted">(best alignment against the best one more than 2 s away; shown for
+          information: subtitles that stay on screen after the speech flatten the peak, so the sections are checked instead)</span></dd>`
+      : html`<dt>Overlap before → after</dt><dd>${pct(ev.overlap_before)} → ${pct(ev.overlap_after)}</dd>
+        <dt>Chance-corrected agreement</dt><dd>${a.agreement ?? "—"} <span class="muted">(0 = what unrelated timing overlaps by chance, 1 = complete; at least 0.4 required)</span></dd>
+        <dt>Peak margin</dt><dd>${ev.peak_margin ?? "—"} <span class="muted">(best alignment against the best one more than 2 s away; at least 2 required)</span></dd>`}
       <dt>Raw FFsubsync score</dt><dd class="nums">${a.score !== null && a.score !== undefined ? fmtInt(Math.round(a.score)) : "—"}
         <span class="muted">(correlation sum of 10 ms samples; not a probability or a confidence)</span></dd>
       <dt>Runner-up / median score</dt><dd class="nums">${ev.runner_up_score !== null && ev.runner_up_score !== undefined ? fmtInt(Math.round(ev.runner_up_score)) : "—"} /
@@ -121,9 +172,13 @@ export function syncResult(a) {
           <small>${weak ? "best alignment found; not recommended"
             : a.offset_ms > 0 ? "subtitles later (delay)" : a.offset_ms < 0 ? "subtitles earlier (advance)" : "no shift"}</small></div>
         <div class="stat"><span>Speed</span><strong data-stat="scale">${speed}</strong><small>${speedNote}</small></div>
-        <div class="stat"><span>${a.method === "audio" ? "Overlap with speech" : "Overlap with reference"}</span>
-          <strong>${pct(ev.overlap_before)} → ${pct(ev.overlap_after)}</strong><small>of subtitle time, before → after</small></div>
-        <div class="stat"><span>Peak margin</span><strong>${ev.peak_margin ?? "—"}</strong><small>best vs. next-best alignment</small></div>
+        ${sectionAudio(a) ? html`<div class="stat"><span>Agreement</span><strong data-stat="agreement">${a.agreement ?? "—"}</strong>
+            <small>with detected speech; 0 = chance, 1 = complete</small></div>
+          <div class="stat"><span>Beginning · middle · end</span><strong data-stat="sections">${sectionSummary(a)[0]}</strong>
+            <small>each third aligned on its own</small></div>`
+        : html`<div class="stat"><span>${a.method === "audio" ? "Overlap with speech" : "Overlap with reference"}</span>
+            <strong>${pct(ev.overlap_before)} → ${pct(ev.overlap_after)}</strong><small>of subtitle time, before → after</small></div>
+          <div class="stat"><span>Peak margin</span><strong>${ev.peak_margin ?? "—"}</strong><small>best vs. next-best alignment</small></div>`}
         <div class="stat"><span>Raw score</span><strong class="nums">${a.score !== null && a.score !== undefined ? fmtInt(Math.round(a.score)) : "—"}</strong>
           <small>FFsubsync; not a probability</small></div></div>` : ""}
     ${measured && Object.keys(d).length ? html`<p class="small" data-sync-displacement>
@@ -134,7 +189,10 @@ export function syncResult(a) {
       ? html`<div><div class="section-head"><h3>${weak ? "Preview of the rejected alignment" : "Preview"}</h3><span class="preview-note">${icon("eye", { size: 14 })}
           Read-only: the library file is unchanged</span></div>${syncSamplesTable(a)}
           <p class="muted xsmall">Computed timestamps for representative entries. A preview does not prove the subtitles match the
-          dialogue: play the video with the downloaded or applied copy to confirm.</p></div>` : ""}
+          dialogue: play the video with the downloaded or applied copy to confirm.</p>
+          ${a.outcome === "candidate" || a.outcome === "in_sync" ? html`<p class="muted xsmall" data-sync-local-note>One correction
+          applies to the whole subtitle. A part that needs a different one, such as the last minutes of a different cut, can pass
+          this check: in playback, check the beginning, middle, end and the last minutes.</p>` : ""}</div>` : ""}
     ${measured ? evidenceDetails(a) : ""}
   </div>`;
 }
@@ -494,7 +552,9 @@ export async function mountSyncReview(container, job, { onStarted } = {}) {
         <td class="top wrap" data-label="Result">${outcomeBadge(a)}${a.status === "applied" ? badge("Applied", "success") : ""}
           ${a.expired ? badge("Expired", "warning") : ""}
           ${a.outcome !== "candidate" && (a.reasons?.[0] || a.message) ? html`<div class="cell-sub">${a.reasons?.[0] || a.message}</div>` : ""}
-          ${a.evidence?.overlap_after !== undefined ? html`<div class="cell-sub">Overlap ${pct(a.evidence.overlap_before)} → ${pct(a.evidence.overlap_after)}</div>` : ""}</td>
+          ${sectionAudio(a) && a.offset_ms !== null && a.offset_ms !== undefined
+            ? html`<div class="cell-sub">Agreement ${a.agreement ?? "—"} · sections: ${sectionSummary(a)[0].toLowerCase()}</div>`
+            : a.evidence?.overlap_after !== undefined ? html`<div class="cell-sub">Overlap ${pct(a.evidence.overlap_before)} → ${pct(a.evidence.overlap_after)}</div>` : ""}</td>
         <td class="top nowrap ${a.applicable ? "" : "muted"}" data-label="Correction">${a.offset_ms !== null && a.offset_ms !== undefined
           ? html`<div class="${a.applicable ? "strong" : ""} nums">${fmtOffset(a.offset_ms)}</div>
             <div class="cell-sub">${a.scale && Math.abs(a.scale - 1) > 1e-12 ? `speed ${speedText(a)[0]}` : "no speed change"}</div>` : "—"}</td>

@@ -49,6 +49,10 @@ FRAME_RATE = 48000  # FFsubsync's DEFAULT_FRAME_RATE (Hz) for audio extraction
 WINDOWS_PER_CHUNK = 10000  # 100 s of audio per read (FFsubsync's buffer size)
 # Alignment candidates closer than this to the best one belong to the same peak.
 RUNNER_UP_EXCLUSION_SECONDS = 2.0
+# Audio method: the subtitle is also aligned in three parts of equal display time.
+SECTIONS = ("beginning", "middle", "end")
+# A section's edge: the latest offset keeping this share of its best above-baseline fit.
+EDGE_SHARE = 0.9
 MAX_REFERENCE_SUBTITLE_BYTES = 20 * 1024 * 1024
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 
@@ -328,10 +332,105 @@ def correlation(reference: Any, subtitle: Any) -> tuple[Any, Any]:
     return offsets, convolve
 
 
+def sections(
+    reference: Any, target_scaled: Any, offset_samples: int, max_offset: int, window: int
+) -> list[dict[str, Any]]:
+    """Each third of the subtitle aligned on its own against the detected speech.
+
+    The subtitle's display time is split into three equal shares (beginning,
+    middle, end). For each one this measures, over the same search window as
+    the whole analysis, how much detected speech falls under that section's
+    entries at every offset, and reports:
+
+    * ``speech_seconds`` at the proposed correction and ``baseline_seconds``,
+      the median over all offsets: what the section overlaps at unrelated
+      offsets, measured where its own entries fall (dense music or effects
+      raise it);
+    * ``best_offset_seconds`` and ``speech_seconds_at_best``: the offset that
+      fits the section best (of equally good ones, the nearest to the
+      correction), and ``near_speech_seconds``, the best within ``window``
+      samples of the correction;
+    * ``retained``: the share of the section's best above-baseline fit that is
+      reached within ``window`` of the correction. Subtitles stay on screen
+      after the speech ends, so a section's best fit is a plateau up to a
+      second wide; ``retained`` stays near 1 on such a plateau and drops when
+      another offset fits the section clearly better (a cut, an edit, drift);
+    * ``edge_offset_seconds``: the latest offset that keeps ``EDGE_SHARE`` of
+      that fit, where the section's subtitles start losing the beginning of
+      the speech. On a plateau it marks where the speech starts, so the edges
+      of the three sections show whether they need the same correction even
+      when each plateau contains the proposed one.
+
+    It reuses the speech already detected: nothing is decoded again.
+    """
+    import math
+
+    import numpy as np
+    from ffsubsync.constants import SAMPLE_RATE
+
+    ref = (np.asarray(reference, dtype=float) >= 0.5).astype(float)
+    sub = np.asarray(target_scaled, dtype=float) >= 0.5
+    on = np.nonzero(sub)[0]
+    if len(ref) == 0 or len(on) < len(SECTIONS):
+        return []
+    # Long enough that no shift within +-max_offset wraps around the circular correlation.
+    size = 1 << math.ceil(math.log2(max(len(sub), len(ref)) + max_offset + 1))
+    ref_ft = np.fft.rfft(ref, size)
+    shifts = np.arange(-max_offset, max_offset + 1)
+    near = np.abs(shifts - offset_samples) <= window
+    found = []
+    for name, part in zip(SECTIONS, np.array_split(on, len(SECTIONS)), strict=True):
+        mask = np.zeros(len(sub))
+        mask[part] = 1.0
+        # hits[k]: speech samples under the section when it moves by shifts[k] samples
+        hits = np.rint(np.fft.irfft(ref_ft * np.conj(np.fft.rfft(mask, size)), size)[shifts % size])
+        top = float(hits.max())
+        ties = np.flatnonzero(hits == top)
+        best = int(ties[np.argmin(np.abs(shifts[ties] - offset_samples))])
+        baseline = float(np.median(hits))
+        close = float(hits[near].max())
+        at = offset_samples + max_offset
+        above = top > baseline
+        edge = (
+            int(shifts[np.flatnonzero(hits >= baseline + EDGE_SHARE * (top - baseline)).max()])
+            if above
+            else None
+        )
+        found.append(
+            {
+                "section": name,
+                "subtitle_seconds": round(len(part) / SAMPLE_RATE, 2),
+                "speech_seconds": round(float(hits[at]) / SAMPLE_RATE, 2)
+                if 0 <= at < len(hits)
+                else None,
+                "baseline_seconds": round(baseline / SAMPLE_RATE, 2),
+                "best_offset_seconds": round(int(shifts[best]) / SAMPLE_RATE, 2),
+                "speech_seconds_at_best": round(top / SAMPLE_RATE, 2),
+                "near_speech_seconds": round(close / SAMPLE_RATE, 2),
+                "retained": round((close - baseline) / (top - baseline), 4) if above else None,
+                "edge_offset_seconds": None if edge is None else round(edge / SAMPLE_RATE, 2),
+            }
+        )
+    return found
+
+
 def evidence(
-    reference: Any, target_scaled: Any, target_original: Any, offset_samples: int, max_offset: int
+    reference: Any,
+    target_scaled: Any,
+    target_original: Any,
+    offset_samples: int,
+    max_offset: int,
+    *,
+    audio: bool = False,
+    section_window: int = 30,
 ) -> dict[str, Any]:
-    """Measured alignment evidence. None of these values is a probability."""
+    """Measured alignment evidence. None of these values is a probability.
+
+    ``audio`` adds what the audio method is judged on (docs/auto-sync.md,
+    "Quality assessment"): the overlap in seconds, so that agreement can be
+    measured against the largest overlap the detected speech allows, and the
+    beginning, middle and end aligned separately (``sections``).
+    """
     import numpy as np
     from ffsubsync.constants import SAMPLE_RATE
 
@@ -350,17 +449,30 @@ def evidence(
     if runner_up is not None and best > median:
         margin = (best - median) / max(runner_up - median, 1e-9)
 
-    def overlap(mask: Any, shift: int) -> tuple[float | None, float]:
+    def overlap(mask: Any, shift: int) -> tuple[float | None, float, int, int]:
+        """(share of subtitle time on the reference, subtitle seconds, samples in range, hits)."""
         sub = np.asarray(mask, dtype=float) >= 0.5
         positions = np.nonzero(sub)[0] + shift
         on = len(positions)
         if on == 0:
-            return None, 0.0
+            return None, 0.0, 0, 0
         inside = positions[(positions >= 0) & (positions < len(ref))]
-        return float(ref[inside].sum()) / on, on / SAMPLE_RATE
+        hits = int(ref[inside].sum())
+        return hits / on, on / SAMPLE_RATE, len(inside), hits
 
-    after, subtitle_seconds = overlap(target_scaled, offset_samples)
-    before, _ = overlap(target_original, 0)
+    after, subtitle_seconds, in_range, hits_after = overlap(target_scaled, offset_samples)
+    before, _, _, hits_before = overlap(target_original, 0)
+    extra: dict[str, Any] = {}
+    if audio:
+        extra = {
+            # Seconds (10 ms samples) inside the reference timeline at the correction.
+            "subtitle_seconds_in_range": round(in_range / SAMPLE_RATE, 2),
+            "overlap_seconds": round(hits_after / SAMPLE_RATE, 2),
+            "overlap_seconds_before": round(hits_before / SAMPLE_RATE, 2),
+            "sections": sections(
+                reference, target_scaled, offset_samples, max_offset, section_window
+            ),
+        }
     return {
         "aligner_offset_samples": best_offset,
         "aligner_score": best,
@@ -373,6 +485,7 @@ def evidence(
         "reference_speech_seconds": round(float(ref.sum()) / SAMPLE_RATE, 1),
         "reference_seconds": round(len(ref) / SAMPLE_RATE, 1),
         "subtitle_seconds": round(subtitle_seconds, 1),
+        **extra,
     }
 
 
@@ -439,7 +552,13 @@ def analyze(request: dict[str, Any]) -> dict[str, Any]:
         ) from None
     offset_samples = int(round(float(offset) * SAMPLE_RATE))
     proof = evidence(
-        reference_speech, scaled, original, offset_samples, int(max_offset * SAMPLE_RATE)
+        reference_speech,
+        scaled,
+        original,
+        offset_samples,
+        int(max_offset * SAMPLE_RATE),
+        audio=mode == "audio",
+        section_window=round(float(request.get("section_window_seconds", 0.3)) * SAMPLE_RATE),
     )
     return {
         "protocol": PROTOCOL_VERSION,

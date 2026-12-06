@@ -349,7 +349,7 @@ v1.3 adds local subtitle synchronization ([auto-sync.md](auto-sync.md)).
     - All fixtures were unchanged at the end.
   - Audio analyses of real films were all classified *low quality*, even
     where the correction they found was right (see
-    [auto-sync.md](auto-sync.md#real-media-evaluation-2026-12-02)).
+    [auto-sync.md](auto-sync.md#real-media-evaluation-of-v130-2026-12-02)).
     Reference subtitles classified correctly.
 
 Update procedure:
@@ -409,6 +409,52 @@ Then, in the browser (MacBook):
 5. Rollback, if needed: step 18 (`:previous`). No data restore is needed,
    and rolling back does not undo subtitles already synchronized (see step
    18).
+
+## 14e. Update to v1.3.1 (audio assessment)
+
+v1.3.1 corrects how Auto Sync judges **audio** alignments, which v1.3.0
+classified as low quality on every real film
+([auto-sync.md](auto-sync.md#real-media-audio-assessment-correction-v131)).
+
+- **Unchanged**: dependencies, database schema, configuration, storage,
+  compose, secrets, ports and limits. Reference-subtitle analyses,
+  publication, backup and restore behave exactly as in v1.3.0. Audio
+  analyses recorded by v1.3.0 keep their classification; analyze again to
+  get the v1.3.1 assessment.
+- **Resources**: the same as v1.3.0 on the same media (films of
+  110–136 min: 20–34 s, worker peak 330–342 MiB; a 237-minute file:
+  43–53 s depending on the host, the same in both versions, container at
+  most 642 MiB anonymous). See [auto-sync.md](auto-sync.md#resources).
+- **Rollback**: to `:v1.3.0`, with no data change (step 18 with
+  `ST_IMAGE_TAG=v1.3.0`). Subtitles synchronized with v1.3.1 stay
+  synchronized; each has a backup in History.
+
+Update procedure: steps 1–5 and 7–11 of [§14d](#14d-update-to-v13-auto-sync),
+with the v1.3.1 release in step 1. In step 5, the current image is v1.3.0:
+
+```bash
+docker tag subtitle-translator-web:local subtitle-translator-web:previous   # v1.3.0
+docker compose exec subtitle-translator python -c "import subtitle_web; print(subtitle_web.__version__)"   # after step 9: 1.3.1
+```
+
+Then, in the browser (MacBook):
+
+1. Settings → System shows version 1.3.1 and *Auto Sync* available.
+2. Analyze, with the video audio, one movie whose PT-BR subtitle is believed
+   correct. Expect *Already approximately synchronized*, or a candidate under
+   0.3 s with the warning to check playback.
+3. Analyze a subtitle of a different episode with the video audio. It must
+   not be offered for applying (*Low-quality*, *Ambiguous* or
+   *Insufficient*).
+4. Open **Evidence details** on a result: *Beginning · middle · end* names
+   each part and states the rule (90 % of its best fit within 0.3 s; the
+   three lined up within 0.4 s).
+5. Playback acceptance before any real replacement:
+   [auto-sync.md](auto-sync.md#playback-acceptance). Download the copy, play
+   it with the video at the beginning, middle and end, and apply only a copy
+   that is clearly better. Check the last minutes too: a different cut that
+   affects only the end of the subtitle is not detected
+   ([known limitations](auto-sync.md#known-limitations-when-synchronization-is-unreliable)).
 
 ## 15. Back up application data
 

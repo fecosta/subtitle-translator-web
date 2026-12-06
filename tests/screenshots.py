@@ -374,6 +374,11 @@ def shots(state: dict) -> dict[str, Shot]:
         sync_open(page, url, "Sync Late", "Sync Late.pt-BR.srt")
         sync_scroll(page, "dialog [data-sync-samples]")
 
+    def sync_evidence(page, url):
+        sync_open(page, url, "Sync Late", "Sync Late.pt-BR.srt")
+        page.click("dialog [data-sync-evidence] summary")
+        sync_scroll(page, "dialog [data-sync-sections]")
+
     def sync_low_quality(page, url):
         sync_open(page, url, "Sync Wrong", "Sync Wrong.pt-BR.srt")
         sync_scroll(page, "dialog [data-sync-result]")
@@ -441,6 +446,7 @@ def shots(state: dict) -> dict[str, Shot]:
         "sync-progress": sync_progress,
         "sync-result": sync_result,
         "sync-preview": sync_preview,
+        "sync-evidence": sync_evidence,
         "sync-low-quality": sync_low_quality,
         "sync-apply-plan": sync_apply_plan,
         "sync-history": sync_history,

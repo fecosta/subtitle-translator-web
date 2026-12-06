@@ -1,4 +1,4 @@
-# Auto Sync — automatic subtitle synchronization (v1.3)
+# Auto Sync — automatic subtitle synchronization (v1.3, audio assessment v1.3.1)
 
 Auto Sync corrects the timing of an external `.srt` subtitle that is
 consistently early, late, or progressively drifting. It aligns the subtitle
@@ -35,8 +35,11 @@ byte for byte, exactly as in the manual timing adjustment
 
 Auto Sync does **not** do piecewise or split alignment. A subtitle made for a
 different cut (missing scenes, inserted recaps, ad breaks) needs several
-different offsets. Auto Sync cannot fix that. It usually reports a low-quality
-alignment instead.
+different offsets. Auto Sync cannot fix that. Against a reference subtitle it
+usually reports a low-quality alignment; against the video's audio, an
+ambiguous one when a third or more of the subtitle is affected. A difference
+confined to a short stretch, such as the last tenth of the subtitle, is not
+detected (see *Known limitations*).
 
 ## References
 
@@ -107,9 +110,11 @@ yet.
    shows progress (decoding position for audio) and a **Cancel analysis**
    button. Closing the dialog does not stop the job. It is listed under Jobs.
 4. **Result** (see *Quality assessment*): the classification, offset, speed,
-   overlap before → after, peak margin, the raw FFsubsync score, and the
-   correction at the beginning, middle and end. *Evidence details* lists
-   every measured value, the reference and the engine version.
+   the raw FFsubsync score, and the correction at the beginning, middle and
+   end. A reference-subtitle result shows the overlap before → after and the
+   peak margin; an audio result shows its agreement and whether the
+   beginning, middle and end agree. *Evidence details* lists every measured
+   value, the reference and the engine version.
 5. **Preview**: original and synchronized timestamps with the subtitle text,
    for representative entries from the beginning, middle and end. The preview
    shows computed timestamps. It does not prove that the subtitles match the
@@ -145,47 +150,103 @@ be downloaded or applied.
 | **Synchronization candidate available** | The evidence below is met and the correction moves some entry by more than 100 ms |
 | **Already approximately synchronized** | The evidence is met but the largest correction is ≤ 100 ms. Nothing to apply |
 | **Low-quality alignment** | The best alignment explains the subtitle poorly (likely wrong episode, cut or reference) |
-| **Ambiguous alignment** | Other offsets fit almost as well as the chosen one |
+| **Ambiguous alignment** | Other offsets fit almost as well as the chosen one (reference subtitles), or part of the subtitle fits clearly better at another offset (audio) |
 | **Insufficient speech or reference data** | Too little speech, too few entries, or too little subtitle time to decide |
 | **Unsupported input** | Speed change outside the accepted conversions, or timing that cannot be safely rewritten |
 | **Reference must be chosen individually** | The audio stream could not be identified (batch) or changed |
 | **Analysis failed** / **Cancelled** | The analysis did not finish (error, time limit, NAS, stop) |
 
 The evidence is computed by the application from FFsubsync's result, not
-taken on trust:
+taken on trust. Both methods share these checks:
 
-- **Overlap after**: share of the subtitle's display time that falls on
-  detected speech (or reference subtitle time) after the correction. It must
-  be at least 50 %.
-- **Agreement**: overlap after correction, corrected for chance. 0 means
-  "what unrelated timing overlaps by chance", given how much of the media is
-  speech. 1 means complete overlap. It must be at least 0.4.
-- **Peak margin**: how far the chosen alignment stands above the best
-  alignment more than 2 s away, measured from the correlation FFsubsync
-  maximizes. It must be at least 2.
 - **Enough data**: at least 10 entries, 20 s of subtitle time and 30 s of
   detected speech or reference subtitle time.
 - **Limits**: an offset at the edge of the search range is treated as low
   quality, because the true offset may lie outside it.
+- **Engine result**: FFsubsync must report a successful alignment with a
+  positive score, and the offset it reports must be its strongest alignment.
 - **Cross-check**: FFsubsync's own output file must agree with the
   application's transformation within 2 ms. Otherwise the analysis is
   *failed*.
+
+**Reference subtitles** (external or embedded) are judged as in v1.3.0:
+
+- **Overlap after**: share of the subtitle's display time that falls on
+  reference subtitle time after the correction. It must be at least 50 %.
+- **Agreement**: overlap after correction, corrected for chance:
+  `(overlap − density) / (1 − density)`. 0 means "what unrelated timing
+  overlaps by chance", given how much of the reference is subtitle time, and
+  1 means complete overlap. It must be at least 0.4.
+- **Peak margin**: how far the chosen alignment stands above the best
+  alignment more than 2 s away, measured from the correlation FFsubsync
+  maximizes. It must be at least 2.
+
+**Video audio** is judged differently since v1.3.1, because voice activity
+detection finds only part of a film's dialogue and real subtitles stay on
+screen after the speech ends (see *Real-media audio assessment correction*):
+
+- **Overlap**: the detected speech under the corrected subtitles, as a share
+  of the *shorter* of the two, detected speech or subtitle time. It must be
+  at least 50 %. On a film the detector typically recognizes speech in a
+  tenth to a quarter of the running time, less than the subtitles' display
+  time, so even a perfect alignment cannot put every subtitle second on
+  detected speech.
+- **Agreement**: the same chance correction, measured against the largest
+  overlap the two allow: `(overlap − expected) / (shorter − expected)`, where
+  `expected` is what unrelated timing overlaps by chance. It must be at least
+  0.4. When the detected speech is at least as long as the subtitle time and
+  the whole subtitle lies within the video, this equals the v1.3.0 formula.
+  Subtitle time past the end of the video is left out.
+- **Beginning · middle · end**: the subtitle's display time is split into
+  three equal parts and each is aligned on its own against the detected
+  speech, over the whole search range. Two conditions apply:
+  - *Each part keeps its best fit.* Within 0.3 s of the proposed
+    correction, each part must keep at least 90 % of the best fit it finds
+    anywhere, measured above its baseline (the median over all offsets: what
+    the part overlaps at unrelated offsets). A part that fits clearly better
+    elsewhere, for example 4 s earlier after a cut, makes the result
+    *ambiguous*.
+  - *The parts line up together.* Because subtitles stay on screen after the
+    speech, a part's best fit is a plateau up to a second wide, and the first
+    condition alone accepts a part that is off by less than that. So the
+    latest offset at which each part still keeps 90 % of its best fit (where
+    its subtitles start to lose the beginning of the speech) is compared:
+    the three must lie within 0.4 s of each other, or the result is
+    *ambiguous*.
+
+  A part whose fit is no better at any offset than at unrelated ones makes
+  the result *low quality*. A part with no detected speech at any offset
+  makes it *insufficient*. The part checks reuse the speech already
+  detected: the video is not read again.
+- **Peak margin** is shown for information only. Subtitles that stay on
+  screen after the speech make every offset within that extra time fit
+  almost equally well, so the runner-up 2 s away comes close to the best fit
+  even when the correction is right. The part checks are required instead.
+  They test whether one correction fits the beginning, middle and end
+  alike. They do not prove that no other offset fits as well, and they miss
+  misfits smaller than about 0.5 s or confined to a short stretch (see
+  *Known limitations*).
+
+Audio analyses recorded by v1.3.0 keep the classification they were given.
 
 The **raw FFsubsync score** is shown as a raw number. It is a correlation
 sum over 10 ms samples and grows with media length. It is not a probability,
 a percentage or a confidence, and the interface never presents it as one.
 The application shows no "match %".
 
-Calibration on the synthetic fixtures:
+Calibration on the synthetic fixtures (v1.3.0; clean speech timed exactly):
 
 | Fixture | Agreement | Peak margin |
 |---|---|---|
 | Correct alignments | 0.77–1.0 | 4.9–8.4 |
 | Unrelated subtitles | 0.15–0.19 | 1.03–1.40, always rejected |
 
-Real media will differ. That is why the thresholds are conservative and the
-preview is required. On real films the audio method is far more conservative
-than on the fixtures; see *Real-media evaluation*.
+The thresholds 0.4 and 50 % were kept in v1.3.1. What changed for the audio
+method is what they are measured against, plus the part checks (90 % within
+0.3 s; edges within 0.4 s). Their calibration and evaluation on real media
+are in *Real-media audio assessment correction*.
+No result is ever a probability of being right, and a candidate still needs
+the preview and, for a real replacement, a playback check.
 
 ## Safe replacement
 
@@ -240,7 +301,8 @@ Library → select items (or *select all matching*, or a TV show/season scope)
    ambiguous reference, or several possible audio tracks). Confirming starts
    one analysis job. It only reads files.
 3. The job's **Review results** tab lists every analyzed subtitle with its
-   classification, correction and overlap, and a **Review** link to the full
+   classification, correction and overlap (audio: agreement and the
+   beginning/middle/end check), and a **Review** link to the full
    result and preview. Only candidates can be selected; everything else is
    excluded with its reason.
 4. **Apply selected with backup…** builds one apply plan. It shows the number
@@ -413,7 +475,7 @@ subtitle and 250 ms for clean audio. Real films with music, effects,
 overlapping dialogue and loose subtitle timing will be less precise than
 these clean fixtures.
 
-## Real-media evaluation (2026-12-02)
+## Real-media evaluation of v1.3.0 (2026-12-02)
 
 The candidate image was run against real films from the library, which was
 mounted read-only over the NAS (CIFS). It ran with the compose limits (1 GiB,
@@ -440,42 +502,16 @@ unchanged, shifted by a known +2.5 s, and converted to 25 fps timing.
 
 | Subtitle | Reference | Classification | Correction found | Expected |
 |---|---|---|---|---|
-| unchanged | audio | low quality | −990 ms | unknown (see below) |
+| unchanged | audio | low quality | −990 ms | unknown |
 | shifted +2.5 s | audio | low quality | −3490 ms | −990 − 2500 = −3490 ms |
 | 25 fps version (+1.5 s) | audio | low quality | ×1.042709, −2540 ms | ×1.042709, −2554 ms |
 | shifted +2.5 s | English external subtitle | **candidate** | −2500 ms | −2500 ms |
 
-Observations, for a later calibration:
-
-- **Reference subtitles work on real media.** The external and embedded
-  references gave agreement 0.91–1.00 and classified correctly. The known
-  2.5 s shift became a candidate exactly at −2500 ms.
-- **The audio method measures consistently but never passes the quality
-  gate on these films.**
-  - It reproduced the known shift and the 25 fps conversion relative to the
-    unchanged subtitle, to within 14 ms.
-  - Every audio result was nevertheless *low quality*. FFsubsync's WebRTC
-    detector (mode 3, low recall by design) marked only 8–25 % of a film's
-    audio as speech, so only 19–38 % of subtitle time overlapped detected
-    speech.
-  - That caps the chance-corrected agreement at 0.09–0.17, against the 0.4
-    required, and keeps the peak margin around 1.8–2.3, against the 2
-    required. On the synthetic fixtures the agreement was 0.77–1.0.
-- **The thresholds were not changed.** Eight films are too few to recalibrate
-  on, and a low-quality result is never applied, so the behaviour is safe.
-  For audio analyses of real films, expect *Low-quality alignment*. The best
-  alignment is still shown as *not recommended*; to use it, check it in
-  playback and then apply it with **Adjust manually…**.
-- **Unexplained:** the unchanged subtitle of the 130-minute film matches the
-  release's English subtitle exactly, yet the audio method measured −990 ms
-  for it. The film was not watched, so it is unknown whether this release's
-  subtitles really are about 1 s late or whether the audio estimate is off.
-  Only playback can settle it.
-- Possible follow-ups, each needing real cases checked in playback first:
-  - normalize the agreement by the detector's recall;
-  - analyze the centre (dialogue) channel of 5.1 audio rather than a
-    downmix;
-  - calibrate the thresholds per method.
+In v1.3.0 every audio result on these films was *low quality*, although the
+audio method reproduced the known shift and the 25 fps conversion relative to
+the unchanged subtitle within 14 ms. Reference subtitles classified correctly
+(agreement 0.91–1.00). v1.3.1 corrects the audio assessment; see the next
+section.
 
 Resources on real media, inside the container (CPU limit 2):
 
@@ -492,17 +528,371 @@ Resources on real media, inside the container (CPU limit 2):
   of the video just read.
 - **Other requests during analyses:** median 11–26 ms, 86 ms at most.
 
+## Real-media audio assessment correction (v1.3.1)
+
+### Root cause
+
+The audio method's offsets were consistent and reproducible; the quality
+assessment that judged them failed on real media. Measured on 14 real media
+(8 films, 6 episodes):
+
+- **Detected speech is shorter than the subtitles' display time.**
+  FFsubsync's WebRTC detector (mode 3, built for low false alarms) marks
+  8–59 % of the running time as speech, while subtitles are on screen for
+  34–82 % of it (they stay up after the speech ends, and the detector misses
+  speech under music and effects). On every medium the detected speech was
+  24–74 % of the subtitle time.
+- **v1.3.0 compared the overlap with the wrong maximum.** Its agreement,
+  `(overlap − density) / (1 − density)`, reaches 1 only when every subtitle
+  second lies on detected speech. With less speech than subtitle time, even a
+  perfect alignment can reach at most 0.14–0.42 on these media, under the
+  0.4 required on 13 of 14. Measured against the speech the detector did
+  find, 77–93 % of it fell under the corrected subtitles.
+- **The peak margin was flattened by display time.** A subtitle that stays on
+  screen after the speech fits almost as well a little later or earlier, so
+  the runner-up 2 s away is close to the best fit. Films scored 1.83–2.71
+  against the 2 required.
+- **The offsets were consistent.** Controlled shifts and frame-rate
+  conversions of each medium's own subtitle were recovered within 10 ms of
+  the correction found for the unchanged subtitle, on all 14 media. Whether
+  that correction is right for the unchanged subtitle only playback can tell.
+
+**Alternatives compared** (same media, unchanged subtitles and controls):
+
+| Audio and detector setting | Speech detected | Agreement (v1.3.1 formula) | Offsets vs current |
+|---|---|---|---|
+| Mono downmix, mode 3 (current) | 8–59 % (median 22 %) | 0.54–0.80 (median 0.67) | — |
+| Mono downmix, mode 2 | 36–80 % (61 %) | 0.23–0.51 (0.38) | within 60 ms |
+| Mono downmix, mode 1 | 51–87 % (72 %) | 0.26–0.55 (0.42) | within 60 ms |
+| Centre channel only, mode 3 (9 media with 5.1 audio) | 16–68 % (30 %) | 0.52–0.71 (0.63) | within 20 ms |
+| Centre channel only, mode 2 | 49–83 % (63 %) | 0.39–0.55 (0.43) | within 60 ms |
+
+The less strict modes detect more "speech", so more of the subtitles overlap
+it and v1.3.0's rules would have accepted 9 of 14 unchanged subtitles in
+mode 1. But most of the extra detections are music and effects: agreement
+over chance falls, so the evidence is weaker, and the offsets do not change.
+The centre channel gave no consistent gain and needs a second decode or a
+different downmix. **The audio processing was not changed.**
+
+### What changed
+
+Only the audio method's assessment (see *Quality assessment*). The overlap
+and the agreement are measured against the shorter of speech and subtitle
+time, with the same thresholds (50 % and 0.4). The peak margin, which display
+time flattens, is no longer required. Instead, each third of the subtitle is
+aligned on its own: it must keep its best fit at the correction, and the
+three must line up with the start of the speech within 0.4 s of each other.
+This rejects a correction that does not fit the whole subtitle when a third
+or more is off by about 0.5 s or more; smaller or shorter misfits can pass.
+The reference-subtitle method, the thresholds of both methods, the 100 ms
+*already synchronized* limit, the publication safeguards and the audio
+extraction are unchanged. An audio candidate whose correction is at most
+300 ms carries a warning to check it in playback (see *Known limitations*).
+
+### Review and remediation
+
+The first version of the part check (each part keeps 90 % of its best fit,
+above the film-wide speech density) was reviewed independently. The review
+measured, on the committed fixtures and in simulation, that it accepted
+misfits under about a second: a third moved by 0.8 s, a drift of about 1 s
+over the running time, a short cut near the end. Subtitles shown after the
+speech make each part's best fit a plateau about a second wide, so a part
+off by less than that still keeps its fit. It also found that the film-wide
+density is the wrong chance level for a part with denser or sparser speech
+than the film, and that a part with no distinct fit was reported as having
+too little speech.
+
+One remediation pass followed:
+
+- **Onset edges.** Each part reports the latest offset that keeps 90 % of
+  its best fit, where its subtitles start to lose the beginning of the
+  speech, and the three edges must lie within 0.4 s. The limit was chosen
+  on the calibration set only: correct alignments measured 0.02–0.23 s, the
+  boundary cases below 0.31–1.06 s. On the evaluation set, correct
+  alignments then measured up to 0.32 s (the sitcom episode), which a
+  0.3 s limit would have rejected.
+- **Baseline.** Each part's fit is measured above the median over all
+  offsets, what that part overlaps at unrelated offsets, instead of the
+  film-wide density.
+- **No distinct fit** is *low quality*; *insufficient* is kept for a part
+  with no detected speech at any offset.
+- The part correlation is padded so a search range longer than the media
+  cannot alias far offsets onto the correction.
+
+The review's boundary cases were added to the evaluation (below) and to
+`tests/realmedia_eval.py`.
+
+### Evaluation
+
+The media were split before any rule was chosen. The rules, including the
+0.4 s edge limit added after the review, were developed on a **calibration
+set**: 5 films (action, drama with Portuguese dialogue, animation, two
+comedies) and one sitcom episode. They were then run unchanged on an
+**evaluation set**: 3 films (two dramas, a western) and 5 episodes of three
+series (sitcom, drama, crime; two with E-AC-3 audio).
+
+Each medium's speech was decoded once with the analysis worker's own code
+(in the production image for E-AC-3), and every case ran the worker's
+FFsubsync step, the evidence and the assessment on an application-owned copy
+of the PT-BR subtitle. Library files were only read, and the videos' sizes and
+modification times were checked unchanged.
+
+- **Positive controls** (9 per medium): the unchanged subtitle, shifts of
+  +1.5, −2, +5 and −5 s, the 25→23.976, 25→24 and 24→23.976 frame-rate
+  conversions, and 25→23.976 with +1.2 s. A positive is right when it is
+  accepted (*candidate* or *already synchronized*) with a correction that
+  matches the unchanged subtitle's. (Two −5 s copies could not be made:
+  those episodes' first line starts before 5 s.)
+- **Negative controls** (6 per medium): the subtitle of another title or
+  episode, two different cuts (+8 s from the middle, +4 s for the last
+  30 %), an unsupported 0.4 % drift, a sparse 12-entry subtitle and a
+  forced-like stretch of 3 % of the entries. A negative is right when it is
+  not accepted.
+- **Boundary cases** (8 per medium, from the review): misfits that one
+  correction cannot fix but that are smaller or shorter than the negatives.
+  A third of the entries 0.8 s earlier, 0.5 s later or 1 s off, a drift of
+  1.5 s over the running time, +4 s for the last 10 % or 15 % of the
+  entries, and an 8 % block mid-way moved by +4 s. They measure where
+  detection stops.
+
+| Set | Positives accepted, v1.3.0 → v1.3.1 | Negatives rejected, v1.3.0 → v1.3.1 | Difference from the unchanged subtitle's correction |
+|---|---|---|---|
+| Calibration (6 media) | 0 / 54 → **54 / 54** | 36 / 36 → **36 / 36** | at most 10 ms |
+| Evaluation (8 media) | 0 / 70 → **70 / 70** | 48 / 48 → **48 / 48** | at most 10 ms |
+
+The positives of one medium share its audio and subtitle, so they are not
+independent trials: what the table shows is that on each of the 14 media all
+of its positives were accepted (9 of 9, or 8 of 8 on the two episodes whose
+−5 s copy could not be made). v1.3.0 accepted none.
+
+How the negatives were rejected in the evaluation set: the other title's
+subtitle as *low quality* (8); the different cuts as *ambiguous* (14, the
+part after the cut fits better elsewhere) or *low quality* (2); the drift as
+ambiguous (4) or low quality (4); the sparse subtitle as low quality (8);
+the forced-like one as low quality (6) or ambiguous (2). Agreement alone
+does not separate the cases (negatives reached 0.66, positives went down to
+0.54). Every positive kept 100 % of each part's best fit at the proposed
+correction, with the parts' edges within 0.32 s. No negative kept more than
+68 % in its worst part, and their edges were at least 2.8 s apart.
+
+Boundary cases rejected (not *candidate* or *already synchronized*), first
+version of the part check → final:
+
+| Boundary case | Calibration (6 media) | Evaluation (8 media) |
+|---|---|---|
+| A third 0.8 s earlier or 1 s off (3 cases) | 12 / 18 → **18 / 18** | 18 / 24 → **24 / 24** |
+| Last third 0.5 s later | 0 / 6 → **5 / 6** | 0 / 8 → **6 / 8** |
+| Drift of 1.5 s over the running time | 3 / 6 → **5 / 6** | 0 / 8 → **8 / 8** |
+| Last 10 % or 15 % of the entries +4 s (2 cases) | 8 / 12 → **0 / 12** | 2 / 16 → **0 / 16** |
+| 8 % block mid-way +4 s | 4 / 6 → **4 / 6** | 6 / 8 → **6 / 8** |
+
+- A misfit spread over a third of the subtitle or more is now rejected down
+  to about 0.5 s.
+- **A short cut near the end is not detected.** The first version's
+  rejections of these came from the film-wide chance level, not from
+  detecting the cut: with fewer of its lines matching, the end third's best
+  fit fell under the film's average speech density, and it was reported as
+  having too little speech. With the corrected baseline the end third still
+  fits best at the correction, and the result is *candidate* or *already
+  synchronized* although the last 10–15 % of the lines are 4 s late.
+- The 8 % blocks were stopped by the cross-check (*failed*), not by the
+  assessment. The moved block overlaps the lines after it, so FFsubsync's
+  output does not match the application's, line by line.
+- The edge limit did not change the outcome of any positive or negative
+  control.
+
+**Reference subtitles (regression):** 60 reference-subtitle cases on 12 of
+the media (the PT-BR subtitle against the English one: unchanged, +2.5 s,
+25 fps; the other title's English subtitle; a forced-like English
+reference) gave the same classification, reasons and agreement as v1.3.0,
+before and after the remediation. The positives were accepted with exact
+corrections, and every negative was low quality.
+
+**Consistency check:** the English subtitles of the same 12 releases,
+aligned to the audio, were all accepted (v1.3.0: all low quality) with the
+same corrections as the PT-BR subtitles, within 10 ms once the 0–60 ms
+difference the reference method found between the two subtitles is taken
+into account. Most PT-BR subtitles here share the English timing, so this
+confirms that the method is consistent, not that the timing is right.
+
+**Unchanged subtitles** (measured, not verified in playback):
+
+| Medium | Set | Speech / subtitle time | v1.3.0 | v1.3.1 | Correction | Edges apart |
+|---|---|---|---|---|---|---|
+| Action film, 5.1 | calibration | 8 % / 34 % | low quality (0.12) | candidate (0.66) | +110 ms | 0.06 s |
+| Drama, 5.1, Portuguese dialogue | calibration | 18 % / 55 % | low quality (0.10) | already synchronized | +70 ms | 0.03 s |
+| Animation, stereo | calibration | 14 % / 39 % | low quality (0.17) | already synchronized | −40 ms | 0.02 s |
+| Comedy, 5.1, music | calibration | 20 % / 54 % | low quality (0.16) | already synchronized | −50 ms | 0.03 s |
+| Comedy, stereo | calibration | 23 % / 55 % | low quality (0.13) | already synchronized | +40 ms | 0.02 s |
+| Sitcom episode, 5.1 | calibration | 51 % / 82 % | low quality (0.13) | candidate (0.60) | +280 ms | 0.23 s |
+| Drama, stereo | evaluation | 25 % / 58 % | low quality (0.17) | candidate (0.71) | +200 ms | 0.06 s |
+| Drama, stereo | evaluation | 13 % / 51 % | low quality (0.09) | candidate (0.66) | −990 ms | 0.05 s |
+| Western, stereo | evaluation | 31 % / 52 % | low quality (0.32) | already synchronized | +90 ms | 0.05 s |
+| Sitcom episode, 5.1 | evaluation | 59 % / 81 % | low quality (0.20) | candidate (0.57) | +940 ms | 0.32 s |
+| Drama series episode, 5.1 | evaluation | 12 % / 39 % | low quality (0.14) | candidate (0.67) | −190 ms | 0.12 s |
+| Drama series episode, 5.1 | evaluation | 22 % / 54 % | low quality (0.17) | candidate (0.70) | −230 ms | 0.13 s |
+| Crime series episode, 5.1 | evaluation | 28 % / 54 % | low quality (0.26) | candidate (0.78) | +700 ms | 0.06 s |
+| Crime series episode, 5.1 | evaluation | 26 % / 51 % | low quality (0.28) | candidate (0.80) | +800 ms | 0.01 s |
+
+The figures in brackets are the agreement; *edges apart* is the spread of
+the three parts' onset edges (at most 0.4 s). Whether the subtitles of the
+releases with corrections of 0.7–1 s really are that far off is **not
+known**: only playback can tell. Corrections up to 0.3 s can be a deliberate
+lead-in rather than an error (see *Known limitations*).
+
+**Synthetic fixtures** (committed tests, `tests/sync_fixtures.py`): the
+recorded dialogue is spread over 7 minutes, with a music bed and noise
+between and under it. On one fixture the dialogue is only in the centre
+channel of 5.1 audio; on the other a music bed runs under it in one channel.
+Its subtitles stay on screen 1.2 s after each line (at least 2.5 s). v1.3.0
+rejects the correct alignment of the surround fixture (low agreement), and
+of the music fixture only narrowly (peak margin 1.99 against the 2
+required). v1.3.1 classifies the fixture as already synchronized, finds a
+2.5 s delay and a 25 fps conversion within 130 ms of the true timing, and
+rejects an unrelated subtitle (*low quality*), a different cut, a third of
+the subtitle moved by 0.8–1 s and a ×1.004 drift (*ambiguous*).
+
+### Resources
+
+The v1.3.0 image and the v1.3.1 candidate were run one after the other on the
+same cases, in disposable containers with the compose limits (1 GiB, 2 CPUs,
+256 pids, read-only root). Real library folders were bound read-only from the
+NAS; the controlled cases used an application-owned copy of a film's
+soundtrack on local disk. Each analysis read the video once (the NAS bytes
+read equalled the file size in both versions); nothing was applied.
+
+| Analyses (v1.3.0 → v1.3.1) | Wall time | CPU time | Worker peak RSS | Container memory, anonymous |
+|---|---|---|---|---|
+| Audio, 3 films of 110–136 min (NAS) | 22–34 s → 23–34 s | 32–53 s → 33–54 s | 330–342 → 330–342 MiB | 357–376 → 368–381 MiB |
+| Audio, 3 episodes of 21–59 min (NAS) | 7–20 s → 7–20 s | 10–26 s → 10–26 s | 87–202 → 66–202 MiB | 130–206 → 132–228 MiB |
+| External reference subtitle | 2.2 s → 2.2 s | 2 s → 2 s | 342 → 340 MiB | 364 → 376 MiB |
+| Audio, 3 controlled copies, 130 min (local) | 26 s → 24–26 s | 40 s → 38–40 s | 342–353 → 340–350 MiB | 380–391 → 338–380 MiB |
+| Audio, synthetic 183 min | 36 s → 38 s | 56 s → 60 s | 570 → 568 MiB | 600 → 600 MiB |
+| Audio, synthetic 237 min (the default limit is 240) | 40 s → 43 s | 66 s → 70 s | 602 → 599 MiB | 642 → 614 MiB |
+
+- The beginning · middle · end check reuses the detected speech; it took
+  0.02–0.4 s per analysis of a film and about 0.6 s at 4 hours. The engine
+  time of the two versions differed by −1.8 to +2.9 s per case, which is the
+  run-to-run variation here.
+- Unchanged: processes (at most 22), temp folder (at most 458 KiB), ffmpeg
+  (56–63 MiB), the sequential job model, and response times of other
+  requests during analyses (median 11–23 ms).
+- With page cache, container memory peaked at 847 MiB (the 237-minute case)
+  and was never OOM-killed. No container logged an error, and every
+  subtitle and video was unchanged afterwards.
+
+**Final candidate** (after the remediation, the same 12 cases and limits):
+
+- Every case gave the same classification and correction as the first
+  v1.3.1 build, except the other film's subtitle, now *low quality* instead
+  of *insufficient*. The synchronized copies were byte-identical.
+- Films 20–34 s with the worker at 330–342 MiB; episodes 6–20 s; the
+  external reference 2.7 s. Each analysis read the video once.
+- The 237-minute file took 52.5 s, worker 601 MiB, container 615–642 MiB
+  anonymous and at most 828 MiB with page cache. Run back to back on it,
+  v1.3.0, the first and the final v1.3.1 took 53.1, 52.7 and 52.5 s. All
+  three were slower than in the first comparison (40–43 s), so the
+  difference is the host, not the version.
+- The part checks take 0.15 s at 4 hours, half the first version's time:
+  the padding fix also makes the transform shorter.
+- Both long synthetic files are assembled from looped audio and drift
+  slightly against their subtitles. Their parts' edges are 0.26 s and
+  0.35 s apart, matching the change in each part's best offset from
+  beginning to end, and both remain candidates.
+
+### Repeating the evaluation locally
+
+`tests/realmedia_eval.py` runs the controls above on your own media, with
+the application's code and without writing to the library:
+
+```sh
+# media.tsv, outside the repository: key<TAB>video<TAB>PT-BR subtitle, one medium per line
+uv run python -m tests.realmedia_eval ~/eval/media.tsv ~/eval/results.jsonl 2>/dev/null
+```
+
+Each medium is decoded once (about 10–100 s on an M1 for 20–140 minutes),
+then each case takes 1–2 s. Positives and negatives are counted as expected
+or WRONG; the boundary cases are counted as accepted or rejected, since some
+are accepted by design. Keep the list, the results and any copies out of
+Git: they name your media. Use separate lists for media used to adjust
+anything and media used to judge it. The tool cannot show whether the
+unchanged subtitles are right; for that, play the video (see *Playback
+acceptance*).
+
+### Playback acceptance
+
+A classification is evidence, not proof that the subtitles match the
+dialogue. Before a real replacement:
+
+1. Download the synchronized copy from the result (**Download synchronized
+   copy**). The library file is not changed.
+2. Play the video with the **original** subtitle at the three preview
+   entries (beginning, middle, end). Note whether the text appears early,
+   on time or late against the voice.
+3. Load the downloaded copy as an external subtitle in the player and check
+   the same three moments. Check a dialogue-heavy scene as well.
+4. Apply only if the copy is clearly better at all three moments.
+
+**Product-owner playback acceptance of v1.3.1 (2026-12-05).** The product
+owner compared the original subtitles with the v1.3.1 synchronized copies
+of three media from the evaluation, in playback, outside the library:
+
+| Medium | Correction | Beginning | Middle | End | Final minutes |
+|---|---|---|---|---|---|
+| Feature film | −990 ms | better | better | better | better |
+| Sitcom episode | +940 ms | better | better | better | better |
+| Drama-series episode | +700 ms | better | better | better | better |
+
+Twelve of twelve checkpoints improved; none was worse or inconclusive, and
+there were no other observations. This accepts the perceptual quality of
+these three corrections. It does not show that every audio candidate is
+right, and no library subtitle was replaced for it.
+
 ## Known limitations: when synchronization is unreliable
 
-- **Audio on real films is classified low quality** with the current
-  thresholds (see *Real-media evaluation*). Prefer a reference subtitle
-  (external or embedded) when one exists. Otherwise, use the audio result
-  only after checking it in playback, through **Adjust manually…**.
+- **The audio method's evidence is a timing pattern, measured on 14 media.**
+  Its v1.3.1 assessment was calibrated on 6 real media and checked on 8
+  others (see *Real-media audio assessment correction*). That is a small
+  sample. A candidate does not prove that the subtitle matches the dialogue:
+  check it in playback before a real replacement. When a correctly timed
+  reference subtitle exists, prefer it.
+- **Small audio corrections (up to about 0.3 s)** may not fix anything.
+  Subtitles are often shown slightly before the speech on purpose, and the
+  audio method moves them onto the start of the speech: on the clean
+  fixture a lead-in of 0.1, 0.2 and 0.3 s gave corrections of +70, +190 and
+  +290 ms. Display time after the speech does not move them (+10 ms with
+  0.5–2 s added). Such candidates carry a warning to check playback first.
+- **Precision of the audio method**: on real films, offsets within about
+  −0.16 to +0.09 s of the reported one fit almost equally well. On the
+  sparse synthetic fixture the correction was up to 0.13 s from the true
+  timing. A subtitle off by less than that cannot be told apart.
+- **Misfits the part checks cannot see** (audio). One correction is accepted
+  when each third of the subtitle keeps its best fit at it and the thirds
+  line up within 0.4 s. On the 14 media, a third off by 0.8–1 s was always
+  rejected (42 of 42), a 1.5 s drift in 13 of 14 and a third 0.5 s off in
+  11 of 14. **A different cut affecting only the last 10–15 % of the lines
+  was never detected** (0 of 28), and a short block moved by 4 s was stopped
+  only by the cross-check (10 of 14). A drift under about 1 s over the
+  running time that is not a standard frame-rate conversion can also pass.
+  Check the end of the video in playback. The result says so next to the
+  preview of every accepted alignment.
+- **Subtitles whose parts are timed slightly differently** (a third
+  consistently about 0.4 s earlier or later against the speech than the
+  rest) are reported as *ambiguous*, even when one correction would still
+  improve them. Correct alignments of the two sitcom episodes measured
+  0.22–0.32 s between their parts, close to that limit.
+- **A part of the subtitle with no detected speech** at any offset (long
+  music, action or silent stretches) cannot confirm the correction: the
+  result is *insufficient*, even if the correction is right. A part whose
+  fit is no better at any offset than at unrelated ones (speech detected
+  everywhere, or nowhere distinct) makes it *low quality*.
 
 - **Wrong episode or film**: similar dialogue rhythm can still align. Check
   the preview text against the video.
 - **Different cut** (extended edition, missing or added scenes, recaps, ad
-  breaks): the timing differs piecewise, and one offset cannot fix it.
+  breaks): the timing differs piecewise, and one offset cannot fix it. With
+  the audio method, a cut affecting a third or more of the subtitle is
+  reported as *ambiguous*; a short one is not detected (see above).
 - **Sparse dialogue** (long silent or action stretches) gives little evidence.
   This usually results in *insufficient* or *ambiguous*.
 - **Music-heavy scenes, loud effects or singing** can be detected as speech,
@@ -515,9 +905,9 @@ Resources on real media, inside the container (CPU limit 2):
   because they do not follow the dialogue.
 - **Nonlinear timing differences** (drift that is not a standard frame-rate
   conversion, or several drifts) are outside what Auto Sync corrects.
-- A subtitle shown slightly before or after the speech by convention (most
-  professional subtitles) moves by tens of milliseconds at most. That is
-  below what is visible.
+- With a **reference subtitle**, a subtitle shown slightly before or after
+  the speech by convention moves by tens of milliseconds at most, because
+  both subtitles follow the same convention.
 - **Very long cues** (lyrics, narration, SDH notes over 10 s) count as at
   most 10 s of speech when FFsubsync aligns. The synchronized file keeps
   their real end times.
