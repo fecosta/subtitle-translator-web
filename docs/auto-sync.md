@@ -1084,6 +1084,10 @@ Its findings and what was done:
   history are unchanged, and nothing about earlier replacements is
   re-judged. Backups and restoration are unchanged.
 - Reference-subtitle analyses of any version behave as before.
+- **Rolling back to v1.3.x**: v1.3.x ignores the localized result. Run
+  `subtitle-web prepare-rollback` with the application stopped first: it
+  discards the audio candidates v1.4.0 restricts and expires unconfirmed
+  apply plans ([deployment.md §14f](deployment.md#14f-update-to-v140-localized-sync-verification)).
 
 ### Known false positives and false negatives
 

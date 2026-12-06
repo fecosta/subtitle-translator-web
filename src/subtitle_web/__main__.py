@@ -94,6 +94,22 @@ def _check_storage(_args: argparse.Namespace) -> int:
     return 0 if status.ok else 2
 
 
+def _prepare_rollback(_args: argparse.Namespace) -> int:
+    """Before rolling back to v1.3.x, with the application stopped (docs/deployment.md)."""
+    from .config import load_config
+    from .db import Database
+    from .rollback import RollbackRefused, prepare_rollback
+
+    config = load_config()
+    try:
+        result = prepare_rollback(Database(config.db_path), config.sync_dir)
+    except RollbackRefused as exc:
+        print(str(exc), file=sys.stderr)
+        return 3
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -117,6 +133,12 @@ def main(argv: list[str] | None = None) -> int:
 
     check = sub.add_parser("check-storage", help="Verify the media storage identity")
     check.set_defaults(func=_check_storage)
+
+    rollback = sub.add_parser(
+        "prepare-rollback",
+        help="Before rolling back to v1.3.x: discard results it would not restrict, expire plans",
+    )
+    rollback.set_defaults(func=_prepare_rollback)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

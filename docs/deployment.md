@@ -505,21 +505,39 @@ Then, in the browser (MacBook):
    the video from each checkpoint shown and at the beginning, middle and end,
    and apply only a copy that is clearly better.
 
-**Rollback**: to `:previous` (v1.3.1) or `:v1.3.0`, with no data change
-(step 18 with `ST_IMAGE_TAG=previous`). Before rolling back, do not leave
-unconfirmed apply plans: v1.3.x ignores a plan's review requirement, so let
-them expire (`ST_PLAN_TTL_MINUTES`, 60 by default) or restart after they
-have. After the rollback, audio candidates are judged by v1.3.x rules only,
-so the localized check and its review rules no longer apply: results that
-v1.4.0 did not offer (potential mismatch) or kept for individual review
-become applicable again, in a batch too. Discard those analyses before
-rolling back, or do not apply them afterwards. Apply plans and queued apply
-jobs created by v1.3.x before the upgrade fail safely per item under v1.4.0
-(their audio analyses are *not evaluated*); confirm or let them finish
-before upgrading. Subtitles
-replaced under v1.4.0 stay as they are; each has a verified backup in
-History. The extra `localized` data in analysis records and the `review`
-entry in job parameters are ignored by v1.3.x.
+**Rollback** to `:v1.3.1` (or `:v1.3.0`): no data restore, but one
+preparation step. v1.3.x ignores the localized result, so it would treat a
+result that v1.4.0 does not offer (potential mismatch) or keeps for
+individual review as an ordinary, batch-eligible candidate, and it would
+confirm an apply plan without its review acknowledgment. `subtitle-web
+prepare-rollback` (v1.4.0) removes both, and it runs while no version is
+accepting requests:
+
+```bash
+cd ~/subtitle-translator-stack
+# 1. Let Auto Sync apply jobs finish (Jobs → Active); the command refuses otherwise.
+docker compose stop subtitle-translator
+# 2. From the v1.4 image, on the stopped data: discards restricted audio
+#    candidates (as the Discard action does) and expires unconfirmed Auto Sync
+#    apply plans. Prints what it changed; running it again changes nothing.
+docker compose run --rm --no-deps subtitle-translator subtitle-web prepare-rollback
+# 3. Start the older image (step 18)
+ST_IMAGE_TAG=v1.3.1 docker compose up -d --no-build
+```
+
+It keeps operations, jobs, backups and their history; applied results stay
+applied; analyses recorded by v1.3.x keep the behaviour they were made under,
+and consistent v1.4.0 results stay available. Discarded results can be
+analyzed again after the rollback, under v1.3.x rules, so do not apply such a
+subtitle without checking it in playback. Subtitles replaced under v1.4.0
+stay as they are; each has a verified backup in History. The extra
+`localized` data in analysis records and the `review` entry in job
+parameters are ignored by v1.3.x. Set `ST_IMAGE_TAG=v1.3.1` in `.env` (or
+retag the image as `local`) so later commands keep using it.
+
+On the way up, apply plans and queued apply jobs created by v1.3.x fail
+safely per item under v1.4.0 (their audio analyses are *not evaluated*):
+confirm or let them finish before upgrading.
 
 ## 15. Back up application data
 
@@ -565,6 +583,9 @@ ST_IMAGE_TAG=previous docker compose up -d --no-build
 
 If the new version changed the database, also restore the backup taken before
 the update (step 16).
+
+Rolling back from **v1.4** to v1.3.x needs no restore, but run
+`subtitle-web prepare-rollback` first ([§14f](#14f-update-to-v140-localized-sync-verification)).
 
 Rolling back from **v1.3** needs no restore: v1.2 opens the upgraded
 database and ignores `sync_analyses` and the two new nullable columns

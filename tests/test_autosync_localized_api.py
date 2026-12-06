@@ -340,3 +340,65 @@ def test_reference_subtitle_method_keeps_its_behaviour(api: Any, movie: Path) ->
     assert plan["executable"] and "review" not in plan
     assert abs(analysis["offset_ms"] - (-3200)) <= 100
     assert analysis["scale"] == pytest.approx(25 / NTSC, abs=1e-5)
+
+
+def test_prepare_rollback_leaves_nothing_v13_would_apply_unrestricted(
+    api: Any, movie: Path
+) -> None:
+    """Before a rollback to v1.3.x (which ignores the localized result), results that
+    v1.4.0 restricts are discarded and open apply plans expire; history stays."""
+    from subtitle_web.rollback import RollbackRefused, prepare_rollback
+
+    config, db = api.services.config, api.services.db
+    target = movie / TARGET
+    original = target.read_bytes()
+    iid = item_id(api)
+    # A consistent result and a v1.3.x result keep the behaviour they were made under.
+    ok = analyze(api, iid, AUDIO)
+    set_localized(api, ok["analysis_id"], "consistent")
+    ok_plan, _ = apply(api, ok["analysis_id"])
+    summary = prepare_rollback(db, config.sync_dir)
+    assert summary["discarded"] == {} and summary["plans_expired"] == 1
+    assert api.get(f"/api/sync/analyses/{ok['analysis_id']}").json()["status"] == "finished"
+    expired = confirm(api, ok_plan)
+    assert expired.status_code != 201 and "expired" in expired.json()["detail"]
+    set_localized(api, ok["analysis_id"], None)
+    assert prepare_rollback(db, config.sync_dir)["discarded"] == {}
+
+    for status in ("ambiguous", "insufficient", "mismatch"):
+        analysis = analyze(api, iid, AUDIO)
+        set_localized(api, analysis["analysis_id"], status)
+        plan, _ = apply(api, analysis["analysis_id"])
+        candidate = (
+            config.sync_dir / api.services.sync.get_row(analysis["analysis_id"])["candidate_name"]
+        )
+        assert candidate.exists()
+        summary = prepare_rollback(db, config.sync_dir)
+        assert summary["discarded"] == {status: 1}
+        assert summary["discarded_ids"] == [analysis["analysis_id"]]
+        view = api.get(f"/api/sync/analyses/{analysis['analysis_id']}").json()
+        assert view["status"] == "discarded" and not view["applicable"]
+        assert not candidate.exists()
+        refused = confirm(api, plan, acknowledged=True)
+        assert refused.status_code != 201
+        # Running it again changes nothing more.
+        assert prepare_rollback(db, config.sync_dir) == {
+            "discarded": {},
+            "discarded_ids": [],
+            "plans_expired": 0,
+        }
+    assert target.read_bytes() == original
+
+    # It refuses while an Auto Sync apply job is unfinished.
+    analysis = analyze(api, iid, AUDIO)
+    set_localized(api, analysis["analysis_id"], "ambiguous")
+    plan, _ = apply(api, analysis["analysis_id"])
+    assert confirm(api, plan, acknowledged=True).status_code == 201
+    with pytest.raises(RollbackRefused, match="not finished"):
+        prepare_rollback(db, config.sync_dir)
+    assert api.get(f"/api/sync/analyses/{analysis['analysis_id']}").json()["status"] == "finished"
+    api.run_jobs()
+    assert prepare_rollback(db, config.sync_dir)["discarded"] == {}  # applied, kept as applied
+    with db.connect() as conn:
+        kept = conn.execute("SELECT COUNT(*) FROM subtitle_backups").fetchone()[0]
+    assert kept >= 1
