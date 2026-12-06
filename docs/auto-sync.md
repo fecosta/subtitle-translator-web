@@ -1047,6 +1047,34 @@ not known without playback.
 - No dependency, schema, configuration, container limit, process or
   service changed. Results are stored in the existing analysis record.
 
+**Production envelope (2026-12-06).** The arm64 release candidate ran in
+disposable containers with the production compose limits (1 GiB memory,
+2 CPUs, 256 pids, read-only root, 64 MiB `/tmp`), each with its own data:
+
+| Analysis (audio) | Wall time | CPU (of 2) | Container memory, with page cache | Anonymous | Localized | Temp files | Video read |
+|---|---|---|---|---|---|---|---|
+| 130-min film, library read-only from the NAS, v1.4.0 (3 runs) | 25.8–27.1 s | 0.73–0.77 | 528–1017 MiB | 362–382 MiB | 0.12 s | < 0.3 MiB | 1.00× the file |
+| Same, v1.3.1 (3 runs) | 25.9–26.1 s | 0.75–0.77 | 710–884 MiB | 340–382 MiB | — | < 0.3 MiB | 1.00× |
+| 2-hour film, NAS read-only, v1.4.0 (2 runs) | 31.2–31.4 s | 0.64 | 699–1024 MiB | 341–359 MiB | 0.11 s | 0.15 MiB | 1.008× |
+| Same, v1.3.1 | 30.4 s | 0.61 | 867 MiB | 371 MiB | — | 0.15 MiB | 1.008× |
+| 130-min film, local copies (consistent, end cut, muted stretch) | 20.6–21.6 s | 0.78–0.81 | 771–865 MiB | 347–380 MiB | 0.13–0.14 s | < 0.3 MiB | local |
+| Sitcom episodes, local copies | 5.3–6.3 s | 0.62–0.65 | 615–743 MiB | 129–147 MiB | 0.03 s | < 0.1 MiB | local |
+
+- No analysis was OOM-killed or failed. The memory the application holds
+  (anonymous) is the same in both versions. The page cache of reading a
+  1 GB video varies from run to run. In the first v1.4.0 container, right
+  after its first library scan, it filled the container to the 1 GiB limit
+  and the kernel reclaimed cache (memory events `max` 250 and 316, no
+  `oom`). The results were unchanged, and three later v1.4.0 runs stayed
+  at 528–699 MiB.
+- The classifications matched the evaluation: the accepted film consistent
+  (−990 ms, 40 of 40 windows), its end-cut copy a potential mismatch in the
+  last 3 sections, the copy with 12 % of the audio muted *insufficient* (1
+  section unmeasured), a dense sitcom episode moved by 1.5 s ambiguous, the
+  other episode consistent. The 2-hour film is *low quality* in both
+  versions (its global result is unchanged).
+- Cancelling a running analysis left no process or temporary file.
+
 ### Independent review
 
 The implementation had one review, by another model from the same vendor.

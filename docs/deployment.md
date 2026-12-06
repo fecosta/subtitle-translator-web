@@ -462,10 +462,9 @@ v1.4.0 adds a localized consistency check to Auto Sync's audio method and
 review rules for the results it cannot verify
 ([auto-sync.md](auto-sync.md#localized-consistency-verification-v140)).
 
-- **Baseline**: v1.4.0 is built on v1.3.1 (commit `c9a23fe`). Deploy it only
-  after v1.3.1 has passed its playback acceptance and has been merged
-  ([§14e](#14e-update-to-v131-audio-assessment)); merging v1.4.0 brings the
-  v1.3.1 commits with it.
+- **Baseline**: v1.4.0 is built on the merged and deployed v1.3.1
+  ([§14e](#14e-update-to-v131-audio-assessment)), which the product owner
+  accepted in playback.
 - **Unchanged**: dependencies, database schema (the localized result is
   stored in the existing analysis record), configuration, compose, limits,
   secrets, ports, the sequential job model. No new process, service or model.
@@ -475,6 +474,16 @@ review rules for the results it cannot verify
   synchronized are not re-judged, and their backups stay restorable.
 - **Resources**: the localized check reuses the decoded speech: about 0.1 s
   per film and at most about 20 MiB of extra allocations; no extra NAS read.
+  Under the compose limits, a 130-minute film from the NAS took 26–27 s, as
+  with v1.3.1, with the same anonymous memory (about 380 MiB)
+  ([auto-sync.md](auto-sync.md#resources-1)).
+- **Rollback rehearsal** (disposable copy of the production data): v1.3.1 on
+  unprepared v1.4.0 data offered a potential mismatch for replacement and
+  ran a review-required plan without its acknowledgment. After
+  `prepare-rollback` it offered neither: the restricted results were
+  discarded, the open plans expired, the consistent result and the v1.3.x
+  analysis stayed available, and no row or backup file was removed. Rolling
+  forward to v1.4.0 again worked.
 
 Update procedure: steps 1–5 and 7–11 of [§14d](#14d-update-to-v13-auto-sync),
 with the v1.4.0 release in step 1. In step 5, the current image is the
