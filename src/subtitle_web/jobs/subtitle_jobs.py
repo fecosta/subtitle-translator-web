@@ -190,8 +190,12 @@ def _change(ctx: Any, kind: str, params: dict[str, Any], item: dict[str, Any], p
         reason = f"before timing adjustment ({params['offset_ms']:+d} ms)"
     elif kind == "sync_apply":
         # The plan checked these when it was built; the job may run much later.
+        review = ctx.job["params"].get("review") or {}
+        acknowledged = bool(review.get("acknowledged")) and (
+            review.get("analysis_id") == params["analysis_id"]
+        )
         why = (
-            deps.sync.apply_blocker(params["analysis_id"])
+            deps.sync.apply_blocker(params["analysis_id"], acknowledged=acknowledged)
             if deps.sync is not None
             else "Auto Sync is unavailable"
         )

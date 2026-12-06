@@ -31,6 +31,10 @@ The product owner accepted it in playback on 2026-12-05 (12 of 12
 checkpoints better on 3 media); release and deployment are recorded below. See
 [v1.3.1](#v131-real-media-audio-assessment-correction-2026-12-02) below.
 
+**v1.4.0 (localized sync verification)** is on branch
+`feat/v1.4-localized-sync-verification`, on top of the merged v1.3.1. See
+[v1.4.0](#v140-localized-sync-verification-2026-12-0506) below.
+
 ## Stages
 
 - [x] 1. Repository and host investigation (read-only)
@@ -345,6 +349,50 @@ Branch `fix/v1.3.1-audio-sync-quality`, from `0f9891b`. Details and figures:
       (check the last minutes in playback).
 
 Not claimed: synchronization accuracy beyond the evaluated media.
+
+## v1.4.0 Localized sync verification (2026-12-05/06)
+
+Details and figures: [auto-sync.md](auto-sync.md#localized-consistency-verification-v140);
+research: [research/hybrid-auto-sync-feasibility.md](research/hybrid-auto-sync-feasibility.md).
+
+- [x] Research (read-only, 8 media, calibration and evaluation kept apart):
+      v1.3.1 accepted every 4 s end cut it could align; a VAD-only check in
+      5 % windows (method B) caught them. Whisper was studied and not
+      implemented.
+- [x] Localized assessment (method B, thresholds unchanged): about 20
+      sections, consistent / potential mismatch / ambiguous / insufficient /
+      not evaluated, stored with the analysis (policy version 1). Two
+      conservative departures: a mismatch wins over missing evidence, and a
+      section without measured evidence is insufficient.
+- [x] Review policy, enforced by the server at plan time and again right
+      before replacing: consistent → ordinary workflow and batch;
+      ambiguous / insufficient → individual review with a recorded
+      acknowledgment, never in a batch; potential mismatch, older or
+      unrecognized results → preview and download only. Global rejection
+      is never overridden; reference-subtitle methods unchanged.
+- [x] Interface: global and localized results apart, a keyboard timeline
+      with patterns and labels, section details with playback checkpoints,
+      the acknowledgment checkbox, a batch eligibility column.
+- [x] Evaluation on the research's 499 cases, structurally valid: 53 / 53
+      end cuts the global assessment accepts are potential mismatches; 0
+      correct alignments are; 106 / 124 consistent and 18 ambiguous (one
+      dense sitcom), so 101 of 117 positive candidates are batch-eligible
+      and 16 need individual review; 4 % blocks 18 / 82 caught and 40 / 82
+      ambiguous; 0 / 99 negatives applicable; 40 / 40 reference-subtitle
+      cases identical to v1.3.1. Re-run on the integrated tree: identical.
+- [x] One independent review (another model from the same vendor; limited
+      independence) and one remediation pass.
+- [x] Rollback safety: `subtitle-web prepare-rollback` discards the results
+      v1.3.x would not restrict and expires open apply plans; rehearsed on
+      a copy of the production data (see deployment.md §14f).
+- [x] Production envelope: the arm64 candidate under the compose limits,
+      real films read-only from the NAS: same time and anonymous memory as
+      v1.3.1, the video read once, no OOM.
+- [x] Tests: 471 passed, 15 browser tests passed, ruff and `node --check`
+      clean.
+
+Not claimed: localized accuracy beyond the evaluated (synthetic) errors;
+v1.4.0 operational acceptance by the product owner is a separate gate.
 
 ## Consolidated review (2026-11-28/29)
 

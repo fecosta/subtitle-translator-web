@@ -436,6 +436,7 @@ class JobStore:
         openai_configured: bool,
         override_confirmed: bool = False,
         request_hash: str | None = None,
+        review_acknowledged: bool = False,
     ) -> CreatedJob:
         # What the key stands for: by default the confirmed plan. A request that
         # builds its plan itself (Auto Sync analysis) passes the hash of what it
@@ -485,6 +486,16 @@ class JobStore:
                 raise JobError(
                     "This plan retranslates although target-language subtitles exist; "
                     "confirm the override explicitly",
+                    status_code=409,
+                )
+            review = body.get("review") if kind == "sync_apply" else None
+            if review and not review_acknowledged:
+                # v1.4.0: a result whose localized synchronization could not be
+                # verified is replaced only after an explicit, individual
+                # acknowledgment (never as part of a batch).
+                raise JobError(
+                    "This result needs individual review: acknowledge that its localized "
+                    "synchronization could not be verified",
                     status_code=409,
                 )
             if paid and not openai_configured:
@@ -563,6 +574,17 @@ class JobStore:
                     ),
                     "scope": body.get("scope"),
                     "job": body.get("job_params"),
+                    "review": (
+                        {
+                            "analysis_id": review["analysis_id"],
+                            "status": review["status"],
+                            "policy": review["policy"],
+                            "acknowledged": True,
+                            "acknowledged_at": _now(),
+                        }
+                        if review
+                        else None
+                    ),
                 },
                 plan_id=plan["id"],
                 paid=paid,
@@ -632,6 +654,14 @@ class JobStore:
                     "warning",
                     "Retranslation override confirmed despite existing target-language "
                     f"subtitles: {body['override']['reason']}",
+                )
+            if review:
+                self._event(
+                    conn,
+                    job_id,
+                    "warning",
+                    f"Individual review acknowledged ({review['label'].lower()}): "
+                    f"{review['statement']}",
                 )
             if body.get("budget_usd") is not None:
                 self._event(

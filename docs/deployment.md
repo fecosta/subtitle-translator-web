@@ -456,6 +456,98 @@ Then, in the browser (MacBook):
    affects only the end of the subtitle is not detected
    ([known limitations](auto-sync.md#known-limitations-when-synchronization-is-unreliable)).
 
+## 14f. Update to v1.4.0 (localized sync verification)
+
+v1.4.0 adds a localized consistency check to Auto Sync's audio method and
+review rules for the results it cannot verify
+([auto-sync.md](auto-sync.md#localized-consistency-verification-v140)).
+
+- **Baseline**: v1.4.0 is built on the merged and deployed v1.3.1
+  ([§14e](#14e-update-to-v131-audio-assessment)), which the product owner
+  accepted in playback.
+- **Unchanged**: dependencies, database schema (the localized result is
+  stored in the existing analysis record), configuration, compose, limits,
+  secrets, ports, the sequential job model. No new process, service or model.
+- **Behaviour on upgrade**: audio analyses recorded by v1.3.x show
+  *Localized verification not performed* and can no longer be applied;
+  analyze again. Reference-subtitle analyses are unaffected. Subtitles already
+  synchronized are not re-judged, and their backups stay restorable.
+- **Resources**: the localized check reuses the decoded speech: about 0.1 s
+  per film and at most about 20 MiB of extra allocations; no extra NAS read.
+  Under the compose limits, a 130-minute film from the NAS took 26–27 s, as
+  with v1.3.1, with the same anonymous memory (about 380 MiB)
+  ([auto-sync.md](auto-sync.md#resources-1)).
+- **Rollback rehearsal** (disposable copy of the production data): v1.3.1 on
+  unprepared v1.4.0 data offered a potential mismatch for replacement and
+  ran a review-required plan without its acknowledgment. After
+  `prepare-rollback` it offered neither: the restricted results were
+  discarded, the open plans expired, the consistent result and the v1.3.x
+  analysis stayed available, and no row or backup file was removed. Rolling
+  forward to v1.4.0 again worked.
+
+Update procedure: steps 1–5 and 7–11 of [§14d](#14d-update-to-v13-auto-sync),
+with the v1.4.0 release in step 1. In step 5, the current image is the
+previous release (v1.3.1 once it is deployed):
+
+```bash
+docker tag subtitle-translator-web:local subtitle-translator-web:previous   # v1.3.1
+docker compose exec subtitle-translator python -c "import subtitle_web; print(subtitle_web.__version__)"   # after step 9: 1.4.0
+```
+
+Then, in the browser (MacBook):
+
+1. Settings → System shows version 1.4.0 and *Auto Sync* available.
+2. Open the Auto Sync result of an earlier audio analysis: it reads
+   *Localized verification not performed*, *Fresh analysis required*, and
+   *Apply* is disabled. Download still works.
+3. Analyze, with the video audio, a movie whose subtitle is believed
+   correct. The result shows the global alignment and, separately,
+   *Localized consistency* with a timeline of about 20 sections. Select a
+   section with the keyboard (Tab, Enter) and read its details.
+4. Analyze a dense-dialogue episode (a sitcom). If it is *ambiguous*, the
+   button reads *Review and apply with backup…* and the plan requires the
+   individual-review checkbox. Cancel the plan without confirming.
+5. In a batch review, results that need individual review cannot be
+   selected, and *Select all applicable* leaves them out.
+6. Playback acceptance before any real replacement:
+   [auto-sync.md](auto-sync.md#reading-the-result). Download the copy, play
+   the video from each checkpoint shown and at the beginning, middle and end,
+   and apply only a copy that is clearly better.
+
+**Rollback** to `:v1.3.1` (or `:v1.3.0`): no data restore, but one
+preparation step. v1.3.x ignores the localized result, so it would treat a
+result that v1.4.0 does not offer (potential mismatch) or keeps for
+individual review as an ordinary, batch-eligible candidate, and it would
+confirm an apply plan without its review acknowledgment. `subtitle-web
+prepare-rollback` (v1.4.0) removes both, and it runs while no version is
+accepting requests:
+
+```bash
+cd ~/subtitle-translator-stack
+# 1. Let Auto Sync apply jobs finish (Jobs → Active); the command refuses otherwise.
+docker compose stop subtitle-translator
+# 2. From the v1.4 image, on the stopped data: discards restricted audio
+#    candidates (as the Discard action does) and expires unconfirmed Auto Sync
+#    apply plans. Prints what it changed; running it again changes nothing.
+docker compose run --rm --no-deps subtitle-translator subtitle-web prepare-rollback
+# 3. Start the older image (step 18)
+ST_IMAGE_TAG=v1.3.1 docker compose up -d --no-build
+```
+
+It keeps operations, jobs, backups and their history; applied results stay
+applied; analyses recorded by v1.3.x keep the behaviour they were made under,
+and consistent v1.4.0 results stay available. Discarded results can be
+analyzed again after the rollback, under v1.3.x rules, so do not apply such a
+subtitle without checking it in playback. Subtitles replaced under v1.4.0
+stay as they are; each has a verified backup in History. The extra
+`localized` data in analysis records and the `review` entry in job
+parameters are ignored by v1.3.x. Set `ST_IMAGE_TAG=v1.3.1` in `.env` (or
+retag the image as `local`) so later commands keep using it.
+
+On the way up, apply plans and queued apply jobs created by v1.3.x fail
+safely per item under v1.4.0 (their audio analyses are *not evaluated*):
+confirm or let them finish before upgrading.
+
 ## 15. Back up application data
 
 `subtitle-web backup` takes a consistent online snapshot: it uses the SQLite
@@ -500,6 +592,9 @@ ST_IMAGE_TAG=previous docker compose up -d --no-build
 
 If the new version changed the database, also restore the backup taken before
 the update (step 16).
+
+Rolling back from **v1.4** to v1.3.x needs no restore, but run
+`subtitle-web prepare-rollback` first ([§14f](#14f-update-to-v140-localized-sync-verification)).
 
 Rolling back from **v1.3** needs no restore: v1.2 opens the upgraded
 database and ignores `sync_analyses` and the two new nullable columns

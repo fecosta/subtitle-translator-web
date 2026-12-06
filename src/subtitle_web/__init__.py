@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from importlib import metadata
 
-__version__ = "1.3.1"
+__version__ = "1.4.0"
 
 #: Exact CLI commit this application was implemented and validated against.
 CLI_REFERENCE_COMMIT = "18e61a64f468a139c04a34f884b76705509e5737"

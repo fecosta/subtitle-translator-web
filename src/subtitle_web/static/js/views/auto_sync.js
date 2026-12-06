@@ -32,6 +32,127 @@ export function outcomeBadge(analysis) {
 
 const pct = (value) => (value === null || value === undefined ? "—" : `${Math.round(value * 100)}%`);
 
+// v1.4.0: localized consistency, judged by the server separately from the global alignment.
+export const LOCAL = {
+  consistent: ["Locally consistent", "success", "Consistent"],
+  mismatch: ["Potential localized mismatch", "danger", "Potential mismatch"],
+  ambiguous: ["Ambiguous localized evidence", "warning", "Ambiguous"],
+  insufficient: ["Insufficient localized evidence", "muted", "Insufficient evidence"],
+  not_evaluated: ["Localized verification not performed", "muted", "Not evaluated"],
+};
+
+/** h:mm:ss on the video timeline. */
+const clock = (ms) => {
+  const v = Math.max(0, Math.floor((ms || 0) / 1000));
+  return `${Math.floor(v / 3600)}:${String(Math.floor((v % 3600) / 60)).padStart(2, "0")}:${String(v % 60).padStart(2, "0")}`;
+};
+
+/** The localized check describes an accepted alignment; a rejected one is not explained by it. */
+const localizedShown = (a) => Boolean(a.localized) && (a.outcome === "candidate" || a.outcome === "in_sync");
+
+export function localizedBadge(a) {
+  if (!localizedShown(a)) return "";
+  const [label, tone] = LOCAL[a.localized.status] || [a.localized.label, "muted"];
+  return badge(label, tone, "", "badge-dot");
+}
+
+/** What the result allows, as the server decided it: [text, tone]. */
+export function reviewState(a) {
+  const tier = a.review?.tier;
+  if (a.status === "applied") return ["Applied", "success"];
+  if (!tier) return [a.outcome === "in_sync" ? "Nothing to apply" : "Not applicable", "muted"];
+  if (a.current?.changed || a.expired || a.status !== "finished") return ["Not applicable now", "muted"];
+  if (tier === "ordinary") return [a.localized ? "Eligible for batch approval" : "Eligible for approval", "success"];
+  if (tier === "individual") return ["Individual review required", "warning"];
+  return a.localized?.status === "mismatch" ? ["Replacement not offered", "danger"] : ["Analyze again", "muted"];
+}
+
+function sectionDetail(s) {
+  const dev = s.deviation_seconds;
+  return html`<dl class="kv small" data-loc-detail="${s.index}">
+    <dt>Section</dt><dd>${s.index} · entries ${s.first_entry}–${s.last_entry}</dd>
+    <dt>Video time</dt><dd class="mono">${clock(s.start_ms)} – ${clock(s.end_ms)}</dd>
+    <dt>Result</dt><dd>${badge(LOCAL[s.status][2], LOCAL[s.status][1])} ${s.reason}</dd>
+    ${dev !== null && dev !== undefined ? html`<dt>Local deviation</dt><dd>fits the speech best ${Math.abs(dev).toFixed(1)} s
+      ${dev > 0 ? "later" : "earlier"} than the correction</dd>` : ""}
+    ${s.subtitle_seconds !== null && s.subtitle_seconds !== undefined ? html`<dt>Speech evidence</dt><dd>${s.speech_seconds ?? "—"} s of
+      detected speech under ${s.subtitle_seconds} s of subtitle time</dd>` : ""}
+    ${s.checkpoint_ms !== null && s.checkpoint_ms !== undefined ? html`<dt>Playback checkpoint</dt><dd><strong class="mono">${clock(s.checkpoint_ms)}</strong>
+      <span class="muted">(watch from here with the synchronized copy)</span></dd>` : ""}
+  </dl>`;
+}
+
+/** Sections of the subtitle on the video timeline: colour, pattern and text for each result. */
+function localizedTimeline(a) {
+  const sections = a.localized?.sections || [];
+  if (!sections.length) return "";
+  const end = Math.max((a.media?.duration || 0) * 1000, ...sections.map((s) => s.end_ms)) || 1;
+  const x = (ms) => Math.min(100, Math.max(0, (ms / end) * 100)).toFixed(3);
+  const present = Object.keys(LOCAL).filter((k) => sections.some((s) => s.status === k));
+  return html`<div class="loc-timeline" data-loc-timeline>
+    <div class="loc-track" role="group" aria-label="Localized consistency of ${sections.length} subtitle sections on the video timeline">
+      ${sections.map((s) => html`<button type="button" class="loc-seg loc-${s.status}" data-loc-section="${s.index}" aria-pressed="false"
+        data-x="${x(s.start_ms)}" data-w="${Math.max(0.4, x(s.end_ms) - x(s.start_ms)).toFixed(3)}"
+        aria-label="Section ${s.index}, ${clock(s.start_ms)} to ${clock(s.end_ms)}: ${LOCAL[s.status][2]}"
+        title="${clock(s.start_ms)}–${clock(s.end_ms)} · ${LOCAL[s.status][2]}"></button>`)}</div>
+    <div class="loc-axis small muted"><span>0:00:00</span><span>${clock(end / 2)}</span><span>${clock(end)}</span></div>
+    <ul class="loc-legend xsmall">${present.map((k) => html`<li><span class="loc-swatch loc-${k}" aria-hidden="true"></span>${LOCAL[k][2]}
+      (${sections.filter((s) => s.status === k).length})</li>`)}
+      <li><span class="loc-swatch loc-gap" aria-hidden="true"></span>No subtitle entries</li></ul>
+  </div>`;
+}
+
+/** Localized consistency: summary, timeline, problem sections and their details. */
+export function localizedPanel(a) {
+  const l = a.localized;
+  if (!localizedShown(a)) return "";
+  const problems = (l.sections || []).filter((s) => s.status === "mismatch" || s.status === "ambiguous");
+  const first = problems[0] || (l.sections || []).find((s) => s.status === "insufficient");
+  return html`<section class="stack-sm loc-panel" data-localized data-loc-status="${l.status}" aria-labelledby="loc-title-${a.analysis_id}">
+    <div class="section-head"><h3 id="loc-title-${a.analysis_id}">Localized consistency</h3>${localizedBadge(a)}</div>
+    <p class="small">${l.summary}</p>
+    ${localizedTimeline(a)}
+    ${l.sections?.length ? html`<div class="loc-detail" data-loc-details aria-live="polite">${first ? sectionDetail(first)
+      : html`<p class="small muted">Select a section of the timeline to see its details.</p>`}</div>` : ""}
+    ${problems.length ? html`<details class="refine" data-loc-problems><summary>${problems.length} section(s) to check in playback</summary>
+      <ul class="plain-list small">${problems.map((s) => html`<li><button type="button" class="btn btn-xs btn-ghost" data-loc-section="${s.index}">
+        ${clock(s.start_ms)} – ${clock(s.end_ms)}</button> ${LOCAL[s.status][2]}${s.deviation_seconds !== null && s.deviation_seconds !== undefined
+          ? ` · fits ${Math.abs(s.deviation_seconds).toFixed(1)} s ${s.deviation_seconds > 0 ? "later" : "earlier"}` : ""}</li>`)}</ul></details>` : ""}
+    <p class="muted xsmall">Each section (about 5% of the entries) is aligned on its own against the detected speech. This checks
+      timing patterns, not what is said, and a consistent result does not guarantee perfect playback.</p>
+  </section>`;
+}
+
+/** Section details follow clicks on the timeline (or the problem list), inside ``root``. */
+export function bindLocalized(root, getAnalysis) {
+  return on(root, "click", "[data-loc-section]", (_ev, el) => {
+    const a = getAnalysis();
+    const s = a?.localized?.sections?.find((x) => String(x.index) === el.dataset.locSection);
+    const box = root.querySelector("[data-loc-details]");
+    if (!s || !box) return;
+    setHTML(box, sectionDetail(s));
+    root.querySelectorAll(".loc-seg[aria-pressed]").forEach((b) => b.setAttribute("aria-pressed", "false"));
+    root.querySelector(`.loc-seg[data-loc-section="${s.index}"]`)?.setAttribute("aria-pressed", "true");
+  });
+}
+
+/** What the localized assessment requires before replacement (server decision). */
+function reviewCallout(a) {
+  const r = a.review || {};
+  if (a.status !== "finished" || !r.tier || r.tier === "ordinary") return "";
+  if (r.tier === "individual") {
+    return callout("warning", html`<strong>Individual review required.</strong> ${a.localized?.summary || ""}
+      Preview and download are available; replacing the subtitle needs an explicit acknowledgment, one result at a time.
+      Check it in playback.`);
+  }
+  if (a.localized?.status === "mismatch") {
+    return callout("danger", html`<strong>Replacement not offered.</strong> Part of the subtitle may need a different correction
+      (potential localized mismatch). Download the copy to inspect the marked sections in playback, try another reference, or adjust
+      the timing manually.`);
+  }
+  return callout("warning", html`<strong>Fresh analysis required.</strong> ${r.reason}`);
+}
+
 function speedText(a) {
   if (!a.scale || Math.abs(a.scale - 1) < 1e-12) return ["No change", "no frame-rate correction"];
   const detail = (a.scale_label || "").match(/\((.*)\)/);
@@ -155,7 +276,8 @@ export function syncResult(a) {
   const d = a.displacement_ms || {};
   const reasonTone = { candidate: "success", in_sync: "info", failed: "danger", low_quality: "warning", ambiguous: "warning" }[a.outcome] || "info";
   return html`<div class="stack-sm" data-sync-result data-outcome="${a.outcome}">
-    <div class="results-meta">${outcomeBadge(a)}
+    <div class="results-meta">${localizedShown(a) ? html`<span class="muted small">Global</span>` : html`<span class="visually-hidden">Global alignment:</span>`}${outcomeBadge(a)}
+      ${localizedShown(a) && measured ? html`<span class="muted small">Localized</span>${localizedBadge(a)}` : ""}
       ${a.status === "applied" ? badge("Applied", "success") : ""}
       ${a.status === "discarded" ? badge("Discarded", "muted") : ""}
       ${a.expired ? badge("Expired: analyze again", "warning") : ""}
@@ -168,7 +290,7 @@ export function syncResult(a) {
       ? callout(reasonTone === "success" ? "info" : reasonTone, a.reasons?.length > 1
         ? html`<ul class="sync-reasons">${a.reasons.map((r) => html`<li>${r}</li>`)}</ul>` : a.reasons?.[0] || a.message) : ""}
     ${measured ? html`<div class="stat-row" data-sync-stats>
-        <div class="stat ${a.outcome === "candidate" ? "stat-accent" : ""}"><span>Offset</span><strong data-stat="offset">${fmtOffset(a.offset_ms)}</strong>
+        <div class="stat ${a.outcome === "candidate" && a.review?.tier !== "blocked" ? "stat-accent" : ""}"><span>Offset</span><strong data-stat="offset">${fmtOffset(a.offset_ms)}</strong>
           <small>${weak ? "best alignment found; not recommended"
             : a.offset_ms > 0 ? "subtitles later (delay)" : a.offset_ms < 0 ? "subtitles earlier (advance)" : "no shift"}</small></div>
         <div class="stat"><span>Speed</span><strong data-stat="scale">${speed}</strong><small>${speedNote}</small></div>
@@ -179,12 +301,15 @@ export function syncResult(a) {
         : html`<div class="stat"><span>${a.method === "audio" ? "Overlap with speech" : "Overlap with reference"}</span>
             <strong>${pct(ev.overlap_before)} → ${pct(ev.overlap_after)}</strong><small>of subtitle time, before → after</small></div>
           <div class="stat"><span>Peak margin</span><strong>${ev.peak_margin ?? "—"}</strong><small>best vs. next-best alignment</small></div>`}
+        ${localizedShown(a) ? html`<div class="stat"><span>Localized consistency</span><strong data-stat="localized">${LOCAL[a.localized.status]?.[2] || "—"}</strong>
+            <small>${a.localized.measured !== undefined ? `${a.localized.measured} of ${a.localized.windows} parts measured` : "analyze again"}</small></div>` : ""}
         <div class="stat"><span>Raw score</span><strong class="nums">${a.score !== null && a.score !== undefined ? fmtInt(Math.round(a.score)) : "—"}</strong>
           <small>FFsubsync; not a probability</small></div></div>` : ""}
     ${measured && Object.keys(d).length ? html`<p class="small" data-sync-displacement>
         <strong>${weak ? "Best alignment found (not recommended):" : "Correction:"}</strong>
         beginning ${fmtOffset(d.beginning)} · middle ${fmtOffset(d.middle)} · end ${fmtOffset(d.end)}</p>` : ""}
     ${(a.warnings || []).map((w) => callout("warning", w))}
+    ${measured && localizedShown(a) ? html`${reviewCallout(a)}${localizedPanel(a)}` : ""}
     ${a.outcome === "candidate" || a.outcome === "in_sync" || a.outcome === "low_quality" || a.outcome === "ambiguous"
       ? html`<div><div class="section-head"><h3>${weak ? "Preview of the rejected alignment" : "Preview"}</h3><span class="preview-note">${icon("eye", { size: 14 })}
           Read-only: the library file is unchanged</span></div>${syncSamplesTable(a)}
@@ -275,6 +400,7 @@ export function autoSyncDialog(item, filename, { onStarted } = {}) {
   const updateActions = () => {
     const usable = analysis && analysis.applicable && !sources?.active_operation;
     applyButton.disabled = !usable;
+    applyButton.lastChild.textContent = analysis?.individual_review ? " Review and apply with backup…" : " Apply with backup…";
     discard.hidden = !analysis || analysis.status === "running" || analysis.status === "discarded";
     if (analysis && analysis.has_candidate) {
       download.href = `/api/sync/analyses/${analysis.analysis_id}/download`;
@@ -342,7 +468,8 @@ export function autoSyncDialog(item, filename, { onStarted } = {}) {
       <section aria-labelledby="sync-result-title"><div class="section-head"><h3 id="sync-result-title">Result</h3></div>
         <div data-sync-area aria-live="polite"></div></section>
       <p class="muted xsmall">Auto Sync searches one constant offset and, when needed, one common frame-rate correction. It cannot fix
-        subtitles that drift in steps (cuts, ads, a different edit); review the preview at the beginning, middle and end.</p>`);
+        subtitles that drift in steps (cuts, ads, a different edit). Audio results are also checked section by section, which
+      can point to a part that does not follow the correction; review the preview and play the parts it marks.</p>`);
     renderResult();
   };
 
@@ -394,6 +521,7 @@ export function autoSyncDialog(item, filename, { onStarted } = {}) {
     }
   };
 
+  bindLocalized(root, () => analysis);
   on(root, "change", "input[name=sync-ref]", () => {
     $("[data-sync-analyze]", root).disabled = !selectedRef();
   });
@@ -509,16 +637,33 @@ export function autoSyncBatchDialog({ library, selection, onStarted }) {
   return modal;
 }
 
-function resultModal(analysis, label) {
-  return openModal({
+function resultModal(analysis, label, { onStarted } = {}) {
+  const modal = openModal({
     title: "Auto Sync result",
     subtitle: html`<span class="small">${label}</span>`,
     wide: true,
     body: syncResult(analysis),
     footer: html`<button class="btn btn-ghost" data-close type="button">Close</button>
       ${analysis.has_candidate ? html`<a class="btn" href="/api/sync/analyses/${analysis.analysis_id}/download" download>
-        ${icon("download", { size: 16 })} Download synchronized copy</a>` : ""}`,
+        ${icon("download", { size: 16 })} Download synchronized copy</a>` : ""}
+      ${analysis.applicable ? html`<button class="btn btn-primary" type="button" data-sync-apply-one>${icon("shield", { size: 16 })}
+        ${analysis.individual_review ? "Review and apply this one…" : "Apply this one with backup…"}</button>` : ""}`,
   });
+  bindLocalized(modal.content, () => analysis);
+  modal.dialog.querySelector("[data-sync-apply-one]")?.addEventListener("click", async (ev) => {
+    const el = ev.currentTarget;
+    if (el.getAttribute("aria-disabled") === "true") return;
+    el.setAttribute("aria-disabled", "true");
+    try {
+      const plan = await api.post("/api/plans/sync-apply", { analysis_ids: [analysis.analysis_id] });
+      modal.close();
+      confirmPlan(plan, { onStarted });
+    } catch (error) {
+      toast(error.message, "danger");
+      el.removeAttribute("aria-disabled");
+    }
+  });
+  return modal;
 }
 
 /** Review of an analysis job: select results to apply (each needs a plan and confirmation). */
@@ -532,7 +677,9 @@ export async function mountSyncReview(container, job, { onStarted } = {}) {
     return () => {};
   }
   const analyses = data.analyses;
-  const applicable = analyses.filter((a) => a.applicable);
+  // Only results eligible for ordinary approval can be selected together (server decision).
+  const applicable = analyses.filter((a) => a.applicable && a.batch_eligible !== false);
+  const individual = analyses.filter((a) => a.applicable && a.individual_review);
   const counts = {};
   analyses.forEach((a) => {
     counts[a.outcome] = (counts[a.outcome] || 0) + 1;
@@ -540,13 +687,16 @@ export async function mountSyncReview(container, job, { onStarted } = {}) {
   setHTML(container, html`<div class="stack" data-sync-review>
     <div class="results-meta">${Object.entries(counts).map(([k, v]) => badge(`${v} ${(OUTCOME[k] || [k])[0].toLowerCase()}`, (OUTCOME[k] || [0, "muted"])[1]))}
       ${data.not_analyzed.length ? badge(`${data.not_analyzed.length} not analyzed`, "muted") : ""}</div>
+    ${individual.length ? callout("warning", html`${fmtInt(individual.length)} result(s) need individual review: their localized
+      synchronization could not be verified. Open each with <strong>Review</strong> and apply it on its own; they are never part of a
+      batch replacement.`) : ""}
     ${analyses.length ? html`<div class="table-wrap"><table class="table compact table-cards" data-sync-results>
       <thead><tr><th class="col-check"><input type="checkbox" data-sync-all aria-label="Select every applicable result"
-          ${applicable.length ? "" : "disabled"}></th><th>Subtitle</th><th>Result</th><th>Correction</th>
+          ${applicable.length ? "" : "disabled"}></th><th>Subtitle</th><th>Result</th><th>Localized</th><th>Correction</th>
         <th class="col-actions"><span class="visually-hidden">Actions</span></th></tr></thead>
       <tbody>${analyses.map((a) => html`<tr data-analysis="${a.analysis_id}">
         <td class="col-check top"><input type="checkbox" data-sync-pick="${a.analysis_id}" aria-label="Apply ${a.filename}"
-          ${a.applicable ? "" : "disabled"}></td>
+          ${applicable.includes(a) ? "" : "disabled"}></td>
         <td class="top wrap sync-subject"><div class="cell-title">${a.filename}</div>
           ${a.location ? html`<div class="cell-sub">${a.location}</div>` : ""}<div class="cell-sub">${a.reference?.label || a.method_label}</div></td>
         <td class="top wrap" data-label="Result">${outcomeBadge(a)}${a.status === "applied" ? badge("Applied", "success") : ""}
@@ -555,6 +705,14 @@ export async function mountSyncReview(container, job, { onStarted } = {}) {
           ${sectionAudio(a) && a.offset_ms !== null && a.offset_ms !== undefined
             ? html`<div class="cell-sub">Agreement ${a.agreement ?? "—"} · sections: ${sectionSummary(a)[0].toLowerCase()}</div>`
             : a.evidence?.overlap_after !== undefined ? html`<div class="cell-sub">Overlap ${pct(a.evidence.overlap_before)} → ${pct(a.evidence.overlap_after)}</div>` : ""}</td>
+        <td class="top wrap" data-label="Localized" data-sync-localized="${localizedShown(a) ? a.localized.status : "none"}">${localizedShown(a)
+          ? localizedBadge(a)
+          : html`<span class="muted small">${a.method !== "audio" ? "Not applicable (reference subtitle)"
+            : a.offset_ms !== null && a.offset_ms !== undefined ? "Not used: alignment rejected" : "—"}</span>`}
+          <div class="cell-sub" data-sync-eligibility>${(() => {
+            const [text, tone] = reviewState(a);
+            return html`<span class="text-${tone}">${text}</span>`;
+          })()}</div></td>
         <td class="top nowrap ${a.applicable ? "" : "muted"}" data-label="Correction">${a.offset_ms !== null && a.offset_ms !== undefined
           ? html`<div class="${a.applicable ? "strong" : ""} nums">${fmtOffset(a.offset_ms)}</div>
             <div class="cell-sub">${a.scale && Math.abs(a.scale - 1) > 1e-12 ? `speed ${speedText(a)[0]}` : "no speed change"}</div>` : "—"}</td>
@@ -592,7 +750,7 @@ export async function mountSyncReview(container, job, { onStarted } = {}) {
     }),
     on(container, "click", "[data-sync-view]", (_ev, el) => {
       const a = analyses.find((x) => x.analysis_id === el.dataset.syncView);
-      if (a) resultModal(a, a.label);
+      if (a) resultModal(a, a.label, { onStarted });
     }),
     on(container, "click", "[data-sync-apply-selected]", async (_ev, el) => {
       // aria-disabled keeps focus here, so the confirmation returns to this button.

@@ -19,7 +19,8 @@ v1.1 guides: [season filter, scope and recommendations](docs/season-scope-and-re
 [timing adjustment and backups](docs/subtitle-timing.md),
 [OpenSubtitles.com](docs/opensubtitles.md).
 v1.2 interface: [design system](docs/design-system.md).
-v1.3: [Auto Sync — automatic subtitle synchronization](docs/auto-sync.md).
+v1.3: [Auto Sync — automatic subtitle synchronization](docs/auto-sync.md);
+v1.4: [localized sync verification](docs/auto-sync.md#localized-consistency-verification-v140).
 
 Current production release: **v1.2.0** (`51e6801`), accepted on 2026-11-30.
 The release record, with validation, backup and rollback references, is in
@@ -66,7 +67,10 @@ The release record, with validation, backup and rollback references, is in
   and standard frame-rate drift (23.976 / 24 / 25 fps). Results are
   classified conservatively with the measured evidence shown, including the
   raw engine score, which is never presented as a confidence. The preview
-  covers the beginning, middle and end. You can download the synchronized
+  covers the beginning, middle and end. Audio results (v1.4) are also
+  checked section by section on a timeline: a part that may not follow the
+  correction (for example, the last minutes of a different cut) blocks the
+  replacement, and unverifiable results need an individual review. You can download the synchronized
   copy, or apply it through the same verified-backup replacement as manual
   timing. Batch analysis covers a selection or a season, and each result is
   reviewed before an explicitly approved apply plan.
@@ -304,8 +308,9 @@ the NAS, real media, OpenAI or OpenSubtitles.
   [docs/opensubtitles.md](docs/opensubtitles.md).
 - Manual timing adjustment is a constant offset only. Auto Sync adds global
   frame-rate drift (23.976 / 24 / 25 fps) but no piecewise alignment, so a
-  subtitle for a different cut cannot be fixed. It matches timing patterns,
-  not meaning ([docs/auto-sync.md](docs/auto-sync.md#known-limitations-when-synchronization-is-unreliable)).
+  subtitle for a different cut cannot be fixed (v1.4 can point to the part
+  that differs, but does not correct it). It matches timing patterns, not
+  meaning ([docs/auto-sync.md](docs/auto-sync.md#known-limitations-when-synchronization-is-unreliable)).
   On CIFS, atomicity and durability depend on the NAS
   ([docs/subtitle-timing.md](docs/subtitle-timing.md)).
 - If the CIFS share is remounted on the host while the container is running,

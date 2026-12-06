@@ -7,9 +7,11 @@ and classified by the application's assessment, as an analysis would be.
 
     uv run python -m tests.realmedia_eval MEDIA.tsv OUT.jsonl [CASE ...]
 
-MEDIA.tsv lists one medium per line: ``key<TAB>video path<TAB>subtitle path``. Keep the list,
-the output and the media outside the repository. The subtitle of the next line (cyclically)
-is the "unrelated subtitle" control. CASE limits the run to cases whose names start with it.
+MEDIA.tsv lists one medium per line: ``key<TAB>video path<TAB>subtitle path``, optionally
+followed by ``<TAB>path of another episode's subtitle`` (a wrong-episode control). Keep the
+list, the output and the media outside the repository. The subtitle of the next line
+(cyclically) is the "unrelated subtitle" control. CASE limits the run to cases whose names
+start with it.
 
 Positive cases are the subtitle's own timing moved by a known amount. They are scored
 against the correction found for the unchanged subtitle, whose own accuracy is not known
@@ -17,6 +19,13 @@ without watching the video. Negative cases must never become candidates. Boundar
 are smaller misfits that one correction cannot fix (part of the subtitle off by under a
 second, a short cut near the end); they measure where detection stops, and some are
 accepted by design (docs/auto-sync.md, "Known limitations").
+
+Localized cases (v1.4.0) move 4 % to 15 % of the entries by 4 s and must stay structurally
+valid: unmoved entries that the moved ones would overlap are removed (as when a scene is
+added or removed), so a structural safeguard cannot reject the copy in their place. Each
+row reports the global outcome and, separately, the localized assessment
+(``engine/localized.py``) and whether the copy has more overlapping entries than the
+original (``new_overlaps``).
 """
 
 from __future__ import annotations
@@ -33,6 +42,7 @@ from pathlib import Path
 import pysubs2
 
 from subtitle_web.engine import autosync as engine
+from subtitle_web.engine import localized as local_check
 from subtitle_web.engine import sync_worker as worker
 from subtitle_web.engine.timing import transform_srt
 from subtitle_web.sync import _parse_entries
@@ -73,6 +83,40 @@ def _move(start: float, end: float, ms: int) -> Callable[[list], list]:
     return change
 
 
+def _shift_scene(start: float, end: float, ms: int) -> Callable[[list], list]:
+    """Entries whose index lies in [start, end) move by ``ms``; unmoved entries they would
+    overlap are removed, so the copy stays a plain sequence (structurally valid)."""
+
+    def change(events: list) -> list:
+        n = len(events)
+        moved = [e for i, e in enumerate(events) if start * n <= i < end * n]
+        if not moved:
+            return events
+        for e in moved:
+            e.start, e.end = max(0, e.start + ms), max(0, e.end + ms)
+        a, b = min(e.start for e in moved), max(e.end for e in moved)
+        keep = [
+            e
+            for i, e in enumerate(events)
+            if start * n <= i < end * n or e.end <= a or e.start >= b
+        ]
+        return sorted(keep, key=lambda e: e.start)
+
+    return change
+
+
+def overlaps(data: bytes) -> int:
+    """Entries that start before an earlier entry (by start) has ended: a structural
+    property of the copy."""
+    subs = pysubs2.SSAFile.from_string(_parse_entries(data)[0], format_="srt")
+    count, shown_until = 0, None
+    for e in sorted(subs.events, key=lambda e: e.start):
+        if shown_until is not None and e.start < shown_until:
+            count += 1
+        shown_until = e.end if shown_until is None else max(shown_until, e.end)
+    return count
+
+
 def _drift(factor: float) -> Callable[[list], list]:
     def change(events: list) -> list:
         for e in events:
@@ -82,7 +126,9 @@ def _drift(factor: float) -> Callable[[list], list]:
     return change
 
 
-def cases(data: bytes, other: bytes, seconds: float = 7200.0) -> list[dict]:
+def cases(
+    data: bytes, other: bytes, seconds: float = 7200.0, wrong: bytes | None = None
+) -> list[dict]:
     """(name, kind, subtitle bytes, (scale, offset) applied to the subtitle's own timing).
 
     ``seconds`` is the running time, for the boundary drift of 1.5 s over the whole video.
@@ -128,6 +174,19 @@ def cases(data: bytes, other: bytes, seconds: float = 7200.0) -> list[dict]:
         "drift 1.5 s over the running time": _drift(1 + 1.5 / seconds),
     }
     out += [{"case": k, "kind": "boundary", "data": _edit(data, v)} for k, v in boundary.items()]
+    localized = {
+        "end cut: last 10 % -4 s": _shift_scene(0.9, 1.01, -4000),
+        "end cut: last 15 % -4 s": _shift_scene(0.85, 1.01, -4000),
+        "block 4 % beginning +4 s": _shift_scene(0.06, 0.10, 4000),
+        "block 4 % beginning -4 s": _shift_scene(0.06, 0.10, -4000),
+        "block 4 % middle +4 s": _shift_scene(0.48, 0.52, 4000),
+        "block 4 % middle -4 s": _shift_scene(0.48, 0.52, -4000),
+        "block 4 % near end +4 s": _shift_scene(0.92, 0.96, 4000),
+        "block 4 % near end -4 s": _shift_scene(0.92, 0.96, -4000),
+    }
+    out += [{"case": k, "kind": "localized", "data": _edit(data, v)} for k, v in localized.items()]
+    if wrong is not None:
+        out.append({"case": "wrong episode (same series)", "kind": "negative", "data": wrong})
     return out
 
 
@@ -199,6 +258,11 @@ def run_case(reference: object, data: bytes | None, work: Path) -> dict:
         max_offset_seconds=MAX_OFFSET,
         crosscheck_result=check,
     )
+    # v1.4.0: the localized assessment, exactly as the worker and the application make it.
+    measured = worker.localized(
+        reference, worker.corrected_entries(target, offset_ms, float(scale))
+    )
+    local = local_check.assess(measured)
     return {
         "outcome": verdict.outcome,
         "reasons": verdict.reasons,
@@ -210,6 +274,18 @@ def run_case(reference: object, data: bytes | None, work: Path) -> dict:
         "sections": [(s["section"], s["retained"]) for s in proof["sections"]],
         "edge_spread_seconds": (engine.edge_spread(proof["sections"]) or (None,))[0],
         "seconds": proof.get("reference_seconds"),
+        "crosscheck": check[0],
+        "localized": local["status"],
+        "localized_sections": "".join(s["status"][0] for s in local["sections"]),
+        "localized_windows": [
+            local.get("windows"),
+            local.get("measured"),
+            local.get("disagreeing"),
+        ],
+        "localized_seconds": measured.get("seconds"),
+        "review_tier": local_check.TIERS[local["status"]]
+        if verdict.outcome == "candidate"
+        else None,
     }
 
 
@@ -228,17 +304,21 @@ def main() -> None:
     media = [line.split("\t") for line in Path(listing).read_text().splitlines() if line.strip()]
     worker._emit = lambda event: None  # no progress lines
     totals: Counter[str] = Counter()
-    for n, (key, video, subtitle) in enumerate(media):
+    for n, (key, video, subtitle, *rest) in enumerate(media):
         other = Path(media[(n + 1) % len(media)][2]).read_bytes()
+        wrong = Path(rest[0]).read_bytes() if rest and rest[0] else None
         work = Path(tempfile.mkdtemp(prefix="st-eval-"))
         try:
             reference = speech(Path(video), work)
             seconds = len(reference) / 100  # speech activity: 100 samples per second
             base = None
-            for case in cases(Path(subtitle).read_bytes(), other, seconds):
+            original = Path(subtitle).read_bytes()
+            for case in cases(original, other, seconds, wrong):
                 if only and not case["case"].startswith(tuple(only)):
                     continue
                 row = {"key": key, "case": case["case"], "kind": case["kind"]}
+                if case["data"] is not None:
+                    row["new_overlaps"] = overlaps(case["data"]) - overlaps(original)
                 row |= run_case(reference, case["data"], work)
                 if case["case"] == "original" and "error" not in row:
                     base = row
@@ -248,7 +328,7 @@ def main() -> None:
                     fh.write(json.dumps(row) + "\n")
                 if "error" in row:
                     totals["not run"] += 1
-                elif case["kind"] == "boundary":
+                elif case["kind"] in ("boundary", "localized"):
                     accepted = row["outcome"] in ACCEPTED
                     totals[f"boundary {'accepted' if accepted else 'rejected'}"] += 1
                 else:
@@ -256,7 +336,8 @@ def main() -> None:
                     totals[f"{case['kind']} {'as expected' if good else 'WRONG'}"] += 1
                 print(
                     f"{key:12} {case['case']:42} {row.get('outcome', row.get('error')):12} "
-                    f"{row.get('offset_ms', '')!s:>7} {row.get('error_vs_original_ms', '')!s:>5}",
+                    f"{row.get('offset_ms', '')!s:>7} {row.get('error_vs_original_ms', '')!s:>5} "
+                    f"{row.get('localized', '')}",
                     flush=True,
                 )
         finally:

@@ -41,6 +41,7 @@ export function applyStyles(element) {
   // CSP forbids inline style attributes; widths travel as data-* and are set via CSSOM.
   for (const el of element.querySelectorAll("[data-pct]")) el.style.setProperty("--pct", `${el.dataset.pct}%`);
   for (const el of element.querySelectorAll("[data-w]")) el.style.setProperty("--w", `${el.dataset.w}%`);
+  for (const el of element.querySelectorAll("[data-x]")) el.style.setProperty("--x", `${el.dataset.x}%`);
 }
 
 export function setHTML(element, content) {

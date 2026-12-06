@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 
 from subtitle_web.engine import autosync as engine
+from subtitle_web.engine import localized as local_check
 from subtitle_web.engine.timing import decode_for_parsing, transform_srt
 
 from .sync_fixtures import (
@@ -684,12 +685,21 @@ def test_real_media_evaluation_tool(
     monkeypatch.setattr(tool.worker, "_emit", lambda event: None)
     subtitle = srt_bytes(sparse_entries(), offset=-2.5)
     cases = {c["case"]: c for c in tool.cases(subtitle, srt_bytes(unrelated_entries()))}
-    assert len(cases) == 23
+    assert len(cases) == 31
     assert sum(c["kind"] == "boundary" for c in cases.values()) == 8
+    # v1.4.0: localized cases stay structurally valid (no overlaps the original lacks).
+    localized = [c for c in cases.values() if c["kind"] == "localized"]
+    assert len(localized) == 8
+    assert all(tool.overlaps(c["data"]) <= tool.overlaps(subtitle) for c in localized)
+    wrong = tool.cases(subtitle, srt_bytes(unrelated_entries()), wrong=srt_bytes(offset=9.0))
+    assert wrong[-1]["case"] == "wrong episode (same series)" and wrong[-1]["kind"] == "negative"
     assert cases["shift -5000 ms"]["data"] is not None
     reference = tool.speech(sparse["surround"], tmp_path)
     late = tool.run_case(reference, cases["original"]["data"], tmp_path)
     assert late["outcome"] == "candidate" and abs(late["offset_ms"] + 2500) <= 250
+    # The localized assessment is reported separately from the global outcome.
+    assert late["localized"] in local_check.STATUSES and late["localized_seconds"] < 1
+    assert late["review_tier"] == local_check.TIERS[late["localized"]]
     shifted = tool.run_case(reference, cases["shift +1500 ms"]["data"], tmp_path)
     assert tool.error_ms(shifted, late, cases["shift +1500 ms"]["applied"]) <= 20
     cut = tool.run_case(
