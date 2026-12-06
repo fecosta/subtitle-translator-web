@@ -33,6 +33,7 @@ from ..provider.http import SafeHttp
 from ..provider.opensubtitles import OpenSubtitlesClient, ProviderError, ProviderStatus
 from ..provider.service import ProviderService
 from ..sanitize import safe_error
+from ..speech.service import SpeechService
 from ..storage import StorageMonitor, TempJournal, ensure_app_dirs
 from ..subtitles import BackupStore, SubtitleOps, SubtitlePlanner
 from ..sync import SyncError, SyncService
@@ -61,6 +62,7 @@ class Services:
     subtitles: SubtitlePlanner
     provider: ProviderService
     sync: SyncService
+    speech: SpeechService
 
 
 def build_services(
@@ -108,6 +110,15 @@ def build_services(
         subtitles=subtitles,
         ops=ops,
     )
+    speech = SpeechService(
+        db=db,
+        config=config,
+        inventory=inventory,
+        planner=planner,
+        store=store,
+        sync=sync,
+    )
+    sync.speech = speech
     deps = RunnerDeps(
         config=config,
         store=store,
@@ -122,6 +133,7 @@ def build_services(
         backups=backups,
         provider=provider,
         sync=sync,
+        speech=speech,
     )
     return Services(
         config=config,
@@ -144,6 +156,7 @@ def build_services(
         subtitles=subtitles,
         provider=provider,
         sync=sync,
+        speech=speech,
     )
 
 
@@ -204,11 +217,15 @@ def create_app(
             interrupted = services.sync.recover_after_restart()
             if interrupted:
                 log.warning("Marked %d interrupted Auto Sync analysis(es)", interrupted)
+            stopped = services.speech.recover_after_restart()
+            if stopped:
+                log.warning("Marked %d interrupted speech verification(s) as failed", stopped)
             started_at = time.time()
             _clear_private_tmp(config)
             SyncService.clear_work_dirs(config.tmp_dir)
             try:
                 services.sync.cleanup()
+                services.speech.cleanup()
             except Exception:  # noqa: BLE001 - best effort, never blocks startup
                 log.exception("Auto Sync result cleanup failed")
             threading.Thread(

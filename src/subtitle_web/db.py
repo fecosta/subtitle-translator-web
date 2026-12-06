@@ -239,7 +239,7 @@ _ADDITIVE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS media_items_coverage ON media_items(library_key, coverage_status)",
 ]
 
-# Additive tables (v1.1, v1.3), created idempotently for the same reason: the
+# Additive tables (v1.1, v1.3, v1.4.1), created idempotently for the same reason: the
 # previous release never reads them, so rolling the image back stays possible.
 # Media items are referenced by (library_key, item_key) because inventory row
 # ids change on every rescan.
@@ -367,6 +367,32 @@ CREATE TABLE IF NOT EXISTS sync_analyses (
 CREATE INDEX IF NOT EXISTS sync_analyses_subtitle ON sync_analyses(library_key, subtitle_rel, id);
 CREATE INDEX IF NOT EXISTS sync_analyses_item ON sync_analyses(library_key, item_key, id);
 CREATE INDEX IF NOT EXISTS sync_analyses_job ON sync_analyses(job_id, job_item_id);
+
+CREATE TABLE IF NOT EXISTS speech_verifications (
+    id INTEGER PRIMARY KEY,
+    verification_id TEXT NOT NULL UNIQUE,
+    analysis_id TEXT NOT NULL,
+    job_id INTEGER,
+    library_key TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    subtitle_rel TEXT NOT NULL,
+    candidate_key TEXT NOT NULL,
+    scenario TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result TEXT,
+    inputs_json TEXT NOT NULL DEFAULT '{}',
+    summary_json TEXT NOT NULL DEFAULT '{}',
+    evidence_json TEXT,
+    algorithm_version INTEGER NOT NULL,
+    model TEXT,
+    runtime TEXT,
+    message TEXT,
+    created_at REAL NOT NULL,
+    finished_at REAL
+);
+CREATE INDEX IF NOT EXISTS speech_verifications_analysis ON speech_verifications(analysis_id, id);
+CREATE INDEX IF NOT EXISTS speech_verifications_candidate
+    ON speech_verifications(candidate_key, status, result);
 """
 
 

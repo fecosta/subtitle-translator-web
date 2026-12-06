@@ -48,6 +48,7 @@ from .engine.timing import (
 )
 from .paths import PathRejected, safe_join
 from .sanitize import safe_error, safe_message
+from .speech import policy as speech_policy
 from .subtitles import _subtitle_language, offset_text, read_library_file, sha256
 
 log = logging.getLogger(__name__)
@@ -73,6 +74,11 @@ RUNNING, FINISHED, APPLIED, DISCARDED, EXPIRED = (
     "discarded",
     "expired",
 )
+# v1.4.1: a finished candidate that Advanced Speech Verification found a
+# potential textual timing mismatch in. Preview and download only; releases
+# before v1.4.1 offer replacement for ``finished`` analyses only, so they
+# refuse it too (speech/policy.py).
+BLOCKED = speech_policy.BLOCKED
 
 
 class SyncError(Exception):
@@ -144,6 +150,7 @@ class SyncService:
         self.planner = planner
         self.subtitles = subtitles
         self.ops = ops
+        self.speech: Any = None  # SpeechService (v1.4.1), set by build_services
 
     @property
     def settings(self) -> Any:
@@ -455,6 +462,8 @@ class SyncService:
     def _housekeeping(self) -> None:
         try:
             self.cleanup()
+            if self.speech is not None:
+                self.speech.cleanup()
         except Exception:  # noqa: BLE001 - best effort
             log.exception("Auto Sync result cleanup failed")
 
@@ -719,10 +728,12 @@ class SyncService:
             expires_at=now + self.settings.result_ttl_seconds,
         )
 
-        def settle(outcome: str, message: str, **fields: Any) -> tuple[str, str, dict[str, Any]]:
+        def settle(
+            outcome: str, message: str, *, status: str = FINISHED, **fields: Any
+        ) -> tuple[str, str, dict[str, Any]]:
             self._update(
                 analysis_id,
-                status=FINISHED,
+                status=status,
                 outcome=outcome,
                 message=message,
                 finished_at=time.time(),
@@ -932,6 +943,9 @@ class SyncService:
                 if params["method"] == "audio"
                 else None
             )
+            # v1.4.1: the analysis's speech timeline, kept with the result for
+            # Advanced Speech Verification and never sent to the browser.
+            speech_profile = self._speech_profile(work) if params["method"] == "audio" else None
             result = {
                 "evidence": raw.get("evidence") or {},
                 "localized": localized,
@@ -961,6 +975,8 @@ class SyncService:
                 },
                 "crosscheck": {"ok": check[0], "note": check[1]},
             }
+            if speech_profile is not None:
+                result["speech_profile"] = speech_profile
             fields: dict[str, Any] = {
                 "engine_version": raw.get("engine_version"),
                 "offset_ms": offset_ms,
@@ -979,6 +995,24 @@ class SyncService:
                 summary = f"{offset_text(offset_ms)}" + (
                     "" if scale == 1.0 else f"; {engine.scale_label(scale).lower()}"
                 )
+                # v1.4.1: the same synchronized version of the same subtitle and
+                # video already showed a textual timing mismatch: it stays blocked.
+                known = self._speech_mismatch(
+                    {
+                        "method": params["method"],
+                        "library_key": library,
+                        "subtitle_rel": params["subtitle_rel"],
+                        "target_sha256": target_sha,
+                        "candidate_sha256": candidate.result_sha256,
+                        "reference_json": json.dumps(reference),
+                    }
+                )
+                if known is not None:
+                    summary += (
+                        "; blocked: Advanced Speech Verification already found a potential "
+                        "textual timing mismatch in this synchronized version"
+                    )
+                    return settle(verdict.outcome, summary, status=BLOCKED, **fields)
             elif verdict.outcome == "in_sync":
                 summary = verdict.reasons[0] if verdict.reasons else ""
             else:
@@ -1006,6 +1040,24 @@ class SyncService:
                     "finished_at = ? WHERE analysis_id = ? AND status = ?",
                     (FINISHED, time.time(), analysis_id, RUNNING),
                 )
+
+    @staticmethod
+    def _speech_profile(work: Path) -> dict[str, Any] | None:
+        """The compressed speech timeline the analysis process left (bounded), or None."""
+        path = work / "speech_profile.json"
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read(4 * 1024 * 1024 + 1)
+        if len(data) > 4 * 1024 * 1024:
+            return None
+        try:
+            value = json.loads(data)
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) else None
 
     @staticmethod
     def _timing_warnings(candidate: Any) -> list[str]:
@@ -1109,7 +1161,7 @@ class SyncService:
             "crosscheck": result.get("crosscheck") or {},
             "target_sha256": row["target_sha256"],
             "has_candidate": bool(row["candidate_name"])
-            and row["status"] in (FINISHED, APPLIED)
+            and row["status"] in (FINISHED, APPLIED, BLOCKED)
             and not expired,
             "created_at": row["created_at"],
             "finished_at": row["finished_at"],
@@ -1122,13 +1174,24 @@ class SyncService:
             view["current"] = self._current_state(row)
             if view["current"].get("changed"):
                 view["applicable"] = False
+        if self.speech is not None and row["method"] == "audio":
+            view["speech"] = self.speech.view(row, detail=check_current)
         view.update(self._review(row, result, view["applicable"]))
         if view["review"]["tier"] == local_check.BLOCKED:
             view["applicable"] = False
         return view
 
-    @staticmethod
-    def _review(row: dict[str, Any], result: dict[str, Any], applicable: bool) -> dict[str, Any]:
+    def _speech_mismatch(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        """A textual mismatch recorded for this candidate (v1.4.1), or None."""
+        key = speech_policy.candidate_key(row)
+        if key is None:
+            return None
+        with self.db.connect() as conn:
+            return speech_policy.mismatch_record(conn, key)
+
+    def _review(
+        self, row: dict[str, Any], result: dict[str, Any], applicable: bool
+    ) -> dict[str, Any]:
         """Localized consistency and what it allows (v1.4.0 policy), decided by the server.
 
         ``review.tier``: ``ordinary`` (confirmed replacement, batch approval),
@@ -1155,6 +1218,15 @@ class SyncService:
                     "batch replacement"
                 )
                 review["acknowledgment"] = local_check.ACKNOWLEDGMENT[local["status"]]
+            # v1.4.1: a textual timing mismatch only ever adds a block.
+            mismatch = self._speech_mismatch(row)
+            if mismatch is not None or row["status"] == BLOCKED:
+                review.update(
+                    tier=local_check.BLOCKED,
+                    reason=speech_policy.blocked_reason(mismatch),
+                    acknowledgment=None,
+                    speech_blocked=True,
+                )
         return {
             "localized": local,
             "review": review,
@@ -1199,7 +1271,7 @@ class SyncService:
     def candidate(self, analysis_id: str) -> tuple[str, bytes]:
         """The stored synchronized copy (verified) and the original file name."""
         row = self.get_row(analysis_id)
-        if not row["candidate_name"] or row["status"] not in (FINISHED, APPLIED):
+        if not row["candidate_name"] or row["status"] not in (FINISHED, APPLIED, BLOCKED):
             raise SyncError("This analysis has no synchronized copy")
         if row["expires_at"] < time.time():
             raise SyncError("This analysis has expired; analyze the subtitle again")
@@ -1215,9 +1287,11 @@ class SyncService:
         row = self.get_row(analysis_id)
         if row["status"] == RUNNING:
             raise SyncError("The analysis is still running; cancel its job instead")
-        if row["status"] in (FINISHED, EXPIRED):
+        if row["status"] in (FINISHED, EXPIRED, BLOCKED):
             self._remove_candidate(row)
             self._update(analysis_id, status=DISCARDED)
+            if self.speech is not None:
+                self.speech.cleanup()  # its dialogue evidence goes with it
         return self.view(self.get_row(analysis_id))
 
     def _remove_candidate(self, row: dict[str, Any]) -> None:
@@ -1312,6 +1386,11 @@ class SyncService:
         why = self._state_blocker(row)
         if why:
             return skip(why)
+        if self.speech is not None and self.speech.active_verification(row["analysis_id"]):
+            return skip(
+                "Advanced speech verification of this result is queued or running; apply it "
+                "after it finishes"
+            )
         result = json.loads(row["result_json"] or "{}")
         local = local_check.current(row["method"], result.get("localized"))
         review_tier = local_check.tier(row["method"], result.get("localized"))
@@ -1404,9 +1483,10 @@ class SyncService:
             }
         return entry
 
-    @staticmethod
-    def _state_blocker(row: dict[str, Any]) -> str | None:
+    def _state_blocker(self, row: dict[str, Any]) -> str | None:
         """Why the analysis itself can no longer be applied (status, outcome, expiry)."""
+        if row["status"] == BLOCKED:
+            return speech_policy.blocked_reason(self._speech_mismatch(row))
         if row["status"] == APPLIED:
             return "This synchronized version was already applied"
         if row["status"] == DISCARDED:
@@ -1421,6 +1501,9 @@ class SyncService:
         local = local_check.current(row["method"], result.get("localized"))
         if local_check.tier(row["method"], result.get("localized")) == local_check.BLOCKED:
             return local_check.blocked_reason(local or local_check.current("audio", None))
+        mismatch = self._speech_mismatch(row)
+        if mismatch is not None:
+            return speech_policy.blocked_reason(mismatch)
         return None
 
     def _candidate_blocker(self, row: dict[str, Any]) -> str | None:
@@ -1508,13 +1591,13 @@ class SyncService:
             with self.db.transaction() as conn:
                 conn.execute(
                     "UPDATE sync_analyses SET candidate_name = NULL, status = CASE WHEN status "
-                    "IN (?, ?) THEN ? ELSE status END WHERE analysis_id = ?",
-                    (FINISHED, RUNNING, EXPIRED, row["analysis_id"]),
+                    "IN (?, ?, ?) THEN ? ELSE status END WHERE analysis_id = ?",
+                    (FINISHED, RUNNING, BLOCKED, EXPIRED, row["analysis_id"]),
                 )
         with self.db.transaction() as conn:
             conn.execute(
-                "UPDATE sync_analyses SET status = ? WHERE status = ? AND expires_at < ?",
-                (EXPIRED, FINISHED, now),
+                "UPDATE sync_analyses SET status = ? WHERE status IN (?, ?) AND expires_at < ?",
+                (EXPIRED, FINISHED, BLOCKED, now),
             )
         directory = self.config.sync_dir
         with self.db.connect() as conn:

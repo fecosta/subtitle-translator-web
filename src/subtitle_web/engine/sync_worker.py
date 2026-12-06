@@ -646,6 +646,23 @@ def evidence(
     }
 
 
+def speech_profile(reference: Any) -> dict[str, Any]:
+    """The 100 Hz speech timeline as a zlib-compressed bit mask (``speech/sampling.py``)."""
+    import base64
+    import zlib
+
+    import numpy as np
+
+    bits = np.asarray(reference, dtype=float) >= 0.5
+    packed = np.packbits(bits.astype(np.uint8), bitorder="big").tobytes()
+    return {
+        "version": 1,
+        "rate": 100,
+        "samples": int(len(bits)),
+        "zlib_b64": base64.b64encode(zlib.compress(packed, 9)).decode("ascii"),
+    }
+
+
 # -------------------------------------------------------------------------- main
 
 
@@ -726,6 +743,13 @@ def analyze(request: dict[str, Any]) -> dict[str, Any]:
             )
         except Exception as exc:  # noqa: BLE001 - reported, never raised
             proof["localized"] = {"version": 1, "error": type(exc).__name__}  # no paths
+        # v1.4.1: the detected speech, compressed, so Advanced Speech
+        # Verification can choose its samples later without decoding again.
+        # A file in the work directory: the result line stays small.
+        with contextlib.suppress(Exception):
+            (work / "speech_profile.json").write_text(
+                json.dumps(speech_profile(reference_speech)), encoding="utf-8"
+            )
     return {
         "protocol": PROTOCOL_VERSION,
         "engine": "ffsubsync",

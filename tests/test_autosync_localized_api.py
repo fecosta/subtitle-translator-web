@@ -353,7 +353,7 @@ def test_prepare_rollback_leaves_nothing_v13_would_apply_unrestricted(
     target = movie / TARGET
     original = target.read_bytes()
     iid = item_id(api)
-    # A consistent result and a v1.3.x result keep the behaviour they were made under.
+    # A consistent result keeps the behaviour it was made under.
     ok = analyze(api, iid, AUDIO)
     set_localized(api, ok["analysis_id"], "consistent")
     ok_plan, _ = apply(api, ok["analysis_id"])
@@ -362,8 +362,36 @@ def test_prepare_rollback_leaves_nothing_v13_would_apply_unrestricted(
     assert api.get(f"/api/sync/analyses/{ok['analysis_id']}").json()["status"] == "finished"
     expired = confirm(api, ok_plan)
     assert expired.status_code != 201 and "expired" in expired.json()["detail"]
+    # A v1.3.x result (no localized result) is restricted in v1.4, so it goes too:
+    # v1.3.x would otherwise offer it again in place of a newer restricted one.
     set_localized(api, ok["analysis_id"], None)
-    assert prepare_rollback(db, config.sync_dir)["discarded"] == {}
+    assert prepare_rollback(db, config.sync_dir)["discarded"] == {"not_evaluated": 1}
+    assert api.get(f"/api/sync/analyses/{ok['analysis_id']}").json()["status"] == "discarded"
+    # So is a record that cannot be read (instead of the command failing).
+    for broken in ("null", "[]", "{not json", '{"localized": []}', '{"localized": "x"}'):
+        bad = analyze(api, iid, AUDIO)
+        with db.transaction() as conn:
+            conn.execute(
+                "UPDATE sync_analyses SET result_json = ? WHERE analysis_id = ?",
+                (broken, bad["analysis_id"]),
+            )
+        assert prepare_rollback(db, config.sync_dir)["discarded"] == {"not_evaluated": 1}
+
+    # It refuses while an Auto Sync analysis is pending (the application is working).
+    queued = api.post(
+        "/api/sync/analyze",
+        json={
+            "item_id": iid,
+            "filename": TARGET,
+            "reference": AUDIO,
+            "idempotency_key": os.urandom(8).hex(),
+        },
+    )
+    assert queued.status_code == 201, queued.text
+    with pytest.raises(RollbackRefused, match="analyses are not finished"):
+        prepare_rollback(db, config.sync_dir)
+    api.run_jobs()
+    prepare_rollback(db, config.sync_dir)  # settles whatever that analysis found
 
     for status in ("ambiguous", "insufficient", "mismatch"):
         analysis = analyze(api, iid, AUDIO)

@@ -1,4 +1,4 @@
-# Auto Sync — automatic subtitle synchronization (v1.3, audio assessment v1.3.1, localized verification v1.4.0)
+# Auto Sync — automatic subtitle synchronization (v1.3, audio assessment v1.3.1, localized verification v1.4.0, speech verification v1.4.1)
 
 Auto Sync corrects the timing of an external `.srt` subtitle that is
 consistently early, late, or progressively drifting. It aligns the subtitle
@@ -1139,6 +1139,269 @@ Its findings and what was done:
 - All localized errors evaluated are synthetic (moved by line index). Real
   different cuts may behave differently. A consistent result does not
   guarantee perfect playback.
+
+## Advanced Speech Verification (v1.4.1)
+
+An **optional, user-initiated** third check of an audio result, next to the
+global alignment and the localized consistency. It listens to what is said:
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp) recognizes the English
+dialogue in **six 30-second samples** of the analyzed audio stream, and the
+recognized words are matched to the subtitle's lines in the same samples. If
+matched lines in one sample start at a clearly different time than in the
+others, part of the subtitle does not follow the correction.
+
+It is the method the [Hybrid Auto Sync research](research/hybrid-auto-sync-feasibility.md)
+called **E** (sampled text verification), with its rule and thresholds
+unchanged. It never changes the correction: no offset, no speed, no
+threshold of the global or localized assessment.
+
+### When it is available
+
+| Subtitle | Audio | Result |
+| --- | --- | --- |
+| English | English (stream tagged `eng`/`en`) | verified directly |
+| PT-BR | English | verified **through an English subtitle** of the same media whose timing is the candidate's, cue for cue (below) |
+| PT-BR | English, no such English subtitle | *needs a reference*: not verified |
+| any | not English, or untagged | *unsupported*: Portuguese speech recognition was not validated |
+| Generic Portuguese, other languages | — | *unsupported* |
+
+Only a **globally accepted candidate** of the audio method can be verified,
+while it is stored (not expired, discarded or applied), and only from an
+analysis made by v1.4.1 or later (it keeps the detected-speech timeline the
+samples are chosen from; older analyses: analyze again). A rejected
+alignment is never offered: speech verification never recovers it.
+Reference-subtitle analyses are unchanged.
+
+The feature is off unless the server enables it and runs the separate
+speech worker ([deployment.md §14g](deployment.md#14g-advanced-speech-verification-v141-optional)).
+The result section then reads *Not enabled on this server* or
+*Unavailable* with the reason (worker not running, model missing or not the
+pinned one).
+
+### PT-BR through an English reference
+
+A PT-BR subtitle cannot be compared with English speech. Translations
+usually keep their source's timing, cue for cue (7 of 8 PT-BR subtitles in
+the research). The verification therefore reads the **English text at the
+PT-BR candidate's timestamps**, but only when an English subtitle of the
+same media has that timing:
+
+* same number of cues, both in time order;
+* one offset and one of Auto Sync's speeds map **every** English start and
+  end onto the candidate's within **20 ms**: the English file has the PT-BR
+  file's original timing (the analysis's correction maps it), already has
+  the corrected timing, or another single transformation fits every cue.
+
+Missing or additional cues, a stretch timed differently, another cut or
+another episode: no relationship, nothing is transferred, and the reason
+names the first differing cue. File names, durations, language codes, cue
+counts or a few matching timestamps are never enough. Forced English
+subtitles are not used. When several English files qualify, the one this
+application translated the PT-BR subtitle from (same file and content) is
+preselected. This verifies **timestamps**, never translation accuracy. If
+the English reference changes after a verification, the result is shown as
+no longer describing the inputs.
+
+### How it works
+
+1. **Sampling.** Six targets at 5, 25, 50, 75, 90 and 97 % of the
+   candidate's lines. Near each (±2 % of the lines; −6 % … +3 % if nothing
+   qualifies) the 30-second window starting 2 s before a line with the
+   most detected speech × subtitle time is chosen (at least 5 lines and 5 s
+   of speech). Windows past the end of the media are left out (the
+   3-minute test clip has five). The speech timeline comes from the
+   analysis itself (stored compressed: 25 KB for a 2.3-hour film, 6 KB for a 22-minute episode), so nothing is
+   decoded again.
+2. **Cutting.** The application cuts each sample from the analyzed audio
+   stream: one ffmpeg run that seeks to it and decodes 30 s of that stream
+   only, to 16 kHz mono WAV (≤ 2 MiB each), through the same safe file
+   access as the analysis (no symlinks, a descriptor) and the same
+   resampling, so sample time is video time.
+3. **Recognition.** The speech worker, a separate container without
+   network, runs `whisper-cli` per sample: model `ggml-base.bin`, English,
+   greedy decoding, CPU only, 2 threads, DTW token timestamps
+   (`-l en -ojf -ng -bs 1 -bo 1 --dtw base -nfa`).
+4. **Matching** (`speech/matching.py`). Each subtitle line in the sample
+   (normalized; at least 2 words and 8 characters; markup, SDH notes and
+   speaker labels removed) is compared, in order, with runs of recognized
+   words starting within 10 s of it; the most similar run counts when its
+   character similarity is at least 0.6. A match's difference is its first
+   word's DTW time minus the line's start.
+5. **Rule.** A sample with at least 2 matches is *usable*; its median
+   difference is compared with the median of all matches.
+
+| Result | When |
+| --- | --- |
+| **Potential textual timing mismatch** | a usable sample's median is **≥ 1.5 s** from the overall median; or (product addition, below) the overall median itself is ≥ 1.5 s from zero |
+| **Supported by sampled dialogue** | no mismatch, at least **4** usable samples |
+| **Insufficient evidence** | fewer than 6 matches or 2 usable samples; or no mismatch with fewer than 4 usable samples |
+| **Unsupported** | the inputs are outside the supported scenarios (above) |
+| **Not evaluated** | never run, or the earlier result no longer describes the inputs |
+| **Verification failed / cancelled** | did not finish; changes nothing |
+
+Every count is shown as counted (samples, usable samples, matched lines,
+medians); there is no confidence percentage.
+
+Three narrow departures from the research code, each a product correctness
+requirement, all evaluated below: a recognized word is evidence for one line
+only (the research let overlapping runs share words); a leading upper-case
+speaker label (`JOHN: …`) is removed like SDH notes; and, because the rule
+compares samples with each other, a subtitle off by the same amount in every
+sample would look consistent, so an overall median of 1.5 s or more is also a
+mismatch (correct alignments had overall medians of +0.2 to +0.4 s: DTW
+timestamps are slightly late).
+
+### What it allows
+
+| Speech result | Effect |
+| --- | --- |
+| Potential textual timing mismatch | **blocks replacement** and batch approval of this synchronized version; preview and download stay |
+| Supported, insufficient, unsupported, not evaluated, failed, cancelled | **none**: the global and localized assessments decide, exactly as without it |
+
+A supportive result never makes a result applicable, never restores batch
+eligibility, never removes an individual review and never overrides a
+localized mismatch or a global rejection. Results that need individual
+review can be verified for information; they still need it.
+
+**Persistence.** A mismatch belongs to the synchronized version it was found
+in: the library, the subtitle's analyzed content and the synchronized
+content (both by SHA-256). Every analysis of that version is blocked, by any
+method, including later analyses of the same subtitle against the audio,
+another stream or a reference subtitle (they are created *blocked*), and the
+record survives retries, cancellations, discarding, expiry and restarts.
+Renaming the subtitle, or touching, renaming or re-copying the video, does
+not change the version. **A fresh analysis is one that proposes a different
+version**: the subtitle's content changed, or the analysis finds another
+correction. A replaced video that yields exactly the same correction stays
+blocked (on purpose). There is no override; adjust the timing manually or
+replace the subtitle. Failed or cancelled verifications never remove a
+mismatch.
+
+Blocked analyses have the stored status `blocked`, so releases before
+v1.4.1, which offer replacement only for `finished` analyses, refuse them as
+well. The apply job checks again right before the backup and replacement.
+
+### Running it
+
+In the Auto Sync dialog (or **Review** in a batch result), the section
+*Advanced speech verification* shows availability, the scenario, for PT-BR
+the English references with the reason each one qualifies or not, and
+**Run advanced verification**. It runs as a job (`Advanced speech
+verification: <file>`, *Local processing*) with progress *Cutting audio
+sample i of 6* then *Analyzing audio sample i of 6*, and can be cancelled
+from the section or the Jobs page. It takes about half a minute on the Mac Mini (32–34 s for a 130-minute film and a 22-minute episode).
+
+Ordering with the rest of the application: jobs run one at a time, so a
+verification never runs beside an analysis, an apply job or a translation.
+Only one verification can be queued or running; one cannot start while an
+apply job for the same result is unfinished, and an apply plan for a result
+cannot be confirmed while its verification is queued or running (both
+checked in the transaction that creates the job). Repeating a finished
+verification with the same inputs is refused.
+
+The result shows the counts, a timeline of the samples on the video
+(colour, pattern and text per sample), a table of the samples (video time,
+result, matched lines, median), up to six matched lines per sample (subtitle
+text, what was heard, difference), and how it was decided (rule, model and
+its SHA-256, whisper.cpp version and commit, timings).
+
+### What is stored
+
+One record per attempt (`speech_verifications`): status, result, counts,
+per-sample medians, the inputs' identities (analysis, subtitle and candidate
+hashes, video identity, stream, reference file and hash, relationship),
+algorithm version, model and runtime. Never audio or full transcripts. Up to
+six matched lines per sample are kept as evidence while the analysis is
+stored, then removed; the verdict and counts (no dialogue) are kept, so a
+mismatch keeps blocking. Audio samples and recognizer output exist only in
+the spool during the job and are deleted afterwards (and at startup).
+
+### Evaluation (2026-12-06)
+
+**Algorithm level: the research reproduced with the product code.** The
+product's matching, rule and sampling (`subtitle_web.speech`) were run on the
+research's frozen artifacts: the 48 sample windows, their base-model
+transcripts and every English case the research scored (the cases were
+regenerated with the research script from the stored speech timelines; every
+global outcome came out as recorded).
+
+| | Research (stored) | Product code, research rules | Product code, product rules |
+| --- | --- | --- | --- |
+| Positives kept (accepted by the global check) | 27 / 27 + 26 / 26 = **53 / 53** | 53 / 53 | 53 / 53 |
+| End cuts caught | 11 / 11 + 11 / 11 = **22 / 22** | 22 / 22 | 22 / 22 |
+| 4 % blocks caught | 2 / 17 + 12 / 18 = **14 / 35** | 14 / 35 | 14 / 35 |
+| Other boundary cases caught | 0 / 2 + 1 / 2 | 1 / 4 | 1 / 4 |
+
+(calibration + evaluation media). The product code in research mode gave the
+research's verdict on every one of the 114 cases, and the three product
+departures changed none. Transcript reading gave the same words in 48 of 48
+windows; window selection matched the research's selection code in 48 of 48
+on the same input. Only English media are counted (F1 has Portuguese audio,
+which is unsupported). Nothing was tuned: the thresholds are the research's.
+
+**Product level, synthetic clip** (real ffmpeg sample cutting, real worker
+container with the pinned model and whisper.cpp build, no network; the
+3-minute clip gives 5 samples):
+
+| Case | Global / localized | Speech verification |
+| --- | --- | --- |
+| English subtitle, 3.2 s early | candidate / consistent | supported: 30 lines in 5 of 5 usable samples, overall median +0.17 s; replacement offered as before |
+| PT-BR subtitle (25 fps, 3.2 s early) through its English source | candidate / consistent | relation *same as original* (every cue within 20 ms); supported, 30 lines |
+| English, last part 2.5 s later (accepted globally) | candidate | **mismatch**: sample 5 −2.42 s from the others; blocked, download kept |
+| English, last third 4 s later / last part 2 s later | rejected globally | not offered |
+
+**Product level, real media on the Mac Mini** (controlled, mistimed copies
+of the subtitles in a scratch library; media copied locally, the NAS
+untouched; the last four rows ran the release-candidate application and
+worker containers under the compose limits):
+
+| Medium | Global / localized | Speech verification |
+| --- | --- | --- |
+| 22-minute dense episode (57 % speech) | candidate / ambiguous (individual review) | supported: 78 of 82 lines in 6 of 6 usable samples; **still individual review** |
+| 130-minute film | candidate / consistent | supported: 46 of 51 lines in 6 of 6 usable samples |
+| 139-minute film with an untagged audio stream | candidate / consistent | **unsupported**: the stream's language is not recorded |
+| Same 22-minute episode, PT-BR subtitle 2.5 s early, English subtitle as reference | candidate / ambiguous (individual review) | relation *transformed* (one 80 ms offset maps all 573 cues); supported: 78 lines in 6 of 6 samples; **still individual review** |
+| Same 130-minute film, PT-BR subtitle 2.5 s early, English subtitle as reference | candidate / consistent | relation *same as candidate* (1,657 cues); supported: 46 lines in 6 of 6 samples |
+| Same film, English copy 2.5 s early with one 60-second block 3 s later at mid-film | candidate / **consistent** (ordinary, batch-eligible) | **mismatch**: sample 3 −2.96 s from the others; blocked server-side (a plan made earlier is refused at confirmation), download kept; analyzing again stays blocked; a cancelled and an interrupted (restart) verification changed nothing |
+| Same block in the PT-BR copy, through the English copy | candidate / consistent | relation *transformed*; **mismatch**: sample 3 −2.94 s; blocked |
+
+### Resources (ARM64, Mac Mini, 2026-12-06)
+
+Worker container under its compose limits (2 CPUs, 768 MiB, no swap), two
+threads:
+
+| | 22-min episode | 130-min film |
+| --- | --- | --- |
+| Total time (cut + recognize) | 34.2 s | 32.5 s |
+| Cutting six samples | 1.3 s | 1.3 s |
+| Recognition | 31.7 s (5.0–6.2 s per sample) | 29.9 s (4.8–5.2 s per sample) |
+| Worker CPU time | 59.9 s | 57.2 s |
+| Worker memory peak (cgroup) | 421 MiB | 412 MiB |
+| NAS read to cut the samples (separate run on the NAS file) | 67 MiB of 0.23 GiB | 62 MiB of 0.96 GiB |
+| Cancellation during sample 3 | 0.54 s to *cancelled*, recognizer gone | 0.41 s |
+
+The idle worker uses about 23 MiB (the model is loaded per sample, by the
+recognizer, and released after it). The application's own limits are
+unchanged (1 GiB); it only runs six short ffmpeg cuts. Jobs are sequential,
+so recognition never overlaps an FFsubsync analysis. During these runs the
+production application on the same host stayed healthy (no restart, no OOM
+kill).
+
+### Known limitations
+
+- **Six samples, not the whole film.** A part between samples (or the
+  last 3 %) is not heard. In the research, 4 % blocks were found 14 of 35
+  times; end cuts that the global check accepts were all found (22 of 22).
+- **Synthetic errors.** Mismatches evaluated are subtitles moved by line
+  index, not real different cuts.
+- **English dialogue only**; Portuguese recognition was not validated.
+  Music, singing and crosstalk reduce matches (more *insufficient*).
+- **PT-BR needs an English subtitle with identical timing.** Re-timed
+  translations (1 of 8 in the research) are not verified.
+- **Supported ≠ perfect.** It means the sampled lines follow the timing; it
+  is not proof that every line is in sync, and playback remains the
+  acceptance test.
+- **Deviations under 1.5 s are not reported**, as before.
 
 ## Known limitations: when synchronization is unreliable
 

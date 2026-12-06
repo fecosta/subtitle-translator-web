@@ -20,7 +20,8 @@ v1.1 guides: [season filter, scope and recommendations](docs/season-scope-and-re
 [OpenSubtitles.com](docs/opensubtitles.md).
 v1.2 interface: [design system](docs/design-system.md).
 v1.3: [Auto Sync — automatic subtitle synchronization](docs/auto-sync.md);
-v1.4: [localized sync verification](docs/auto-sync.md#localized-consistency-verification-v140).
+v1.4: [localized sync verification](docs/auto-sync.md#localized-consistency-verification-v140);
+v1.4.1: [Advanced Speech Verification](docs/auto-sync.md#advanced-speech-verification-v141) (optional).
 
 Current production release: **v1.2.0** (`51e6801`), accepted on 2026-11-30.
 The release record, with validation, backup and rollback references, is in
@@ -70,7 +71,13 @@ The release record, with validation, backup and rollback references, is in
   covers the beginning, middle and end. Audio results (v1.4) are also
   checked section by section on a timeline: a part that may not follow the
   correction (for example, the last minutes of a different cut) blocks the
-  replacement, and unverifiable results need an individual review. You can download the synchronized
+  replacement, and unverifiable results need an individual review.
+  **Advanced Speech Verification (v1.4.1, optional)** checks a result
+  further: whisper.cpp, in its own offline container, recognizes English
+  dialogue in six 30-second samples and compares it with the subtitle's
+  lines (PT-BR through an English subtitle with the same timing). A potential
+  textual timing mismatch blocks the replacement; a supportive result grants
+  nothing. You can download the synchronized
   copy, or apply it through the same verified-backup replacement as manual
   timing. Batch analysis covers a selection or a season, and each result is
   reviewed before an explicitly approved apply plan.
@@ -181,6 +188,7 @@ Server-side only; nothing here can be changed from the browser.
 | `ST_PORT` | `8095` | Listening port. |
 | `ST_OPENSUBTITLES_API_KEY_FILE`, `ST_OPENSUBTITLES_PASSWORD_FILE`, `ST_OPENSUBTITLES_USERNAME`, `ST_OPENSUBTITLES_*` | — | Optional OpenSubtitles.com integration; see [docs/opensubtitles.md](docs/opensubtitles.md). |
 | `ST_SYNC_ENABLED`, `ST_SYNC_*` | `true`, … | Auto Sync switch, time / memory / offset / media-length limits and result retention; see [docs/auto-sync.md](docs/auto-sync.md#operational-limits). |
+| `ST_SPEECH_ENABLED`, `ST_SPEECH_TIMEOUT_SECONDS`, `ST_SPEECH_SPOOL_DIR` | `false`, `300`, `<data>/speech-spool` | Advanced Speech Verification (v1.4.1, optional), with the `speech-worker` container; see [docs/deployment.md §14g](docs/deployment.md#14g-advanced-speech-verification-v141-optional). |
 
 Compose-only variables (`ST_SOURCE_DIR`, `ST_BIND_ADDRESS`, `ST_UID`, …) are
 documented in `.env.example`.

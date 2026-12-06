@@ -7,16 +7,15 @@ Status legend: `[x]` done · `[~]` in progress · `[ ]` pending
 
 ## Production release record
 
-**Running in production: v1.4.0** (`91d8745`), deployed 2026-12-06; its
-operational acceptance by the product owner is pending (checklist below).
-The last release accepted as a whole is v1.2.0 (`51e6801`, 2026-11-30); the
-product owner accepted the v1.3.1 synchronization quality in playback on
-2026-12-05. Images are `subtitle-translator-web:<tag>` in
+**Running in production: v1.4.0** (`91d8745`), deployed 2026-12-06.
+**v1.4.0 operational acceptance: PASSED — 13/13** (product owner, signed in,
+2026-12-06; checklist below). The product owner accepted the v1.3.1
+synchronization quality in playback on 2026-12-05. Images are `subtitle-translator-web:<tag>` in
 `~/subtitle-translator-stack`.
 
 | Release | PR | Merge commit | Deployed | Image tag (ID) | Product-owner acceptance |
 |---|---|---|---|---|---|
-| **v1.4.0** — localized sync verification | [#9](https://github.com/fecosta/subtitle-translator-web/pull/9) | `91d8745` | 2026-12-06 | `:local` = `:v1.4.0` = `:91d8745` (`066ecb0fa4b4`) | **Pending** (operational checklist below) |
+| **v1.4.0** — localized sync verification | [#9](https://github.com/fecosta/subtitle-translator-web/pull/9) | `91d8745` | 2026-12-06 | `:local` = `:v1.4.0` = `:91d8745` (`066ecb0fa4b4`) | **Operational acceptance passed 2026-12-06 (13 / 13)** |
 | v1.3.1 — audio assessment correction | [#8](https://github.com/fecosta/subtitle-translator-web/pull/8) | `3a23cfd` | 2026-12-06 | `:previous` = `:v1.3.1` = `:3a23cfd` (`f82f6cbd0983`), the v1.4.0 rollback image | Playback quality accepted 2026-12-05 (12 / 12 checkpoints) |
 | v1.3.0 — Auto Sync | [#7](https://github.com/fecosta/subtitle-translator-web/pull/7) | `0f9891b` | 2026-12-02 | `:v1.3.0` = `:0f9891b` (`8ff5da2e8988`), the v1.3.1 rollback image | not recorded here |
 | **v1.2.0** — interface redesign | [#5](https://github.com/fecosta/subtitle-translator-web/pull/5) | `51e6801` | 2026-11-30 | `:local` = `:51e6801` (`d32e93f2fd71`) | **Accepted 2026-11-30** |
@@ -395,27 +394,26 @@ prepare-rollback` from the v1.4.0 image, then start `:v1.3.1`
 From v1.3.1 to v1.3.0: `ST_IMAGE_TAG=v1.3.0` (§14e). No data restore is
 needed for either.
 
-**v1.4.0 operational acceptance (product owner, signed in on the MacBook)**,
-pending:
+**v1.4.0 operational acceptance: PASSED — 13/13.** The product owner
+completed the signed-in operational acceptance on 2026-12-06; every
+criterion passed and no problem or further observation was reported:
 
-1. Auto Sync on a previously accepted medium (for example the feature
-   film): the **global** result and, separately, **localized consistency**.
-2. The localized timeline: section times match the video's running time;
-   select sections with the keyboard and read their details.
-3. A dense-dialogue episode that needs **individual review**: *Review and
-   apply with backup…*; the plan requires the acknowledgment checkbox
-   (cancel without confirming, or apply only after checking it in
-   playback).
-4. Batch review of a season: results that need individual review cannot
-   be selected, and *Select all applicable* leaves them out.
-5. An analysis made before v1.4.0: *Fresh analysis required*, *Apply*
-   disabled, download still available.
-6. A potential mismatch, if one occurs: *Replacement not offered*; download
-   the copy and check the marked checkpoint in playback.
-7. Download a synchronized copy.
-8. Reference-subtitle synchronization (an English external subtitle) works
-   as before.
-9. History: existing backups are listed and can be restored.
+- [x] 1. LAN access and authentication.
+- [x] 2. Tailscale access.
+- [x] 3. Separate global and localized assessment results.
+- [x] 4. The timeline shows actual media timestamps.
+- [x] 5. Keyboard navigation of the timeline sections.
+- [x] 6. Dense-dialogue individual-review workflow.
+- [x] 7. Explicit acknowledgment checkbox.
+- [x] 8. Ambiguous candidates excluded from ordinary batch approval.
+- [x] 9. Older analyses require a fresh analysis.
+- [x] 10. Replacement blocked for a potential mismatch.
+- [x] 11. Download of synchronized subtitle copies.
+- [x] 12. Reference-subtitle synchronization.
+- [x] 13. Backup history and access to restoration.
+
+Criterion 13 covers the history and the availability of the restore action;
+no production subtitle was actually restored during the acceptance.
 
 ## v1.4.0 Localized sync verification (2026-12-05/06)
 
@@ -458,8 +456,83 @@ research: [research/hybrid-auto-sync-feasibility.md](research/hybrid-auto-sync-f
 - [x] Tests: 471 passed, 15 browser tests passed, ruff and `node --check`
       clean.
 
-Not claimed: localized accuracy beyond the evaluated (synthetic) errors;
-v1.4.0 operational acceptance by the product owner is a separate gate.
+Not claimed: localized accuracy beyond the evaluated (synthetic) errors.
+Operational acceptance: passed 13/13 on 2026-12-06 (above).
+
+## v1.4.1 Advanced Speech Verification (2026-12-06, branch `feat/v1.4.1-advanced-speech-verification`)
+
+Details and figures: [auto-sync.md](auto-sync.md#advanced-speech-verification-v141);
+deployment: [deployment.md §14g](deployment.md#14g-advanced-speech-verification-v141-optional).
+
+- [x] Stage 0: v1.4.0 acceptance recorded (13/13); independent review of
+      `prepare-rollback` (another model from the same vendor): no blocker;
+      one material defect fixed separately (v1.3.x-recorded candidates were
+      kept and could be offered again after a rollback), plus two hardening
+      fixes (unreadable records, refusal while an analysis is working).
+- [x] Optional, user-started check of an audio candidate: six 30 s samples
+      cut by the application, recognized by whisper.cpp v1.9.6 (base model,
+      pinned SHA-256, MIT) in a separate container with no network, no
+      secrets and no media; research method E, thresholds unchanged.
+- [x] Scenarios: English subtitle and English-tagged audio (direct);
+      PT-BR through an English subtitle with cue-for-cue identical timing
+      (indirect); everything else unsupported. Untagged audio is
+      unsupported.
+- [x] Policy: a potential textual mismatch blocks replacement and batch
+      approval (status `blocked`, which v1.4.0 already refuses), preview and
+      download stay; it is sticky for the same subtitle, video and
+      candidate. Supported or any other result grants nothing.
+- [x] One speech job at a time, through the sequential job worker (never
+      next to FFsubsync or an apply of the same analysis); cancellation and
+      restart recovery; additive persistence, bounded evidence.
+- [x] Evaluation: research reproduced with the product code (53/53
+      positives, 22/22 end cuts, 14/35 blocks, every case identical);
+      synthetic clip and three real media on the Mac Mini.
+- [x] Resources (ARM64, compose limits): about 33 s, 412–421 MiB peak in
+      the worker (768 MiB limit), about 65 MiB read from the NAS; the
+      application's 1 GiB limit unchanged; production stayed healthy.
+- [x] Rollback: v1.4.0 on unprepared v1.4.1 data cannot apply a
+      speech-blocked candidate; `prepare-rollback` (v1.4.1) also discards
+      results with a recorded mismatch and keeps the records, so a
+      roll-forward blocks the same candidate again (rehearsed on copies,
+      deployment.md §14g). A new analysis made under v1.4.0 is not blocked
+      by it.
+- [x] One independent feature review (another model from the same vendor;
+      limited independence): no blocker. Remediated: the application reaches
+      the shared spool only through descriptors that never follow symlinks
+      and prepares samples where the worker cannot see them; the blocking
+      key is the content (renaming or touching files, or another analysis
+      method, cannot reopen a mismatch); a resumed verification re-checks
+      its guards; malformed worker output is harmless; the worker stops
+      orphaned requests and re-verifies a changed model; the time limit
+      covers the whole verification; paused or interrupted verifications
+      are shown as such.
+- [x] Tests: 502 passed, 19 browser tests passed (4 for this feature,
+      screenshots light/dark, desktop/phone), ruff and `node --check`
+      clean; the real worker container re-checked after the remediation.
+
+- [x] Release verification: the reported job-control race (control
+      cleared between the stop check and the re-check) cannot occur. A
+      running job's `control` is only ever set (`request_control`) and is
+      cleared only by a transition out of *running*, made by the runner
+      after the verification returned or by start-up recovery in a new
+      process; the shutdown event is never cleared. Even then it would only
+      label a cancelled job *failed*: the request is already cancelled and
+      removed, no mismatch is recorded, nothing is published. The result
+      dialog opened from a job review now withdraws *Apply* after a
+      mismatch (browser regression test).
+- [x] Release verification on real media with the release-candidate
+      containers (isolated data, local media copies, controlled subtitle
+      copies): PT-BR through an English reference supported on a 22-minute
+      episode and a 130-minute film (2/2; the episode stays in individual
+      review); a 60-second block 3 s late at mid-film, *consistent* for the
+      localized check, was a speech mismatch for the English copy and for
+      the PT-BR copy (2/2), blocked server-side with download kept, and
+      survived re-analysis, cancellation and a restart. Rollback rehearsal
+      repeated on a copy of the production data (deployment.md §14g). Host
+      preflight: no memory pressure (PSI below 0.2 %), no swap-out activity.
+
+Not claimed: detection of errors smaller than the research measured
+(4 % blocks 14/35), translation accuracy, any non-English audio.
 
 ## Consolidated review (2026-11-28/29)
 

@@ -520,11 +520,14 @@ result that v1.4.0 does not offer (potential mismatch) or keeps for
 individual review as an ordinary, batch-eligible candidate, and it would
 confirm an apply plan without its review acknowledgment. `subtitle-web
 prepare-rollback` (v1.4.0) removes both, and it runs while no version is
-accepting requests:
+accepting requests (use `docker compose run` on the stopped service, never
+`docker compose exec` into a running one: an analysis finishing after it
+would be unrestricted again):
 
 ```bash
 cd ~/subtitle-translator-stack
-# 1. Let Auto Sync apply jobs finish (Jobs → Active); the command refuses otherwise.
+# 1. Let Auto Sync apply jobs and analyses finish (Jobs → Active); the command
+#    refuses otherwise.
 docker compose stop subtitle-translator
 # 2. From the v1.4 image, on the stopped data: discards restricted audio
 #    candidates (as the Discard action does) and expires unconfirmed Auto Sync
@@ -535,8 +538,11 @@ ST_IMAGE_TAG=v1.3.1 docker compose up -d --no-build
 ```
 
 It keeps operations, jobs, backups and their history; applied results stay
-applied; analyses recorded by v1.3.x keep the behaviour they were made under,
-and consistent v1.4.0 results stay available. Discarded results can be
+applied, and consistent v1.4.0 results stay available. Unapplied audio
+candidates recorded by v1.3.x are discarded as well: v1.4 had them as "not
+evaluated", and after a rollback v1.3.x would otherwise offer such an older
+result again in place of a newer, restricted one. A record that cannot be
+read is discarded too. Discarded results can be
 analyzed again after the rollback, under v1.3.x rules, so do not apply such a
 subtitle without checking it in playback. Subtitles replaced under v1.4.0
 stay as they are; each has a verified backup in History. The extra
@@ -547,6 +553,117 @@ retag the image as `local`) so later commands keep using it.
 On the way up, apply plans and queued apply jobs created by v1.3.x fail
 safely per item under v1.4.0 (their audio analyses are *not evaluated*):
 confirm or let them finish before upgrading.
+
+## 14g. Advanced Speech Verification (v1.4.1, optional)
+
+v1.4.1 adds an optional speech check of Auto Sync audio results
+([auto-sync.md](auto-sync.md#advanced-speech-verification-v141)). Updating to
+v1.4.1 **without** enabling it changes nothing visible except a disabled
+section in the Auto Sync result: same compose service, limits, secrets and
+ports, and one additive table (`speech_verifications`) created on start.
+
+**Enabling it** adds one container, `speech-worker` (compose profile
+`speech`), built from `speech/Dockerfile`:
+
+| | |
+| --- | --- |
+| Program | `whisper-cli` from whisper.cpp **v1.9.6**, commit `96ec4d9823e9d0211944172da35f9f29134af990` (checked at build), CPU only, built for the host (`GGML_NATIVE=ON`, OpenMP, static), plus the stdlib-only `speech/worker.py` |
+| Model | `ggml-base.bin` (whisper.cpp conversion of OpenAI Whisper *base*, multilingual, F16), 147,951,465 bytes, SHA-256 `60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe` (Hugging Face `ggerganov/whisper.cpp` revision `5359861c739e955e79d9a303bcbc70fb988958b1`; SHA-1 `465707469ff3a37a2b9b8d8f89f2f99de7299dac` as in whisper.cpp `models/README.md`). Outside Git and outside the image; verified in full by the worker at start, which refuses to run otherwise |
+| Licences | whisper.cpp: MIT (its `LICENSE` is in the image at `/opt/whisper/LICENSE`). Whisper model weights: MIT (OpenAI). Python standard library only in the worker |
+| Isolation | `network_mode: none`, read-only root, all capabilities dropped, `no-new-privileges`, uid 1000, no secrets, no `.env`, no Docker socket, no media library, no database. Mounts: the model folder read-only, and `data/speech-spool` (the only shared folder). It runs as the application's uid (both write the spool), so the application treats the spool as hostile: it prepares samples in `data/speech-spool.staging`, which the worker cannot see, and reaches everything in the spool without following symlinks |
+| Limits | 2 CPUs, 768 MiB memory and no swap (`memswap_limit`), 64 processes, 16 MiB `/tmp`; per sample 90 s, per verification, cutting included, `ST_SPEECH_TIMEOUT_SECONDS` (300 s); output files ≤ 4 MiB, no core dumps |
+| Application | unchanged limits (1 GiB, 2 CPUs). It cuts the six samples itself and talks to the worker only through files in the spool |
+
+Measured resources (ARM64, compose limits): about 33 s per verification
+(1.3 s cutting, 30–32 s recognition), about 60 s of CPU, a worker memory peak
+of 412–421 MiB, about 65 MiB read from the NAS, cancellation in about 0.5 s;
+the idle worker uses about 23 MiB
+([auto-sync.md](auto-sync.md#resources-arm64-mac-mini-2026-12-06)).
+
+Procedure (after the v1.4.1 update itself, steps 1–5 and 7–11 of
+[§14d](#14d-update-to-v13-auto-sync), with `:previous` = v1.4.0):
+
+```bash
+cd ~/subtitle-translator-stack
+# 1. Model, outside Git, verified (size, SHA-256, SHA-1), read-only. Once.
+~/subtitle-translator-web/speech/provision-model.sh ./models
+# 2. Spool folder, owned by the application's uid, private
+install -d -m 700 data/speech-spool
+# 3. Configuration (.env)
+#    ST_SPEECH_ENABLED=true
+#    ST_SPEECH_MODELS_HOST_PATH=./models
+# 4. Build the worker image and start both services
+docker compose --profile speech build speech-worker
+docker compose --profile speech up -d
+# 5. Health: "healthy", and the application reports it available
+docker compose --profile speech ps
+docker compose exec subtitle-translator python -c "from pathlib import Path; \
+from subtitle_web.speech.runtime import SpeechRuntime; \
+print(SpeechRuntime(Path('/app/data/speech-spool')).status()['available'])"   # True
+docker inspect -f '{{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}}' subtitle-translator-speech   # none true
+```
+
+Later `docker compose` commands need `--profile speech` to include the
+worker (or set `COMPOSE_PROFILES=speech` in `.env`). Model provisioning
+needs network once, on the host, by hand; `--from FILE` copies an already
+downloaded file instead. Nothing downloads anything during a job.
+
+In the browser: Settings → System shows 1.4.1; an Auto Sync audio result of
+an English subtitle shows *Advanced speech verification* with **Run
+advanced verification**; run it on a subtitle believed correct and read the
+result (*Supported by sampled dialogue* or *Insufficient evidence*). A
+replacement is offered exactly as before.
+
+**Disabling it**: `ST_SPEECH_ENABLED=false`, then
+`docker compose up -d` and `docker compose --profile speech stop
+speech-worker`. Recorded mismatches keep blocking their versions.
+
+**Rollback to v1.4.0**: v1.4.0 ignores `speech_verifications`, and it
+already refuses blocked analyses (status `blocked`; it offers replacement
+only for `finished` ones). `subtitle-web prepare-rollback` (v1.4.1) still
+runs first: it refuses while an Auto Sync apply job or a speech
+verification is unfinished (or an analysis is still pending or running),
+discards blocked analyses and finished ones whose candidate has a recorded
+speech mismatch (deleting their synchronized copies, as Discard does),
+discards the localized-restricted ones a rollback to v1.3.x needs gone
+(v1.4.0 would still have offered those needing individual review: analyze
+them again after the rollback), and expires unconfirmed Auto Sync apply
+plans. The mismatch records are kept:
+
+```bash
+cd ~/subtitle-translator-stack
+# 1. Jobs → Active: no Auto Sync apply job or speech verification
+docker compose --profile speech stop speech-worker subtitle-translator
+docker compose run --rm --no-deps subtitle-translator subtitle-web prepare-rollback
+ST_IMAGE_TAG=v1.4.0 docker compose up -d --no-build subtitle-translator
+```
+
+Rehearsed on copies (2026-12-06; v1.4.0 code from the release commit,
+synthetic clip, stand-in recognizer):
+
+| Data | v1.4.0 offers |
+| --- | --- |
+| v1.4.1 data, **not** prepared | nothing blocked: blocked results are not applicable, a plan made before the verification fails at confirmation ("The analysis is blocked"), the subtitle is unchanged; a supported result applies as before |
+| same, then a new analysis under v1.4.0 | that new analysis **is** applicable (v1.4.0 has no speech rule); v1.4.1 blocks it again after a roll-forward |
+| v1.4.1 data after `prepare-rollback` | nothing blocked or with a recorded mismatch (discarded, copies deleted, including an analysis v1.4.0 had made of the blocked subtitle), open plans refused as expired; a supported, consistent result stays available; a second run changes nothing |
+| prepared data, rolled forward to v1.4.1 | a new analysis of the same subtitle, video and correction is blocked again (the record was kept) |
+
+Repeated before the release on a copy of the production data (2026-12-06,
+release-candidate images, local copies of real media): v1.4.0 judged the 63
+existing results exactly as v1.4.1 did and refused the blocked candidate
+(also through a plan made before the mismatch); `prepare-rollback` refused
+while a verification was interrupted, then discarded 22 restricted results
+and expired 2 plans, a second run changed nothing; jobs, operations and the
+21 subtitle backups (rows and files) were unchanged; rolling forward
+blocked the same version again.
+
+So after a rollback to v1.4.0, analyze a subtitle that had a speech mismatch
+again only to look at it: v1.4.0 would offer the new result.
+
+Rolling back to v1.3.x from v1.4.1 is the same command, then the v1.3.x
+image ([§14f](#14f-update-to-v140-localized-sync-verification)). The model,
+`data/speech-spool`, `data/speech-spool.staging` and the worker image can be removed after a rollback;
+nothing else uses them.
 
 ## 15. Back up application data
 
@@ -595,6 +712,7 @@ the update (step 16).
 
 Rolling back from **v1.4** to v1.3.x needs no restore, but run
 `subtitle-web prepare-rollback` first ([§14f](#14f-update-to-v140-localized-sync-verification)).
+The same holds from **v1.4.1** to v1.4.0 ([§14g](#14g-advanced-speech-verification-v141-optional)).
 
 Rolling back from **v1.3** needs no restore: v1.2 opens the upgraded
 database and ignores `sync_analyses` and the two new nullable columns

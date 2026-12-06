@@ -1007,3 +1007,8 @@ dialog.modal[open] ~ dialog.modal[open]::backdrop { background: rgb(0 0 0 / 22%)
 .loc-swatch { display: inline-block; width: 18px; height: 12px; border-radius: 2px; border: 1px solid var(--border-strong); }
 .loc-detail { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2, var(--bg)); }
 .loc-detail .kv { margin: 0; }
+/* v1.4.1 Advanced Speech Verification: six sampled windows on the same timeline. */
+.spv-seg { cursor: default; }
+.speech-lines li { padding: 2px 0; }
+.speech-lines .mono { margin-right: 6px; }
+[data-speech-refs] .choice-list { margin-top: 6px; }

@@ -60,6 +60,7 @@ export function localizedBadge(a) {
 export function reviewState(a) {
   const tier = a.review?.tier;
   if (a.status === "applied") return ["Applied", "success"];
+  if (a.review?.speech_blocked && !a.expired) return ["Replacement not offered", "danger"];
   if (!tier) return [a.outcome === "in_sync" ? "Nothing to apply" : "Not applicable", "muted"];
   if (a.current?.changed || a.expired || a.status !== "finished") return ["Not applicable now", "muted"];
   if (tier === "ordinary") return [a.localized ? "Eligible for batch approval" : "Eligible for approval", "success"];
@@ -139,7 +140,7 @@ export function bindLocalized(root, getAnalysis) {
 /** What the localized assessment requires before replacement (server decision). */
 function reviewCallout(a) {
   const r = a.review || {};
-  if (a.status !== "finished" || !r.tier || r.tier === "ordinary") return "";
+  if (a.status !== "finished" || !r.tier || r.tier === "ordinary" || r.speech_blocked) return "";
   if (r.tier === "individual") {
     return callout("warning", html`<strong>Individual review required.</strong> ${a.localized?.summary || ""}
       Preview and download are available; replacing the subtitle needs an explicit acknowledgment, one result at a time.
@@ -151,6 +152,230 @@ function reviewCallout(a) {
       the timing manually.`);
   }
   return callout("warning", html`<strong>Fresh analysis required.</strong> ${r.reason}`);
+}
+
+// v1.4.1: Advanced Speech Verification (whisper.cpp on six samples; English dialogue only).
+export const SPEECH = {
+  supported: ["Supported by sampled dialogue", "success"],
+  mismatch: ["Potential textual timing mismatch", "danger"],
+  insufficient: ["Insufficient evidence", "muted"],
+  unsupported: ["Unsupported", "muted"],
+  not_evaluated: ["Not evaluated", "muted"],
+  failed: ["Verification failed", "warning"],
+  cancelled: ["Verification cancelled", "muted"],
+};
+const WINDOW_STATE = {
+  consistent: ["Consistent", "success"],
+  mismatch: ["Potential mismatch", "danger"],
+  insufficient: ["Insufficient", "muted"],
+};
+
+/** The speech section applies to accepted video-audio candidates and to anything already verified. */
+const speechShown = (a) => a.method === "audio" && a.speech
+  && (a.outcome === "candidate" || a.speech.latest || a.speech.last_attempt);
+
+export function speechBadge(a) {
+  if (!speechShown(a)) return "";
+  const [label, tone] = SPEECH[a.speech.result] || [a.speech.label, "muted"];
+  return badge(label, tone, "", "badge-dot");
+}
+
+/** "Analyzing audio sample 3 of 6" from the job's current item. */
+const speechStep = (text) => {
+  const step = String(text || "").split(" — ").pop();
+  return step ? step[0].toUpperCase() + step.slice(1) : "Waiting for the worker…";
+};
+
+/** Six sampled windows on the video timeline: colour, pattern and text for each. */
+function speechTimeline(a, v) {
+  const windows = v.windows || [];
+  if (!windows.length) return "";
+  const end = Math.max((a.media?.duration || 0) * 1000, ...windows.map((w) => w.end_ms)) || 1;
+  const x = (ms) => Math.min(100, Math.max(0, (ms / end) * 100)).toFixed(3);
+  return html`<div class="loc-timeline" data-speech-timeline>
+    <div class="loc-track" role="list" aria-label="${windows.length} sampled parts of the audio on the video timeline">
+      ${windows.map((w) => html`<span role="listitem" class="loc-seg spv-seg loc-${w.state === "consistent" ? "consistent" : w.state}"
+        data-x="${x(w.start_ms)}" data-w="${Math.max(0.8, x(w.end_ms) - x(w.start_ms)).toFixed(3)}"
+        aria-label="Sample ${w.index}, ${clock(w.start_ms)}: ${WINDOW_STATE[w.state]?.[0] || w.state}"
+        title="Sample ${w.index} · ${clock(w.start_ms)} · ${WINDOW_STATE[w.state]?.[0] || w.state}"></span>`)}</div>
+    <div class="loc-axis small muted"><span>0:00:00</span><span>${clock(end / 2)}</span><span>${clock(end)}</span></div>
+    <ul class="loc-legend xsmall">${Object.keys(WINDOW_STATE).filter((k) => windows.some((w) => w.state === k))
+      .map((k) => html`<li><span class="loc-swatch loc-${k}" aria-hidden="true"></span>${WINDOW_STATE[k][0]}
+        (${windows.filter((w) => w.state === k).length})</li>`)}
+      <li><span class="loc-swatch loc-gap" aria-hidden="true"></span>Not sampled</li></ul>
+  </div>`;
+}
+
+function speechWindowsTable(v) {
+  const windows = v.windows || [];
+  if (!windows.length) return "";
+  return html`<div class="table-wrap" tabindex="0" role="region" aria-label="Sampled parts">
+    <table class="table compact table-cards" data-speech-windows>
+    <thead><tr><th class="num">#</th><th>Video time</th><th>Result</th><th class="num">Matched lines</th><th>Detail</th></tr></thead>
+    <tbody>${windows.map((w) => html`<tr data-speech-window="${w.index}" data-state="${w.state}">
+      <td class="num muted" data-label="Sample">${w.index}</td>
+      <td class="small mono nowrap" data-label="Video time">${clock(w.start_ms)} – ${clock(w.end_ms)}</td>
+      <td data-label="Result">${badge(WINDOW_STATE[w.state]?.[0] || w.state, WINDOW_STATE[w.state]?.[1] || "muted")}</td>
+      <td class="num small nums" data-label="Matched lines">${w.matches} of ${w.lines_in_window}</td>
+      <td class="small wrap" data-label="Detail">${w.note}${w.median_s !== null && w.median_s !== undefined
+        ? html` <span class="muted">(median ${w.median_s >= 0 ? "+" : ""}${w.median_s.toFixed(2)} s)</span>` : ""}</td></tr>`)}</tbody>
+    </table></div>`;
+}
+
+function speechEvidence(v) {
+  const groups = (v.evidence || []).filter((g) => g.lines.length);
+  if (!groups.length) return "";
+  return html`<details class="refine" data-speech-evidence><summary>Matched dialogue (${groups.reduce((n, g) => n + g.lines.length, 0)} lines shown)</summary>
+    ${groups.map((g) => html`<h4 class="small">Sample ${g.index} · ${clock(g.start_ms)}</h4>
+      <ul class="plain-list small speech-lines">${g.lines.map((l) => html`<li><span class="mono">${clock(l.expected_ms)}</span>
+        ${l.subtitle} <span class="muted">· heard ${l.diff_s >= 0 ? "+" : ""}${l.diff_s.toFixed(2)} s: “${l.heard}”</span></li>`)}</ul>`)}
+    <p class="muted xsmall">Kept with the result while it is stored; only these sampled lines, never a full transcript or audio.</p>
+  </details>`;
+}
+
+function speechResult(a, v) {
+  const c = v.counts || {};
+  return html`<div class="stack-sm" data-speech-latest data-speech-result="${v.result}">
+    <p class="small">${v.summary || ""}</p>
+    ${c.windows !== undefined ? html`<div class="stat-row">
+      <div class="stat"><span>Samples</span><strong data-stat="speech-windows">${c.windows}</strong><small>30 s each</small></div>
+      <div class="stat"><span>Usable samples</span><strong data-stat="speech-usable">${c.usable ?? "—"}</strong><small>at least 2 matched lines</small></div>
+      <div class="stat"><span>Matched lines</span><strong data-stat="speech-matches">${c.matches ?? "—"}</strong><small>recognized words ↔ subtitle text</small></div>
+      <div class="stat"><span>Overall median</span><strong class="nums">${v.overall_median_s !== null && v.overall_median_s !== undefined
+        ? `${v.overall_median_s >= 0 ? "+" : ""}${v.overall_median_s.toFixed(2)} s` : "—"}</strong><small>recognized − subtitle start</small></div>
+    </div>` : ""}
+    ${speechTimeline(a, v)}
+    ${speechWindowsTable(v)}
+    ${speechEvidence(v)}
+    <details class="refine"><summary>How this was decided</summary><dl class="kv small">
+      <dt>Scenario</dt><dd>${v.scenario === "indirect" ? html`PT-BR subtitle through the English reference <code>${v.reference?.filename || "—"}</code>
+        (${v.reference?.relation?.reason || "same timing"})` : "English subtitle against English audio"}</dd>
+      ${v.rules ? html`<dt>Rule</dt><dd>A line matches when recognized words are at least ${Math.round(v.rules.min_similarity * 100)}% similar
+        within ${v.rules.horizon_seconds} s. A sample is usable with at least ${v.rules.min_window_matches} matches; a mismatch is a usable sample
+        whose median is ${v.rules.max_deviation_seconds} s or more from the others; support needs ${v.rules.min_usable_supported} usable samples.</dd>` : ""}
+      <dt>Model</dt><dd class="mono xsmall">${v.model || "—"}</dd>
+      <dt>Runtime</dt><dd>${v.runtime || "—"}</dd>
+      ${v.performance ? html`<dt>Processing</dt><dd>${v.performance.extract_seconds} s cutting samples · ${v.performance.inference_seconds ?? "—"} s transcription</dd>` : ""}
+      <dt>Verified</dt><dd>${fmtRelative(v.finished_at || v.created_at)}</dd></dl></details>
+  </div>`;
+}
+
+function speechReferences(e) {
+  if (e.scenario !== "indirect" || !(e.references || []).length) return "";
+  return html`<fieldset class="field" data-speech-refs><legend>English reference</legend>
+    <p class="small muted">The PT-BR subtitle's timing is checked through an English subtitle of the same media with the same timing,
+      cue for cue. Its words are matched to the English audio; translation accuracy is not checked.</p>
+    <div class="choice-list" role="radiogroup" aria-label="English reference">${e.references.map((r) => html`<label class="choice"><input type="radio" name="speech-ref"
+        value="${r.filename || ""}" ${r.eligible ? "" : "disabled"} ${r.filename === e.default_reference ? "checked" : ""}>
+      <span><span class="choice-title">${r.filename || "Synchronized copy"}${r.translation_source ? " · translation source" : ""}</span>
+        <span class="small muted">${r.reason}</span></span></label>`)}</div></fieldset>`;
+}
+
+const JOB_STATE = { pending: "Queued", running: "Running", paused: "Paused", interrupted: "Interrupted (the application restarted)" };
+const jobState = (status) => JOB_STATE[status] || status;
+
+/** Advanced Speech Verification: availability, reference, run, progress, evidence. */
+export function speechPanel(a) {
+  if (!speechShown(a)) return "";
+  const s = a.speech;
+  const e = s.eligibility;
+  const avail = s.availability;
+  const job = s.active_job;
+  const canRun = e && avail?.available && e.eligible && e.state === "available";
+  const last = s.last_attempt;
+  const showLast = last && (!s.latest || last.verification_id !== s.latest.verification_id) && !job;
+  return html`<section class="stack-sm loc-panel" data-speech data-speech-status="${s.result}" aria-labelledby="speech-title-${a.analysis_id}">
+    <div class="section-head"><h3 id="speech-title-${a.analysis_id}">Advanced speech verification</h3>${speechBadge(a)}</div>
+    ${s.blocks ? callout("danger", html`<strong>Replacement not offered.</strong> ${s.inherited
+      ? "An earlier verification of this same synchronized version found a potential textual timing mismatch. "
+      : ""}Recognized dialogue does not follow this synchronized version in at least one sampled part. Preview and download stay
+      available; check the marked samples in playback, or adjust the timing manually.`) : ""}
+    ${s.stale_reason ? callout("info", html`${s.stale_reason}. The earlier result no longer describes this version.`) : ""}
+    ${job ? html`<div class="stack-sm" data-speech-progress data-job="${job.id}" data-status="${job.status}">
+        <div class="progress-inline">${progressBar(0, 0, { label: "Speech verification progress", indeterminate: LIVE.has(job.status) })}
+          <span data-speech-state>${jobState(job.status)}</span></div>
+        <p class="small" data-speech-current aria-live="polite">${LIVE.has(job.status) ? speechStep(job.progress)
+          : "Resume it or cancel it from the job page; replacement stays unavailable until it is finished."}</p>
+        <div><button type="button" class="btn btn-sm btn-danger" data-speech-cancel="${job.id}">${icon("stop", { size: 14 })} Cancel verification</button>
+          <a class="btn btn-sm btn-ghost" href="#/jobs/${job.id}">Job #${job.id}</a></div></div>` : ""}
+    ${s.latest && !job ? speechResult(a, s.latest) : ""}
+    ${showLast ? callout(last.status === "failed" ? "warning" : "info", html`Last attempt: ${SPEECH[last.result]?.[0] || last.label}${last.message
+      ? html` — ${last.message}` : ""}. ${s.latest ? "The result above still applies." : ""}`) : ""}
+    ${e && !job ? html`<div class="stack-sm" data-speech-run>
+        ${avail && !avail.available ? html`<p class="small muted" data-speech-availability>${avail.enabled
+          ? `Unavailable: ${avail.reason || "the speech worker is not ready"}.` : "Not enabled on this server."}</p>` : ""}
+        ${e.state !== "available" && e.reason ? html`<p class="small ${e.state === "unsupported" ? "muted" : ""}" data-speech-eligibility>${e.reason}.</p>` : ""}
+        ${e.eligible ? speechReferences(e) : ""}
+        ${avail?.enabled && e.eligible ? html`<div class="form-actions"><button type="button" class="btn" data-speech-run-btn
+            ${canRun ? "" : "disabled"}>${icon("play", { size: 16 })} ${s.latest ? "Run advanced verification again" : "Run advanced verification"}</button>
+          <span class="muted xsmall">Local · whisper.cpp · six 30-second samples · a few minutes</span></div>` : ""}
+      </div>` : ""}
+    ${!e && !job ? html`<p class="muted xsmall">Open this subtitle's Auto Sync to run the verification.</p>` : ""}
+    <p class="muted xsmall">Recognizes English speech in six sampled parts and checks that matching subtitle lines start at the same
+      time. It never changes the correction. A potential mismatch blocks replacement; a supportive result does not approve, unblock or
+      make anything eligible for batch approval, and it is not proof that every line is in sync.</p>
+  </section>`;
+}
+
+/** Run, cancel and follow verifications inside ``root``; ``reload()`` fetches and re-renders the analysis. */
+export function bindSpeech(root, getAnalysis, reload) {
+  let timer = null;
+  const follow = () => {
+    clearTimeout(timer);
+    const box = root.querySelector("[data-speech-progress]");
+    // Only a queued or running verification moves; a paused or interrupted one waits for the user.
+    if (!box || !root.isConnected || !LIVE.has(box.dataset.status)) return;
+    timer = setTimeout(async () => {
+      if (!root.isConnected) return;
+      try {
+        const job = await api.get(`/api/jobs/${box.dataset.job}`);
+        if (LIVE.has(job.status) && !job.control) {
+          const current = root.querySelector("[data-speech-current]");
+          const state = root.querySelector("[data-speech-state]");
+          if (current) current.textContent = speechStep(job.current_item);
+          if (state) state.textContent = jobState(job.status);
+          follow();
+          return;
+        }
+        await reload();
+      } catch {
+        timer = setTimeout(follow, 3000);
+        return;
+      }
+      follow();
+    }, 1500);
+  };
+  const offs = [
+    on(root, "click", "[data-speech-run-btn]", async (_ev, el) => {
+      const a = getAnalysis();
+      if (!a || el.getAttribute("aria-disabled") === "true") return;
+      el.setAttribute("aria-disabled", "true");
+      const ref = root.querySelector("input[name=speech-ref]:checked");
+      const body = { idempotency_key: randomKey() };
+      if (a.speech?.eligibility?.scenario === "indirect") body.reference = ref ? ref.value : null;
+      try {
+        await api.post(`/api/sync/analyses/${a.analysis_id}/speech-verification`, body);
+        toast("Advanced speech verification started", "info");
+        await reload();
+        follow();
+      } catch (error) {
+        toast(error.message, "danger");
+        el.removeAttribute("aria-disabled");
+      }
+    }),
+    on(root, "click", "[data-speech-cancel]", async (_ev, el) => {
+      if (el.getAttribute("aria-disabled") === "true") return;
+      el.setAttribute("aria-disabled", "true");
+      try {
+        await api.post(`/api/jobs/${el.dataset.speechCancel}/cancel`, {});
+      } catch (error) {
+        toast(error.message, "danger");
+        el.removeAttribute("aria-disabled");
+      }
+    }),
+  ];
+  follow();
+  return { follow, off: () => { clearTimeout(timer); offs.forEach((o) => o()); } };
 }
 
 function speedText(a) {
@@ -278,6 +503,7 @@ export function syncResult(a) {
   return html`<div class="stack-sm" data-sync-result data-outcome="${a.outcome}">
     <div class="results-meta">${localizedShown(a) ? html`<span class="muted small">Global</span>` : html`<span class="visually-hidden">Global alignment:</span>`}${outcomeBadge(a)}
       ${localizedShown(a) && measured ? html`<span class="muted small">Localized</span>${localizedBadge(a)}` : ""}
+      ${speechShown(a) && measured && a.speech.result !== "not_evaluated" ? html`<span class="muted small">Speech</span>${speechBadge(a)}` : ""}
       ${a.status === "applied" ? badge("Applied", "success") : ""}
       ${a.status === "discarded" ? badge("Discarded", "muted") : ""}
       ${a.expired ? badge("Expired: analyze again", "warning") : ""}
@@ -310,6 +536,7 @@ export function syncResult(a) {
         beginning ${fmtOffset(d.beginning)} · middle ${fmtOffset(d.middle)} · end ${fmtOffset(d.end)}</p>` : ""}
     ${(a.warnings || []).map((w) => callout("warning", w))}
     ${measured && localizedShown(a) ? html`${reviewCallout(a)}${localizedPanel(a)}` : ""}
+    ${measured ? speechPanel(a) : ""}
     ${a.outcome === "candidate" || a.outcome === "in_sync" || a.outcome === "low_quality" || a.outcome === "ambiguous"
       ? html`<div><div class="section-head"><h3>${weak ? "Preview of the rejected alignment" : "Preview"}</h3><span class="preview-note">${icon("eye", { size: 14 })}
           Read-only: the library file is unchanged</span></div>${syncSamplesTable(a)}
@@ -371,6 +598,7 @@ export function autoSyncDialog(item, filename, { onStarted } = {}) {
   let jobId = null;
   let timer = null;
   let closed = false;
+  let speech = null;
   const modal = openModal({
     title: "Auto Sync",
     subtitle: html`<code>${filename}</code> ${badge("Local · no OpenAI · no allowance", "muted")}`,
@@ -385,6 +613,7 @@ export function autoSyncDialog(item, filename, { onStarted } = {}) {
     onClose: () => {
       closed = true;
       clearTimeout(timer);
+      speech?.off();
       if (jobId && !analysis) toast(`The analysis continues in the background as job #${jobId}`, "info");
     },
   });
@@ -398,7 +627,7 @@ export function autoSyncDialog(item, filename, { onStarted } = {}) {
   });
 
   const updateActions = () => {
-    const usable = analysis && analysis.applicable && !sources?.active_operation;
+    const usable = analysis && analysis.applicable && !sources?.active_operation && !analysis.speech?.active_job;
     applyButton.disabled = !usable;
     applyButton.lastChild.textContent = analysis?.individual_review ? " Review and apply with backup…" : " Apply with backup…";
     discard.hidden = !analysis || analysis.status === "running" || analysis.status === "discarded";
@@ -475,7 +704,10 @@ export function autoSyncDialog(item, filename, { onStarted } = {}) {
 
   const loadAnalysis = async (id) => {
     analysis = await api.get(`/api/sync/analyses/${id}`);
-    if (!closed) renderResult();
+    if (!closed) {
+      renderResult();
+      speech?.follow();
+    }
   };
 
   const poll = async () => {
@@ -522,6 +754,9 @@ export function autoSyncDialog(item, filename, { onStarted } = {}) {
   };
 
   bindLocalized(root, () => analysis);
+  speech = bindSpeech(root, () => analysis, async () => {
+    if (analysis && !closed) await loadAnalysis(analysis.analysis_id);
+  });
   on(root, "change", "input[name=sync-ref]", () => {
     $("[data-sync-analyze]", root).disabled = !selectedRef();
   });
@@ -581,6 +816,7 @@ export function autoSyncDialog(item, filename, { onStarted } = {}) {
       if (closed) return;
       analysis = sources.previous && sources.previous.status !== "running" ? sources.previous : null;
       renderSources();
+      speech.follow();
     } catch (error) {
       if (!closed) setHTML(root, errorBox(error.message));
     }
@@ -638,11 +874,13 @@ export function autoSyncBatchDialog({ library, selection, onStarted }) {
 }
 
 function resultModal(analysis, label, { onStarted } = {}) {
+  let speech = null;
   const modal = openModal({
     title: "Auto Sync result",
     subtitle: html`<span class="small">${label}</span>`,
     wide: true,
-    body: syncResult(analysis),
+    body: html`<div data-result-body>${syncResult(analysis)}</div>`,
+    onClose: () => speech?.off(),
     footer: html`<button class="btn btn-ghost" data-close type="button">Close</button>
       ${analysis.has_candidate ? html`<a class="btn" href="/api/sync/analyses/${analysis.analysis_id}/download" download>
         ${icon("download", { size: 16 })} Download synchronized copy</a>` : ""}
@@ -650,6 +888,24 @@ function resultModal(analysis, label, { onStarted } = {}) {
         ${analysis.individual_review ? "Review and apply this one…" : "Apply this one with backup…"}</button>` : ""}`,
   });
   bindLocalized(modal.content, () => analysis);
+  // The batch list carries the result only; the detail adds what speech verification needs.
+  const body = $("[data-result-body]", modal.content);
+  const reload = async () => {
+    const fresh = await api.get(`/api/sync/analyses/${analysis.analysis_id}`);
+    if (!body.isConnected) return;
+    analysis = fresh;
+    setHTML(body, syncResult(analysis));
+    // The footer follows too: a mismatch (or a verification in progress) withdraws "Apply".
+    const applyOne = modal.dialog.querySelector("[data-sync-apply-one]");
+    if (applyOne) {
+      const usable = analysis.applicable && !analysis.speech?.active_job;
+      applyOne.hidden = !usable;
+      applyOne.disabled = !usable;
+    }
+    speech?.follow();
+  };
+  speech = bindSpeech(body, () => analysis, reload);
+  reload().catch(() => {});
   modal.dialog.querySelector("[data-sync-apply-one]")?.addEventListener("click", async (ev) => {
     const el = ev.currentTarget;
     if (el.getAttribute("aria-disabled") === "true") return;
@@ -712,7 +968,9 @@ export async function mountSyncReview(container, job, { onStarted } = {}) {
           <div class="cell-sub" data-sync-eligibility>${(() => {
             const [text, tone] = reviewState(a);
             return html`<span class="text-${tone}">${text}</span>`;
-          })()}</div></td>
+          })()}</div>
+          ${speechShown(a) && a.speech.result !== "not_evaluated" ? html`<div class="cell-sub" data-sync-speech="${a.speech.result}">Speech:
+            ${speechBadge(a)}</div>` : ""}</td>
         <td class="top nowrap ${a.applicable ? "" : "muted"}" data-label="Correction">${a.offset_ms !== null && a.offset_ms !== undefined
           ? html`<div class="${a.applicable ? "strong" : ""} nums">${fmtOffset(a.offset_ms)}</div>
             <div class="cell-sub">${a.scale && Math.abs(a.scale - 1) > 1e-12 ? `speed ${speedText(a)[0]}` : "no speed change"}</div>` : "—"}</td>

@@ -70,6 +70,55 @@ services:
           memory: 1G
           pids: 256
 
+  # Advanced Speech Verification (v1.4.1, optional): whisper.cpp in its own
+  # container. Started only with `--profile speech` and used only when the
+  # application has ST_SPEECH_ENABLED=true (docs/deployment.md §14g). No
+  # network, no secrets, no media, no Docker socket: it reads the pinned model
+  # (read-only) and exchanges audio samples and transcripts with the
+  # application through the speech spool inside the application's data folder.
+  speech-worker:
+    profiles: [speech]
+    build:
+      context: ${ST_SOURCE_DIR:-.}
+      dockerfile: speech/Dockerfile
+    image: subtitle-translator-speech:${ST_IMAGE_TAG:-local}
+    container_name: subtitle-translator-speech
+    restart: unless-stopped
+    user: "${ST_UID:-1000}:${ST_GID:-1000}"
+    init: true
+    read_only: true
+    network_mode: none
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      ST_SPEECH_SPOOL: /spool
+      ST_SPEECH_MODEL: /models/ggml-base.bin
+      ST_SPEECH_THREADS: "2"
+      ST_SPEECH_WINDOW_TIMEOUT_SECONDS: "90"
+    volumes:
+      - type: bind
+        source: ${ST_SPEECH_MODELS_HOST_PATH:-./models}
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ST_DATA_HOST_PATH:-./data}/speech-spool
+        target: /spool
+        bind:
+          create_host_path: false
+    stop_grace_period: 10s
+    memswap_limit: 768M  # no swap: a runaway inference ends at the limit
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 768M
+          pids: 64
+
 secrets:
   openai_api_key:
     file: ${ST_SECRETS_DIR:-./secrets}/openai_api_key
