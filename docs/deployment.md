@@ -520,11 +520,14 @@ result that v1.4.0 does not offer (potential mismatch) or keeps for
 individual review as an ordinary, batch-eligible candidate, and it would
 confirm an apply plan without its review acknowledgment. `subtitle-web
 prepare-rollback` (v1.4.0) removes both, and it runs while no version is
-accepting requests:
+accepting requests (use `docker compose run` on the stopped service, never
+`docker compose exec` into a running one: an analysis finishing after it
+would be unrestricted again):
 
 ```bash
 cd ~/subtitle-translator-stack
-# 1. Let Auto Sync apply jobs finish (Jobs → Active); the command refuses otherwise.
+# 1. Let Auto Sync apply jobs and analyses finish (Jobs → Active); the command
+#    refuses otherwise.
 docker compose stop subtitle-translator
 # 2. From the v1.4 image, on the stopped data: discards restricted audio
 #    candidates (as the Discard action does) and expires unconfirmed Auto Sync
@@ -535,8 +538,11 @@ ST_IMAGE_TAG=v1.3.1 docker compose up -d --no-build
 ```
 
 It keeps operations, jobs, backups and their history; applied results stay
-applied; analyses recorded by v1.3.x keep the behaviour they were made under,
-and consistent v1.4.0 results stay available. Discarded results can be
+applied, and consistent v1.4.0 results stay available. Unapplied audio
+candidates recorded by v1.3.x are discarded as well: v1.4 had them as "not
+evaluated", and after a rollback v1.3.x would otherwise offer such an older
+result again in place of a newer, restricted one. A record that cannot be
+read is discarded too. Discarded results can be
 analyzed again after the rollback, under v1.3.x rules, so do not apply such a
 subtitle without checking it in playback. Subtitles replaced under v1.4.0
 stay as they are; each has a verified backup in History. The extra
