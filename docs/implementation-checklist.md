@@ -7,16 +7,15 @@ Status legend: `[x]` done · `[~]` in progress · `[ ]` pending
 
 ## Production release record
 
-**Running in production: v1.4.0** (`91d8745`), deployed 2026-12-06; its
-operational acceptance by the product owner is pending (checklist below).
-The last release accepted as a whole is v1.2.0 (`51e6801`, 2026-11-30); the
-product owner accepted the v1.3.1 synchronization quality in playback on
-2026-12-05. Images are `subtitle-translator-web:<tag>` in
+**Running in production: v1.4.0** (`91d8745`), deployed 2026-12-06.
+**v1.4.0 operational acceptance: PASSED — 13/13** (product owner, signed in,
+2026-12-06; checklist below). The product owner accepted the v1.3.1
+synchronization quality in playback on 2026-12-05. Images are `subtitle-translator-web:<tag>` in
 `~/subtitle-translator-stack`.
 
 | Release | PR | Merge commit | Deployed | Image tag (ID) | Product-owner acceptance |
 |---|---|---|---|---|---|
-| **v1.4.0** — localized sync verification | [#9](https://github.com/fecosta/subtitle-translator-web/pull/9) | `91d8745` | 2026-12-06 | `:local` = `:v1.4.0` = `:91d8745` (`066ecb0fa4b4`) | **Pending** (operational checklist below) |
+| **v1.4.0** — localized sync verification | [#9](https://github.com/fecosta/subtitle-translator-web/pull/9) | `91d8745` | 2026-12-06 | `:local` = `:v1.4.0` = `:91d8745` (`066ecb0fa4b4`) | **Operational acceptance passed 2026-12-06 (13 / 13)** |
 | v1.3.1 — audio assessment correction | [#8](https://github.com/fecosta/subtitle-translator-web/pull/8) | `3a23cfd` | 2026-12-06 | `:previous` = `:v1.3.1` = `:3a23cfd` (`f82f6cbd0983`), the v1.4.0 rollback image | Playback quality accepted 2026-12-05 (12 / 12 checkpoints) |
 | v1.3.0 — Auto Sync | [#7](https://github.com/fecosta/subtitle-translator-web/pull/7) | `0f9891b` | 2026-12-02 | `:v1.3.0` = `:0f9891b` (`8ff5da2e8988`), the v1.3.1 rollback image | not recorded here |
 | **v1.2.0** — interface redesign | [#5](https://github.com/fecosta/subtitle-translator-web/pull/5) | `51e6801` | 2026-11-30 | `:local` = `:51e6801` (`d32e93f2fd71`) | **Accepted 2026-11-30** |
@@ -395,27 +394,26 @@ prepare-rollback` from the v1.4.0 image, then start `:v1.3.1`
 From v1.3.1 to v1.3.0: `ST_IMAGE_TAG=v1.3.0` (§14e). No data restore is
 needed for either.
 
-**v1.4.0 operational acceptance (product owner, signed in on the MacBook)**,
-pending:
+**v1.4.0 operational acceptance: PASSED — 13/13.** The product owner
+completed the signed-in operational acceptance on 2026-12-06; every
+criterion passed and no problem or further observation was reported:
 
-1. Auto Sync on a previously accepted medium (for example the feature
-   film): the **global** result and, separately, **localized consistency**.
-2. The localized timeline: section times match the video's running time;
-   select sections with the keyboard and read their details.
-3. A dense-dialogue episode that needs **individual review**: *Review and
-   apply with backup…*; the plan requires the acknowledgment checkbox
-   (cancel without confirming, or apply only after checking it in
-   playback).
-4. Batch review of a season: results that need individual review cannot
-   be selected, and *Select all applicable* leaves them out.
-5. An analysis made before v1.4.0: *Fresh analysis required*, *Apply*
-   disabled, download still available.
-6. A potential mismatch, if one occurs: *Replacement not offered*; download
-   the copy and check the marked checkpoint in playback.
-7. Download a synchronized copy.
-8. Reference-subtitle synchronization (an English external subtitle) works
-   as before.
-9. History: existing backups are listed and can be restored.
+- [x] 1. LAN access and authentication.
+- [x] 2. Tailscale access.
+- [x] 3. Separate global and localized assessment results.
+- [x] 4. The timeline shows actual media timestamps.
+- [x] 5. Keyboard navigation of the timeline sections.
+- [x] 6. Dense-dialogue individual-review workflow.
+- [x] 7. Explicit acknowledgment checkbox.
+- [x] 8. Ambiguous candidates excluded from ordinary batch approval.
+- [x] 9. Older analyses require a fresh analysis.
+- [x] 10. Replacement blocked for a potential mismatch.
+- [x] 11. Download of synchronized subtitle copies.
+- [x] 12. Reference-subtitle synchronization.
+- [x] 13. Backup history and access to restoration.
+
+Criterion 13 covers the history and the availability of the restore action;
+no production subtitle was actually restored during the acceptance.
 
 ## v1.4.0 Localized sync verification (2026-12-05/06)
 
@@ -458,8 +456,8 @@ research: [research/hybrid-auto-sync-feasibility.md](research/hybrid-auto-sync-f
 - [x] Tests: 471 passed, 15 browser tests passed, ruff and `node --check`
       clean.
 
-Not claimed: localized accuracy beyond the evaluated (synthetic) errors;
-v1.4.0 operational acceptance by the product owner is a separate gate.
+Not claimed: localized accuracy beyond the evaluated (synthetic) errors.
+Operational acceptance: passed 13/13 on 2026-12-06 (above).
 
 ## Consolidated review (2026-11-28/29)
 
