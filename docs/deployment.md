@@ -626,8 +626,9 @@ verification is unfinished (or an analysis is still pending or running),
 discards blocked analyses and finished ones whose candidate has a recorded
 speech mismatch (deleting their synchronized copies, as Discard does),
 discards the localized-restricted ones a rollback to v1.3.x needs gone
-(v1.4.0 restricts them itself, so nothing is lost there), and expires
-unconfirmed Auto Sync apply plans. The mismatch records are kept:
+(v1.4.0 would still have offered those needing individual review: analyze
+them again after the rollback), and expires unconfirmed Auto Sync apply
+plans. The mismatch records are kept:
 
 ```bash
 cd ~/subtitle-translator-stack
@@ -646,6 +647,15 @@ synthetic clip, stand-in recognizer):
 | same, then a new analysis under v1.4.0 | that new analysis **is** applicable (v1.4.0 has no speech rule); v1.4.1 blocks it again after a roll-forward |
 | v1.4.1 data after `prepare-rollback` | nothing blocked or with a recorded mismatch (discarded, copies deleted, including an analysis v1.4.0 had made of the blocked subtitle), open plans refused as expired; a supported, consistent result stays available; a second run changes nothing |
 | prepared data, rolled forward to v1.4.1 | a new analysis of the same subtitle, video and correction is blocked again (the record was kept) |
+
+Repeated before the release on a copy of the production data (2026-12-06,
+release-candidate images, local copies of real media): v1.4.0 judged the 63
+existing results exactly as v1.4.1 did and refused the blocked candidate
+(also through a plan made before the mismatch); `prepare-rollback` refused
+while a verification was interrupted, then discarded 22 restricted results
+and expired 2 plans, a second run changed nothing; jobs, operations and the
+21 subtitle backups (rows and files) were unchanged; rolling forward
+blocked the same version again.
 
 So after a rollback to v1.4.0, analyze a subtitle that had a speech mismatch
 again only to look at it: v1.4.0 would offer the new result.

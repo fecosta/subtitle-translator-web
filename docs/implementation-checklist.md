@@ -520,6 +520,16 @@ deployment: [deployment.md §14g](deployment.md#14g-advanced-speech-verification
       removed, no mismatch is recorded, nothing is published. The result
       dialog opened from a job review now withdraws *Apply* after a
       mismatch (browser regression test).
+- [x] Release verification on real media with the release-candidate
+      containers (isolated data, local media copies, controlled subtitle
+      copies): PT-BR through an English reference supported on a 22-minute
+      episode and a 130-minute film (2/2; the episode stays in individual
+      review); a 60-second block 3 s late at mid-film, *consistent* for the
+      localized check, was a speech mismatch for the English copy and for
+      the PT-BR copy (2/2), blocked server-side with download kept, and
+      survived re-analysis, cancellation and a restart. Rollback rehearsal
+      repeated on a copy of the production data (deployment.md §14g). Host
+      preflight: no memory pressure (PSI below 0.2 %), no swap-out activity.
 
 Not claimed: detection of errors smaller than the research measured
 (4 % blocks 14/35), translation accuracy, any non-English audio.

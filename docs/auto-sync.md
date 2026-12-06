@@ -1351,14 +1351,19 @@ container with the pinned model and whisper.cpp build, no network; the
 | English, last third 4 s later / last part 2 s later | rejected globally | not offered |
 
 **Product level, real media on the Mac Mini** (controlled, mistimed copies
-of the English subtitles in a scratch library; media copied locally, the NAS
-untouched):
+of the subtitles in a scratch library; media copied locally, the NAS
+untouched; the last four rows ran the release-candidate application and
+worker containers under the compose limits):
 
 | Medium | Global / localized | Speech verification |
 | --- | --- | --- |
 | 22-minute dense episode (57 % speech) | candidate / ambiguous (individual review) | supported: 78 of 82 lines in 6 of 6 usable samples; **still individual review** |
 | 130-minute film | candidate / consistent | supported: 46 of 51 lines in 6 of 6 usable samples |
 | 139-minute film with an untagged audio stream | candidate / consistent | **unsupported**: the stream's language is not recorded |
+| Same 22-minute episode, PT-BR subtitle 2.5 s early, English subtitle as reference | candidate / ambiguous (individual review) | relation *transformed* (one 80 ms offset maps all 573 cues); supported: 78 lines in 6 of 6 samples; **still individual review** |
+| Same 130-minute film, PT-BR subtitle 2.5 s early, English subtitle as reference | candidate / consistent | relation *same as candidate* (1,657 cues); supported: 46 lines in 6 of 6 samples |
+| Same film, English copy 2.5 s early with one 60-second block 3 s later at mid-film | candidate / **consistent** (ordinary, batch-eligible) | **mismatch**: sample 3 −2.96 s from the others; blocked server-side (a plan made earlier is refused at confirmation), download kept; analyzing again stays blocked; a cancelled and an interrupted (restart) verification changed nothing |
+| Same block in the PT-BR copy, through the English copy | candidate / consistent | relation *transformed*; **mismatch**: sample 3 −2.94 s; blocked |
 
 ### Resources (ARM64, Mac Mini, 2026-12-06)
 
