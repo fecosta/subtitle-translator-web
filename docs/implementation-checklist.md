@@ -7,12 +7,18 @@ Status legend: `[x]` done · `[~]` in progress · `[ ]` pending
 
 ## Production release record
 
-**Current accepted production version: v1.2.0** (`51e6801`), accepted by the
-product owner on 2026-11-30. Images are `subtitle-translator-web:<tag>` in
+**Running in production: v1.4.0** (`91d8745`), deployed 2026-12-06; its
+operational acceptance by the product owner is pending (checklist below).
+The last release accepted as a whole is v1.2.0 (`51e6801`, 2026-11-30); the
+product owner accepted the v1.3.1 synchronization quality in playback on
+2026-12-05. Images are `subtitle-translator-web:<tag>` in
 `~/subtitle-translator-stack`.
 
 | Release | PR | Merge commit | Deployed | Image tag (ID) | Product-owner acceptance |
 |---|---|---|---|---|---|
+| **v1.4.0** — localized sync verification | [#9](https://github.com/fecosta/subtitle-translator-web/pull/9) | `91d8745` | 2026-12-06 | `:local` = `:v1.4.0` = `:91d8745` (`066ecb0fa4b4`) | **Pending** (operational checklist below) |
+| v1.3.1 — audio assessment correction | [#8](https://github.com/fecosta/subtitle-translator-web/pull/8) | `3a23cfd` | 2026-12-06 | `:previous` = `:v1.3.1` = `:3a23cfd` (`f82f6cbd0983`), the v1.4.0 rollback image | Playback quality accepted 2026-12-05 (12 / 12 checkpoints) |
+| v1.3.0 — Auto Sync | [#7](https://github.com/fecosta/subtitle-translator-web/pull/7) | `0f9891b` | 2026-12-02 | `:v1.3.0` = `:0f9891b` (`8ff5da2e8988`), the v1.3.1 rollback image | not recorded here |
 | **v1.2.0** — interface redesign | [#5](https://github.com/fecosta/subtitle-translator-web/pull/5) | `51e6801` | 2026-11-30 | `:local` = `:51e6801` (`d32e93f2fd71`) | **Accepted 2026-11-30** |
 | v1.1.0 — season scope, timing, OpenSubtitles | [#4](https://github.com/fecosta/subtitle-translator-web/pull/4) | `459466c` | 2026-11-30 | `:previous` = `:459466c` (`77b6760358b8`), the v1.2 rollback image | not recorded here |
 | v1.0.0 — effective coverage fix | [#3](https://github.com/fecosta/subtitle-translator-web/pull/3) | `298e780` | 2026-11-29 | `:298e780` (`c6b82b5d04b2`) | not recorded here |
@@ -349,6 +355,67 @@ Branch `fix/v1.3.1-audio-sync-quality`, from `0f9891b`. Details and figures:
       (check the last minutes in playback).
 
 Not claimed: synchronization accuracy beyond the evaluated media.
+
+## v1.3.1 and v1.4.0 release (2026-12-06)
+
+Released one after the other, with a verification gate between them; no
+library subtitle or video was changed, and no OpenAI or OpenSubtitles
+request was made (usage and provider records unchanged).
+
+- [x] **v1.3.1**: final check of the branch; the accepted result now notes
+      that a part needing another correction can pass. 438 tests and 9
+      browser tests passed on the final tree. [#8](https://github.com/fecosta/subtitle-translator-web/pull/8)
+      merged as `3a23cfd`.
+- [x] **v1.3.1 deployment** (runbook §14e): no active job; backup
+      `backups/subtitle-translator-data-20261206-030004.tar.gz` verified
+      (database integrity, 9 subtitle backups); `:v1.3.0` kept. Healthy,
+      version 1.3.1, all row counts unchanged, NAS identity verified, engine
+      available, API refuses unauthenticated requests. A read-only analysis
+      of the accepted feature film in the production container gave the
+      accepted correction (−990 ms, *candidate*; v1.3.0: *low quality*),
+      reading the video once.
+- [x] **v1.4.0 integration**: rebased on the merged v1.3.1 (the branch was
+      unpublished); `prepare-rollback` added for a safe return to v1.3.x.
+      471 tests and 15 browser tests passed; the 499-case evaluation
+      reproduced identically. Production-envelope and rollback rehearsal:
+      see the v1.4.0 record below. [#9](https://github.com/fecosta/subtitle-translator-web/pull/9)
+      merged as `91d8745`.
+- [x] **v1.4.0 deployment** (runbook §14f): no active job, no open apply
+      plan, no audio candidate; backup
+      `backups/subtitle-translator-data-20261206-033153.tar.gz` verified;
+      `:previous` = `:v1.3.1` kept. Healthy, version 1.4.0, all row counts
+      unchanged, database integrity ok, NAS identity verified, compose,
+      `.env` and secrets unchanged, the 9 subtitle backups present. A
+      read-only analysis of the same film: *candidate* −990 ms, locally
+      consistent in 20 of 20 sections (0.12 s), the video read once.
+
+**Rollback**: from v1.4.0 to v1.3.1, stop the service, run `subtitle-web
+prepare-rollback` from the v1.4.0 image, then start `:v1.3.1`
+([deployment.md §14f](deployment.md#14f-update-to-v140-localized-sync-verification)).
+From v1.3.1 to v1.3.0: `ST_IMAGE_TAG=v1.3.0` (§14e). No data restore is
+needed for either.
+
+**v1.4.0 operational acceptance (product owner, signed in on the MacBook)**,
+pending:
+
+1. Auto Sync on a previously accepted medium (for example the feature
+   film): the **global** result and, separately, **localized consistency**.
+2. The localized timeline: section times match the video's running time;
+   select sections with the keyboard and read their details.
+3. A dense-dialogue episode that needs **individual review**: *Review and
+   apply with backup…*; the plan requires the acknowledgment checkbox
+   (cancel without confirming, or apply only after checking it in
+   playback).
+4. Batch review of a season: results that need individual review cannot
+   be selected, and *Select all applicable* leaves them out.
+5. An analysis made before v1.4.0: *Fresh analysis required*, *Apply*
+   disabled, download still available.
+6. A potential mismatch, if one occurs: *Replacement not offered*; download
+   the copy and check the marked checkpoint in playback.
+7. Download a synchronized copy.
+8. Reference-subtitle synchronization (an English external subtitle) works
+   as before.
+9. History: existing backups are listed and can be restored.
 
 ## v1.4.0 Localized sync verification (2026-12-05/06)
 
