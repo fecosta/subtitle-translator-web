@@ -190,15 +190,19 @@ const speechStep = (text) => {
 function speechTimeline(a, v) {
   const windows = v.windows || [];
   if (!windows.length) return "";
-  const end = Math.max((a.media?.duration || 0) * 1000, ...windows.map((w) => w.start_ms + w.duration_ms)) || 1;
+  const end = Math.max((a.media?.duration || 0) * 1000, ...windows.map((w) => w.end_ms)) || 1;
   const x = (ms) => Math.min(100, Math.max(0, (ms / end) * 100)).toFixed(3);
   return html`<div class="loc-timeline" data-speech-timeline>
     <div class="loc-track" role="list" aria-label="${windows.length} sampled parts of the audio on the video timeline">
       ${windows.map((w) => html`<span role="listitem" class="loc-seg spv-seg loc-${w.state === "consistent" ? "consistent" : w.state}"
-        data-x="${x(w.start_ms)}" data-w="${Math.max(0.8, x(w.start_ms + w.duration_ms) - x(w.start_ms)).toFixed(3)}"
+        data-x="${x(w.start_ms)}" data-w="${Math.max(0.8, x(w.end_ms) - x(w.start_ms)).toFixed(3)}"
         aria-label="Sample ${w.index}, ${clock(w.start_ms)}: ${WINDOW_STATE[w.state]?.[0] || w.state}"
         title="Sample ${w.index} · ${clock(w.start_ms)} · ${WINDOW_STATE[w.state]?.[0] || w.state}"></span>`)}</div>
     <div class="loc-axis small muted"><span>0:00:00</span><span>${clock(end / 2)}</span><span>${clock(end)}</span></div>
+    <ul class="loc-legend xsmall">${Object.keys(WINDOW_STATE).filter((k) => windows.some((w) => w.state === k))
+      .map((k) => html`<li><span class="loc-swatch loc-${k}" aria-hidden="true"></span>${WINDOW_STATE[k][0]}
+        (${windows.filter((w) => w.state === k).length})</li>`)}
+      <li><span class="loc-swatch loc-gap" aria-hidden="true"></span>Not sampled</li></ul>
   </div>`;
 }
 
@@ -210,7 +214,7 @@ function speechWindowsTable(v) {
     <thead><tr><th class="num">#</th><th>Video time</th><th>Result</th><th class="num">Matched lines</th><th>Detail</th></tr></thead>
     <tbody>${windows.map((w) => html`<tr data-speech-window="${w.index}" data-state="${w.state}">
       <td class="num muted" data-label="Sample">${w.index}</td>
-      <td class="small mono nowrap" data-label="Video time">${clock(w.start_ms)} – ${clock(w.start_ms + w.duration_ms)}</td>
+      <td class="small mono nowrap" data-label="Video time">${clock(w.start_ms)} – ${clock(w.end_ms)}</td>
       <td data-label="Result">${badge(WINDOW_STATE[w.state]?.[0] || w.state, WINDOW_STATE[w.state]?.[1] || "muted")}</td>
       <td class="num small nums" data-label="Matched lines">${w.matches} of ${w.lines_in_window}</td>
       <td class="small wrap" data-label="Detail">${w.note}${w.median_s !== null && w.median_s !== undefined

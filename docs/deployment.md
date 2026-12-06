@@ -548,6 +548,93 @@ On the way up, apply plans and queued apply jobs created by v1.3.x fail
 safely per item under v1.4.0 (their audio analyses are *not evaluated*):
 confirm or let them finish before upgrading.
 
+## 14g. Advanced Speech Verification (v1.4.1, optional)
+
+v1.4.1 adds an optional speech check of Auto Sync audio results
+([auto-sync.md](auto-sync.md#advanced-speech-verification-v141)). Updating to
+v1.4.1 **without** enabling it changes nothing visible except a disabled
+section in the Auto Sync result: same compose service, limits, secrets and
+ports, and one additive table (`speech_verifications`) created on start.
+
+**Enabling it** adds one container, `speech-worker` (compose profile
+`speech`), built from `speech/Dockerfile`:
+
+| | |
+| --- | --- |
+| Program | `whisper-cli` from whisper.cpp **v1.9.6**, commit `96ec4d9823e9d0211944172da35f9f29134af990` (checked at build), CPU only, built for the host (`GGML_NATIVE=ON`, OpenMP, static), plus the stdlib-only `speech/worker.py` |
+| Model | `ggml-base.bin` (whisper.cpp conversion of OpenAI Whisper *base*, multilingual, F16), 147,951,465 bytes, SHA-256 `60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe` (Hugging Face `ggerganov/whisper.cpp` revision `5359861c739e955e79d9a303bcbc70fb988958b1`; SHA-1 `465707469ff3a37a2b9b8d8f89f2f99de7299dac` as in whisper.cpp `models/README.md`). Outside Git and outside the image; verified in full by the worker at start, which refuses to run otherwise |
+| Licences | whisper.cpp: MIT (its `LICENSE` is in the image at `/opt/whisper/LICENSE`). Whisper model weights: MIT (OpenAI). Python standard library only in the worker |
+| Isolation | `network_mode: none`, read-only root, all capabilities dropped, `no-new-privileges`, uid 1000, no secrets, no `.env`, no Docker socket, no media library, no database. Mounts: the model folder read-only, and `data/speech-spool` (the only shared folder) |
+| Limits | 2 CPUs, 768 MiB memory and no swap (`memswap_limit`), 64 processes, 16 MiB `/tmp`; per sample 90 s, per verification `ST_SPEECH_TIMEOUT_SECONDS` (300 s); output files ≤ 4 MiB, no core dumps |
+| Application | unchanged limits (1 GiB, 2 CPUs). It cuts the six samples itself and talks to the worker only through files in the spool |
+
+Measured resources (ARM64, compose limits): about 33 s per verification
+(1.3 s cutting, 30–32 s recognition), about 60 s of CPU, a worker memory peak
+of 412–421 MiB, about 65 MiB read from the NAS, cancellation in about 0.5 s;
+the idle worker uses about 23 MiB
+([auto-sync.md](auto-sync.md#resources-arm64-mac-mini-2026-12-06)).
+
+Procedure (after the v1.4.1 update itself, steps 1–5 and 7–11 of
+[§14d](#14d-update-to-v13-auto-sync), with `:previous` = v1.4.0):
+
+```bash
+cd ~/subtitle-translator-stack
+# 1. Model, outside Git, verified (size, SHA-256, SHA-1), read-only. Once.
+~/subtitle-translator-web/speech/provision-model.sh ./models
+# 2. Spool folder, owned by the application's uid, private
+install -d -m 700 data/speech-spool
+# 3. Configuration (.env)
+#    ST_SPEECH_ENABLED=true
+#    ST_SPEECH_MODELS_HOST_PATH=./models
+# 4. Build the worker image and start both services
+docker compose --profile speech build speech-worker
+docker compose --profile speech up -d
+# 5. Health: "healthy", and the application reports it available
+docker compose --profile speech ps
+docker compose exec subtitle-translator python -c "from pathlib import Path; \
+from subtitle_web.speech.runtime import SpeechRuntime; \
+print(SpeechRuntime(Path('/app/data/speech-spool')).status()['available'])"   # True
+docker inspect -f '{{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}}' subtitle-translator-speech   # none true
+```
+
+Later `docker compose` commands need `--profile speech` to include the
+worker (or set `COMPOSE_PROFILES=speech` in `.env`). Model provisioning
+needs network once, on the host, by hand; `--from FILE` copies an already
+downloaded file instead. Nothing downloads anything during a job.
+
+In the browser: Settings → System shows 1.4.1; an Auto Sync audio result of
+an English subtitle shows *Advanced speech verification* with **Run
+advanced verification**; run it on a subtitle believed correct and read the
+result (*Supported by sampled dialogue* or *Insufficient evidence*). A
+replacement is offered exactly as before.
+
+**Disabling it**: `ST_SPEECH_ENABLED=false`, then
+`docker compose up -d` and `docker compose --profile speech stop
+speech-worker`. Recorded mismatches keep blocking their versions.
+
+**Rollback to v1.4.0**: v1.4.0 ignores `speech_verifications`, and it
+already refuses blocked analyses (status `blocked`; it offers replacement
+only for `finished` ones). `subtitle-web prepare-rollback` (v1.4.1) still
+runs first: it refuses while an Auto Sync apply job or a speech
+verification is unfinished, discards blocked analyses (deleting their
+synchronized copies, as Discard does) and the restricted ones v1.4.0 would
+handle differently, and expires unconfirmed Auto Sync apply plans:
+
+```bash
+cd ~/subtitle-translator-stack
+# 1. Jobs → Active: no Auto Sync apply job or speech verification
+docker compose --profile speech stop speech-worker subtitle-translator
+docker compose run --rm --no-deps subtitle-translator subtitle-web prepare-rollback
+ST_IMAGE_TAG=v1.4.0 docker compose up -d --no-build subtitle-translator
+```
+
+<<REHEARSAL>>
+
+Rolling back to v1.3.x from v1.4.1 is the same command, then the v1.3.x
+image ([§14f](#14f-update-to-v140-localized-sync-verification)). The model,
+`data/speech-spool` and the worker image can be removed after a rollback;
+nothing else uses them.
+
 ## 15. Back up application data
 
 `subtitle-web backup` takes a consistent online snapshot: it uses the SQLite
@@ -595,6 +682,7 @@ the update (step 16).
 
 Rolling back from **v1.4** to v1.3.x needs no restore, but run
 `subtitle-web prepare-rollback` first ([§14f](#14f-update-to-v140-localized-sync-verification)).
+The same holds from **v1.4.1** to v1.4.0 ([§14g](#14g-advanced-speech-verification-v141-optional)).
 
 Rolling back from **v1.3** needs no restore: v1.2 opens the upgraded
 database and ignores `sync_analyses` and the two new nullable columns
