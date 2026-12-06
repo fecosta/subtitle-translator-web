@@ -895,6 +895,13 @@ function resultModal(analysis, label, { onStarted } = {}) {
     if (!body.isConnected) return;
     analysis = fresh;
     setHTML(body, syncResult(analysis));
+    // The footer follows too: a mismatch (or a verification in progress) withdraws "Apply".
+    const applyOne = modal.dialog.querySelector("[data-sync-apply-one]");
+    if (applyOne) {
+      const usable = analysis.applicable && !analysis.speech?.active_job;
+      applyOne.hidden = !usable;
+      applyOne.disabled = !usable;
+    }
     speech?.follow();
   };
   speech = bindSpeech(body, () => analysis, reload);

@@ -510,6 +510,17 @@ deployment: [deployment.md §14g](deployment.md#14g-advanced-speech-verification
       screenshots light/dark, desktop/phone), ruff and `node --check`
       clean; the real worker container re-checked after the remediation.
 
+- [x] Release verification: the reported job-control race (control
+      cleared between the stop check and the re-check) cannot occur. A
+      running job's `control` is only ever set (`request_control`) and is
+      cleared only by a transition out of *running*, made by the runner
+      after the verification returned or by start-up recovery in a new
+      process; the shutdown event is never cleared. Even then it would only
+      label a cancelled job *failed*: the request is already cancelled and
+      removed, no mismatch is recorded, nothing is published. The result
+      dialog opened from a job review now withdraws *Apply* after a
+      mismatch (browser regression test).
+
 Not claimed: detection of errors smaller than the research measured
 (4 % blocks 14/35), translation accuracy, any non-English audio.
 

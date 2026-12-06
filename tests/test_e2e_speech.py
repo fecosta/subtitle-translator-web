@@ -37,6 +37,7 @@ def env(tmp_path_factory: pytest.TempPathFactory):
     for name, files in {
         "Speech Check (2022)": {"Speech Check.en.srt": srt_bytes(offset=-2.0)},
         "Speech Cut (2022)": {"Speech Cut.en.srt": srt_bytes(offset=-2.0)},
+        "Speech Batch (2022)": {"Speech Batch.en.srt": srt_bytes(offset=-2.5)},
         "Speech Ref (2022)": {
             "Speech Ref.pt-BR.srt": srt_bytes(scale=SCALE, offset=-3.2, crlf=True),
             "Speech Ref.en.srt": srt_bytes(scale=SCALE, offset=-3.2),
@@ -210,3 +211,33 @@ def test_unavailable_worker_is_explained(page, env: Env) -> None:
     finally:
         services.speech.runtime = original
     assert os.path.exists(original.spool)
+
+
+def test_job_review_dialog_withdraws_apply_after_a_mismatch(page, env: Env) -> None:
+    """The result dialog opened from a job review refreshes its footer button."""
+    env.fake.shift_ms = {}
+    target = env.movies / "Speech Batch (2022)" / "Speech Batch.en.srt"
+    before = sha(target)
+    open_auto_sync(page, env, "movies", "Speech Batch", target.name)
+    dialog = page.locator("dialog").last
+    dialog.locator(".choice").filter(has_text="Audio 1 · eng").click()
+    page.click("[data-sync-analyze]")
+    expect(dialog.locator("[data-sync-result][data-outcome=candidate]")).to_be_visible(
+        timeout=120_000
+    )
+    with env.services.db.connect() as conn:
+        job = conn.execute("SELECT MAX(id) FROM jobs WHERE type = 'sync_analyze'").fetchone()[0]
+    close_dialogs(page)
+    page.goto(f"{env.url}/#/jobs/{job}")
+    review = page.locator("[data-sync-review]")
+    expect(review).to_be_visible(timeout=30_000)
+    review.locator("[data-sync-view]").first.click()
+    modal = page.locator("dialog").last
+    expect(modal.locator("[data-sync-apply-one]")).to_be_visible()
+    env.fake.shift_ms = {2: 3000}
+    run_verification(page, modal)
+    expect(modal.locator("[data-speech]")).to_have_attribute("data-speech-status", "mismatch")
+    expect(modal.locator("[data-sync-apply-one]")).to_be_hidden()
+    expect(modal.locator("a[download]")).to_be_visible()  # download stays
+    env.fake.shift_ms = {}
+    assert sha(target) == before
