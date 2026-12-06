@@ -375,3 +375,68 @@ def test_ptbr_without_a_related_reference_is_not_verified(sapi: Any, ptbr_movie:
     eligibility = analysis["speech"]["eligibility"]
     assert eligibility["state"] == "needs_reference" and not eligibility["eligible"]
     assert verify(sapi, analysis["analysis_id"], reference=EN_REFERENCE).status_code == 400
+
+
+def test_prepare_rollback_leaves_nothing_v140_would_apply(
+    sapi: Any, movie: Path, speech: Any
+) -> None:
+    """v1.4.0 ignores speech verification: before a rollback, blocked results and
+    results with a recorded mismatch are discarded; the record itself is kept."""
+    from subtitle_web.rollback import RollbackRefused, prepare_rollback
+
+    _spool, fake = speech
+    config, db = sapi.services.config, sapi.services.db
+    target = movie / EN_TARGET
+    original = target.read_bytes()
+    iid = item_id(sapi)
+    fake.shift_ms = {2: 3000}
+    blocked = analyze(sapi, iid, AUDIO, filename=EN_TARGET)
+    plan_before, _ = apply(sapi, blocked["analysis_id"])
+    _done, view = run_verification(sapi, blocked["analysis_id"])
+    assert view["status"] == "blocked"
+    fake.shift_ms = {}
+    # A result v1.4.0 made during an earlier rollback: finished, same candidate.
+    older = analyze(sapi, iid, AUDIO, filename=EN_TARGET)
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE sync_analyses SET status = 'finished' WHERE analysis_id = ?",
+            (older["analysis_id"],),
+        )
+    assert not sapi.get(f"/api/sync/analyses/{older['analysis_id']}").json()["applicable"]
+    copies = [
+        config.sync_dir / sapi.services.sync.get_row(a)["candidate_name"]
+        for a in (blocked["analysis_id"], older["analysis_id"])
+    ]
+    assert all(c.exists() for c in copies)
+    # Another subtitle with a consistent result is kept.
+    target.write_bytes(srt_bytes(offset=-2.0))
+    kept = analyze(sapi, iid, AUDIO, filename=EN_TARGET)
+    set_localized(sapi, kept["analysis_id"], "consistent")
+    # It refuses while a speech verification is unfinished.
+    assert verify(sapi, kept["analysis_id"]).status_code == 201
+    with pytest.raises(RollbackRefused, match="speech verifications"):
+        prepare_rollback(db, config.sync_dir)
+    sapi.run_jobs()
+
+    summary = prepare_rollback(db, config.sync_dir)
+    assert summary["discarded"] == {"speech_mismatch": 2}
+    assert summary["discarded_ids"] == sorted([blocked["analysis_id"], older["analysis_id"]])
+    for analysis_id in (blocked["analysis_id"], older["analysis_id"]):
+        assert sapi.get(f"/api/sync/analyses/{analysis_id}").json()["status"] == "discarded"
+    assert not any(c.exists() for c in copies)
+    assert sapi.get(f"/api/sync/analyses/{kept['analysis_id']}").json()["status"] == "finished"
+    assert confirm(sapi, plan_before).status_code != 201
+    assert prepare_rollback(db, config.sync_dir) == {
+        "discarded": {},
+        "discarded_ids": [],
+        "plans_expired": 0,
+    }
+    with db.connect() as conn:
+        records = conn.execute(
+            "SELECT COUNT(*) FROM speech_verifications WHERE result = 'mismatch'"
+        ).fetchone()[0]
+    assert records == 1
+    # Rolling forward again: the same subtitle, video and correction stay blocked.
+    target.write_bytes(original)
+    again = analyze(sapi, iid, AUDIO, filename=EN_TARGET)
+    assert again["status"] == "blocked" and again["speech"]["inherited"]

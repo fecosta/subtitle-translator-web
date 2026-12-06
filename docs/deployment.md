@@ -622,9 +622,12 @@ speech-worker`. Recorded mismatches keep blocking their versions.
 already refuses blocked analyses (status `blocked`; it offers replacement
 only for `finished` ones). `subtitle-web prepare-rollback` (v1.4.1) still
 runs first: it refuses while an Auto Sync apply job or a speech
-verification is unfinished, discards blocked analyses (deleting their
-synchronized copies, as Discard does) and the restricted ones v1.4.0 would
-handle differently, and expires unconfirmed Auto Sync apply plans:
+verification is unfinished (or an analysis is still pending or running),
+discards blocked analyses and finished ones whose candidate has a recorded
+speech mismatch (deleting their synchronized copies, as Discard does),
+discards the localized-restricted ones a rollback to v1.3.x needs gone
+(v1.4.0 restricts them itself, so nothing is lost there), and expires
+unconfirmed Auto Sync apply plans. The mismatch records are kept:
 
 ```bash
 cd ~/subtitle-translator-stack
@@ -634,7 +637,18 @@ docker compose run --rm --no-deps subtitle-translator subtitle-web prepare-rollb
 ST_IMAGE_TAG=v1.4.0 docker compose up -d --no-build subtitle-translator
 ```
 
-<<REHEARSAL>>
+Rehearsed on copies (2026-12-06; v1.4.0 code from the release commit,
+synthetic clip, stand-in recognizer):
+
+| Data | v1.4.0 offers |
+| --- | --- |
+| v1.4.1 data, **not** prepared | nothing blocked: blocked results are not applicable, a plan made before the verification fails at confirmation ("The analysis is blocked"), the subtitle is unchanged; a supported result applies as before |
+| same, then a new analysis under v1.4.0 | that new analysis **is** applicable (v1.4.0 has no speech rule); v1.4.1 blocks it again after a roll-forward |
+| v1.4.1 data after `prepare-rollback` | nothing blocked or with a recorded mismatch (discarded, copies deleted), open plans refused as expired; a second run changes nothing |
+| prepared data, rolled forward to v1.4.1 | a new analysis of the same subtitle, video and correction is blocked again (the record was kept) |
+
+So after a rollback to v1.4.0, analyze a subtitle that had a speech mismatch
+again only to look at it: v1.4.0 would offer the new result.
 
 Rolling back to v1.3.x from v1.4.1 is the same command, then the v1.3.x
 image ([§14f](#14f-update-to-v140-localized-sync-verification)). The model,
