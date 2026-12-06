@@ -739,6 +739,8 @@ def create_job(body: ConfirmBody, request: Request, response: Response) -> dict[
         storage = svc.storage.check(force=True)
         if not storage.ok:
             raise HTTPException(409, f"Media storage is unavailable: {storage.message}")
+    if plan["kind"] == "sync_verify":
+        raise HTTPException(409, "Advanced speech verification is started from its result")
     created = svc.store.create_from_plan(
         plan,
         plan_hash=body.plan_hash,
@@ -746,6 +748,8 @@ def create_job(body: ConfirmBody, request: Request, response: Response) -> dict[
         openai_configured=svc.config.openai_configured,
         override_confirmed=body.override_confirmed,
         review_acknowledged=body.review_acknowledged,
+        # v1.4.1: never while a speech verification of one of its results runs.
+        guard=svc.speech.apply_guard(plan) if plan["kind"] == "sync_apply" else None,
     )
     svc.worker.wake()
     if not created.created:
@@ -844,6 +848,13 @@ def _item_view(item: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
             if isinstance(sync.get("reference"), dict)
             else sync.get("reference_label"),
             "analysis_id": sync.get("analysis_id"),
+        }
+    elif track and job["type"] == "sync_verify":
+        verify = track.get("verify") or {}
+        view["sync"] = {
+            "analysis_id": verify.get("analysis_id"),
+            "scenario": verify.get("scenario"),
+            "reference": (verify.get("reference") or {}).get("filename"),
         }
     elif track:
         view["track"] = {
@@ -1411,6 +1422,7 @@ def _sync_status(svc: Any) -> dict[str, Any]:
             "max_batch_items": settings.max_batch_items,
         },
         "results": svc.sync.usage(),
+        "speech": svc.speech.status(),
     }
 
 
@@ -1567,6 +1579,56 @@ def sync_job_analyses(job_id: int, request: Request) -> dict[str, Any]:
         analysis["label"] = label
         analysis["location"] = label[: -len(suffix)] if label.endswith(suffix) else ""
     return {"job": _job_view(job), "analyses": analyses, "not_analyzed": skipped}
+
+
+class SpeechVerifyBody(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    reference: str | None = Field(default=None, min_length=1, max_length=1000)
+    idempotency_key: str = Field(min_length=8, max_length=100)
+
+
+@api.post("/sync/analyses/{analysis_id}/speech-verification", status_code=201)
+def sync_speech_verification(
+    analysis_id: str, body: SpeechVerifyBody, request: Request, response: Response
+) -> dict[str, Any]:
+    """Start Advanced Speech Verification of one result (v1.4.1; read-only, local)."""
+    if not re.match(_ANALYSIS_ID, analysis_id):
+        raise HTTPException(404, "Analysis not found")
+    svc = services(request)
+    if not _IDEMPOTENCY_RE.match(body.idempotency_key):
+        raise HTTPException(422, "Invalid idempotency key")
+    request_hash = hashlib.sha256(
+        json.dumps(
+            ["sync_verify", analysis_id, body.reference], sort_keys=True, separators=(",", ":")
+        ).encode()
+    ).hexdigest()
+    with svc.db.connect() as conn:
+        seen = conn.execute(
+            "SELECT job_id, request_hash FROM idempotency_keys WHERE key = ?",
+            (body.idempotency_key,),
+        ).fetchone()
+    if seen is not None:
+        job = svc.store.get(seen["job_id"])
+        if job is None or job["type"] != "sync_verify" or seen["request_hash"] != request_hash:
+            raise HTTPException(422, "Idempotency key was already used for a different request")
+        response.status_code = 200
+        return {"job": _job_view(job), "created": False}
+    svc.sync.subtitles._require_storage()
+    plan = svc.speech.plan(analysis_id, body.reference)
+    created = svc.store.create_from_plan(
+        plan,
+        plan_hash=plan["plan_hash"],
+        idempotency_key=body.idempotency_key,
+        openai_configured=svc.config.openai_configured,
+        request_hash=request_hash,
+        guard=svc.speech.guard(analysis_id),
+    )
+    if not created.created:
+        response.status_code = 200
+    svc.worker.wake()
+    job = svc.store.get(created.job_id)
+    return {"job": _job_view(job), "created": created.created}
 
 
 @api.post("/plans/sync-apply", status_code=201)

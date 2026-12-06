@@ -70,6 +70,7 @@ export const JOB_TYPE = {
   provider_download: "OpenSubtitles download",
   sync_analyze: "Auto Sync analysis",
   sync_apply: "Auto Sync apply",
+  sync_verify: "Advanced speech verification",
 };
 
 // What a job can affect (from the server's job category).

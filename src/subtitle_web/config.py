@@ -106,6 +106,20 @@ class AutoSyncConfig:
     nice: int = 10
 
 
+@dataclass(frozen=True, slots=True)
+class SpeechConfig:
+    """Advanced Speech Verification (v1.4.1): optional, off unless enabled.
+
+    Inference runs in the separate ``speech-worker`` container; the
+    application only cuts the audio samples and exchanges files with it
+    through ``spool_dir`` (docs/deployment.md §14g).
+    """
+
+    enabled: bool = False
+    spool_dir: Path | None = None  # default: <data>/speech-spool
+    timeout_seconds: float = 300.0
+
+
 @dataclass(frozen=True)
 class AppConfig:
     data_dir: Path
@@ -128,6 +142,11 @@ class AppConfig:
     port: int = 8095
     opensubtitles: OpenSubtitlesConfig = OpenSubtitlesConfig()
     autosync: AutoSyncConfig = AutoSyncConfig()
+    speech: SpeechConfig = SpeechConfig()
+
+    @property
+    def speech_spool_dir(self) -> Path:
+        return self.speech.spool_dir or self.data_dir / "speech-spool"
 
     @property
     def openai_configured(self) -> bool:
@@ -306,6 +325,11 @@ def load_config(env: Mapping[str, str] | None = None) -> AppConfig:
         port=int(_number(env, "ST_PORT", 8095, minimum=1)),
         opensubtitles=opensubtitles,
         autosync=_autosync_config(env),
+        speech=SpeechConfig(
+            enabled=_bool(env.get("ST_SPEECH_ENABLED"), False),
+            spool_dir=Path(env["ST_SPEECH_SPOOL_DIR"]) if env.get("ST_SPEECH_SPOOL_DIR") else None,
+            timeout_seconds=_number(env, "ST_SPEECH_TIMEOUT_SECONDS", 300.0, minimum=60),
+        ),
     )
 
 

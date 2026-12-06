@@ -46,3 +46,38 @@ def run_sync_analysis(ctx: Any) -> None:
         )
         ctx.log("error" if status == js.ITEM_FAILED else "info", f"{item['label']}: {reason}")
     ctx.progress(force=True, processed_items=ctx.job["total_items"], current_item=None)
+
+
+def run_speech_verification(ctx: Any) -> None:
+    """Advanced Speech Verification (``sync_verify``, v1.4.1): one analysis, read-only.
+
+    Reads six short samples of the analyzed audio stream and writes only the
+    verification record (``speech_verifications``) and, for a potential
+    textual timing mismatch, the analysis's ``blocked`` status.
+    """
+    from .runners import _escalate_if_storage_down
+
+    deps = ctx.deps
+    if deps.speech is None:
+        raise RuntimeError("Advanced Speech Verification is not set up")
+    for item in deps.store.pending_items(ctx.job_id):
+        ctx.check_control()
+        deps.storage.require_ok()
+        deps.store.update_item(item["id"], status=js.ITEM_RUNNING, started_at=time.time())
+        ctx.progress(force=True, current_item=item["label"], processed_items=0)
+        try:
+            status, reason, validation = deps.speech.run(ctx, item)
+        except StorageUnavailable:
+            raise
+        except (OSError, PathRejected) as exc:
+            _escalate_if_storage_down(deps, exc)
+            status, reason, validation = js.ITEM_FAILED, safe_error(exc), {}
+        deps.store.update_item(
+            item["id"],
+            status=status,
+            reason=reason,
+            validation=validation or None,
+            finished_at=time.time(),
+        )
+        ctx.log("error" if status == js.ITEM_FAILED else "info", f"{item['label']}: {reason}")
+    ctx.progress(force=True, processed_items=ctx.job["total_items"], current_item=None)

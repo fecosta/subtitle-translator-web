@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -50,6 +51,7 @@ JOB_TYPES = (
     "provider_download",
     "sync_analyze",
     "sync_apply",
+    "sync_verify",
 )
 PAID_TYPES = frozenset({"translate", "batch_translate"})
 # Provider download authorizations count against the OpenSubtitles allowance
@@ -67,6 +69,8 @@ JOB_CATEGORIES: dict[str, str] = {
     "sync_apply": "local_write",
     # Auto Sync analysis: reads media, writes only application storage.
     "sync_analyze": "local_processing",
+    # v1.4.1 Advanced Speech Verification: six audio samples, local inference.
+    "sync_verify": "local_processing",
     "provider_download": "provider_quota",
     "translate": "openai_paid",
     "batch_translate": "openai_paid",
@@ -81,6 +85,7 @@ _RUNNABLE: dict[str, frozenset[str]] = {
     "subtitle_restore": frozenset({"READY"}),
     "sync_analyze": frozenset({"ANALYZE"}),
     "sync_apply": frozenset({"READY"}),
+    "sync_verify": frozenset({"VERIFY"}),
     "provider_search": frozenset({"SEARCH"}),
     "provider_download": frozenset({"DOWNLOAD"}),
 }
@@ -437,6 +442,7 @@ class JobStore:
         override_confirmed: bool = False,
         request_hash: str | None = None,
         review_acknowledged: bool = False,
+        guard: Callable[[sqlite3.Connection], None] | None = None,
     ) -> CreatedJob:
         # What the key stands for: by default the confirmed plan. A request that
         # builds its plan itself (Auto Sync analysis) passes the hash of what it
@@ -500,6 +506,10 @@ class JobStore:
                 )
             if paid and not openai_configured:
                 raise JobError("OpenAI API key is not configured on the server")
+            if guard is not None:
+                # Checks that must hold at the moment the job exists (same
+                # transaction as the insert, so concurrent requests serialize).
+                guard(conn)
 
             entries = body["entries"]
             if kind not in _RUNNABLE:
@@ -536,6 +546,8 @@ class JobStore:
                     title = f"Apply Auto Sync: {first['filename']} ({change})"
                 else:
                     title = f"Apply Auto Sync ({count} subtitle(s))"
+            elif kind == "sync_verify":
+                title = f"Advanced speech verification: {body['subtitle']['filename']}"
             elif kind == "provider_search":
                 title = (
                     f"OpenSubtitles search ({body['totals']['search']} item(s), "
