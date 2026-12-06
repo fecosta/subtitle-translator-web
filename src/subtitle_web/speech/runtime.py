@@ -10,11 +10,12 @@ delayed audio stream on the video timeline, so sample time ``t`` is media
 time ``window start + t``. Nothing else of the video is read.
 
 The samples go to the speech worker (``speech/worker.py``, its own container)
-through the spool directory: the request is written to ``staging/<id>``,
-then renamed into ``queue/<id>`` in one step; the worker claims it by
-renaming it to ``work/<id>`` and writes ``done.json`` last. Everything the
-worker writes is treated as untrusted input: regular files only (never
-symlinks), bounded sizes, tolerant JSON.
+through the spool directory: the request is prepared in a staging directory
+next to the spool (which the worker cannot see), then renamed into
+``queue/<id>`` in one step; the worker claims it by renaming it to
+``work/<id>`` and writes ``done.json`` last. Everything the worker writes is
+treated as untrusted input: reached through directory descriptors that never
+follow symlinks, regular files only, bounded sizes, tolerant JSON.
 """
 
 from __future__ import annotations
@@ -81,14 +82,6 @@ def read_regular(path: Path, limit: int) -> bytes:
     return data
 
 
-def _read_json(path: Path, limit: int = 256 * 1024) -> dict[str, Any] | None:
-    try:
-        value = json.loads(read_regular(path, limit).decode("utf-8", "replace"))
-    except (OSError, ValueError, SpeechError):
-        return None
-    return value if isinstance(value, dict) else None
-
-
 # --------------------------------------------------------------- extraction
 
 
@@ -147,7 +140,10 @@ def extract_window(
     ]
     log_path = out.with_suffix(".ffmpeg.log")
     started = time.monotonic()
-    with open(log_path, "wb") as log:
+    log_fd = os.open(
+        log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_TRUNC, 0o600
+    )
+    with os.fdopen(log_fd, "wb") as log:
         try:
             proc = subprocess.Popen(
                 args,
@@ -185,17 +181,64 @@ def extract_window(
 
 # ------------------------------------------------------------------ the spool
 
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _open_dir(name: str | Path, dir_fd: int | None = None) -> int:
+    """A directory descriptor; never through a symlink in the last component."""
+    return os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
+
+
+def _read_at(dir_fd: int, name: str, limit: int) -> bytes:
+    """A regular file in a directory descriptor (no symlinks, at most ``limit`` bytes)."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise SpeechError("Unexpected file in the speech spool")
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise SpeechError("The speech worker's output is too large")
+    return data
+
+
+def _json_at(dir_fd: int, name: str, limit: int = 256 * 1024) -> dict[str, Any] | None:
+    try:
+        value = json.loads(_read_at(dir_fd, name, limit).decode("utf-8", "replace"))
+    except (OSError, ValueError, SpeechError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _number(value: Any, default: float = 0.0) -> float:
+    """A finite number from untrusted JSON (``default`` otherwise)."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return number if number == number and abs(number) != float("inf") else default
+
 
 class SpeechRuntime:
-    """The spool shared with the speech worker container."""
+    """The spool shared with the speech worker container.
 
-    def __init__(self, spool: Path, *, heartbeat_max_age: float = HEARTBEAT_MAX_AGE) -> None:
+    The worker can write anything in the spool, under the same uid, so the
+    application never writes there except by renaming a finished request in
+    and creating ``cancel``, and it reaches every entry through directory
+    descriptors opened without following symlinks. Samples and the request
+    are prepared in a sibling staging directory the worker cannot see (same
+    filesystem, so the final rename is atomic).
+    """
+
+    def __init__(
+        self,
+        spool: Path,
+        *,
+        staging: Path | None = None,
+        heartbeat_max_age: float = HEARTBEAT_MAX_AGE,
+    ) -> None:
         self.spool = spool
+        self.staging = staging or spool.with_name(spool.name + ".staging")
         self.heartbeat_max_age = heartbeat_max_age
-
-    @property
-    def staging(self) -> Path:
-        return self.spool / "staging"
 
     @property
     def queue(self) -> Path:
@@ -204,6 +247,18 @@ class SpeechRuntime:
     @property
     def work(self) -> Path:
         return self.spool / "work"
+
+    @contextlib.contextmanager
+    def _dir(self, *names: str):
+        """Descriptor of ``spool/<names...>``, each step without following symlinks."""
+        fds = [_open_dir(self.spool)]
+        try:
+            for name in names:
+                fds.append(_open_dir(name, fds[-1]))
+            yield fds[-1]
+        finally:
+            for fd in fds:
+                os.close(fd)
 
     def status(self) -> dict[str, Any]:
         """Whether the worker runs, with the pinned model verified (from its heartbeat)."""
@@ -224,23 +279,28 @@ class SpeechRuntime:
         if not stat.S_ISDIR(st.st_mode):
             info["reason"] = "The speech spool is not a directory"
             return info
-        beat = _read_json(self.spool / "heartbeat.json", 64 * 1024)
+        try:
+            with self._dir() as spool:
+                beat = _json_at(spool, "heartbeat.json", 64 * 1024)
+        except OSError:
+            beat = None
         if beat is None:
             info["reason"] = "The speech worker is not running (no heartbeat)"
             return info
-        age = time.time() - float(beat.get("time") or 0)
+        age = time.time() - _number(beat.get("time"))
         model = beat.get("model") if isinstance(beat.get("model"), dict) else {}
         runtime = beat.get("runtime") if isinstance(beat.get("runtime"), dict) else {}
+        threads = runtime.get("threads")
         info["busy"] = bool(beat.get("busy"))
         info["heartbeat_age_seconds"] = round(age, 1)
-        info["threads"] = runtime.get("threads")
-        if age > self.heartbeat_max_age:
+        info["threads"] = threads if isinstance(threads, int) and 0 < threads < 1000 else None
+        if not 0 <= age <= self.heartbeat_max_age:
             info["reason"] = "The speech worker is not responding"
-        elif model.get("sha256") != MODEL_SHA256 or not model.get("verified"):
+        elif model.get("sha256") != MODEL_SHA256 or model.get("verified") is not True:
             info["reason"] = "The speech model is missing or does not match the pinned checksum"
-        elif runtime.get("commit") != WHISPER_COMMIT or not runtime.get("available"):
+        elif runtime.get("commit") != WHISPER_COMMIT or runtime.get("available") is not True:
             info["reason"] = "The speech worker does not run the pinned whisper.cpp build"
-        elif beat.get("version") != PROTOCOL_VERSION or not beat.get("ready"):
+        elif beat.get("version") != PROTOCOL_VERSION or beat.get("ready") is not True:
             info["reason"] = "The speech worker is not ready"
         else:
             info["available"] = True
@@ -248,8 +308,14 @@ class SpeechRuntime:
 
     # -- requests
     def new_request(self) -> Path:
-        for directory in (self.staging, self.queue, self.work):
-            directory.mkdir(mode=0o700, exist_ok=True)
+        """A new, private request directory in staging (outside the worker's reach)."""
+        with self._dir() as spool:
+            for name in ("queue", "work"):
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(name, 0o700, dir_fd=spool)
+        self.staging.mkdir(mode=0o700, exist_ok=True)
+        if not stat.S_ISDIR(os.lstat(self.staging).st_mode):
+            raise SpeechError("The speech staging directory is not a directory")
         path = self.staging / uuid.uuid4().hex
         path.mkdir(mode=0o700)
         return path
@@ -263,14 +329,21 @@ class SpeechRuntime:
         tmp = request / ".request.json"
         tmp.write_text(json.dumps(body), encoding="utf-8")
         os.replace(tmp, request / "request.json")
-        os.rename(request, self.queue / request.name)
+        staging = _open_dir(self.staging)
+        try:
+            with self._dir("queue") as queue:
+                os.rename(request.name, request.name, src_dir_fd=staging, dst_dir_fd=queue)
+        finally:
+            os.close(staging)
 
-    def _location(self, request_id: str) -> Path | None:
-        for parent in (self.work, self.queue, self.staging):
-            path = parent / request_id
-            with contextlib.suppress(OSError):
-                if stat.S_ISDIR(os.lstat(path).st_mode):
-                    return path
+    def _where(self, request_id: str) -> str | None:
+        """``work``, ``queue`` or ``staging``: where the request directory is now."""
+        for parent in ("work", "queue"):
+            with contextlib.suppress(OSError), self._dir(parent, request_id):
+                return parent
+        with contextlib.suppress(OSError):
+            os.close(_open_dir(self.staging / request_id))
+            return "staging"
         return None
 
     def wait(
@@ -283,19 +356,27 @@ class SpeechRuntime:
         poll: float = 0.25,
     ) -> tuple[Path, dict[str, Any]]:
         """Wait for ``done.json``; returns the request directory and its content."""
+        if not _ID.fullmatch(request_id):
+            raise SpeechError("Invalid speech request")
         deadline = time.monotonic() + timeout
         last = (-1, -1)
         while True:
-            where = self._location(request_id)
+            where = self._where(request_id)
             if where is None:
                 raise SpeechError("The speech request disappeared from the spool")
-            done = _read_json(where / "done.json") if where.parent == self.work else None
-            if done is not None:
-                return where, done
-            if where.parent == self.work:
-                progress = _read_json(where / "progress.json") or {}
-                current = (int(progress.get("current") or 0), int(progress.get("total") or 0))
-                if current != last and current[1]:
+            if where == "work":
+                done = progress = None
+                with contextlib.suppress(OSError), self._dir("work", request_id) as fd:
+                    done = _json_at(fd, "done.json")
+                    progress = _json_at(fd, "progress.json")
+                if done is not None:
+                    return self.work / request_id, done
+                progress = progress or {}
+                current = (
+                    int(_number(progress.get("current"))),
+                    int(_number(progress.get("total"))),
+                )
+                if current != last and 0 < current[1] <= 100:
                     last = current
                     with contextlib.suppress(Exception):
                         on_progress(*current)
@@ -312,45 +393,69 @@ class SpeechRuntime:
 
     def cancel(self, request_id: str, *, wait: bool = True) -> None:
         """Take a waiting request back, or ask the worker to stop a claimed one."""
-        if not _ID.match(request_id):
+        if not _ID.fullmatch(request_id):
             return
-        with contextlib.suppress(OSError):
-            os.rename(self.queue / request_id, self.staging / request_id)
-            return
-        claimed = self.work / request_id
-        with contextlib.suppress(OSError):
-            if stat.S_ISDIR(os.lstat(claimed).st_mode):
-                fd = os.open(claimed / "cancel", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-                os.close(fd)
-                deadline = time.monotonic() + (CANCEL_GRACE_SECONDS if wait else 0.0)
-                while time.monotonic() < deadline and not os.path.lexists(claimed / "done.json"):
+        with contextlib.suppress(OSError), self._dir("queue") as queue:
+            staging = _open_dir(self.staging)
+            try:
+                os.rename(request_id, request_id, src_dir_fd=queue, dst_dir_fd=staging)
+                return
+            finally:
+                os.close(staging)
+        with contextlib.suppress(OSError), self._dir("work", request_id) as claimed:
+            with contextlib.suppress(FileExistsError):
+                os.close(
+                    os.open(
+                        "cancel",
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o600,
+                        dir_fd=claimed,
+                    )
+                )
+            deadline = time.monotonic() + (CANCEL_GRACE_SECONDS if wait else 0.0)
+            while time.monotonic() < deadline:
+                try:
+                    os.lstat("done.json", dir_fd=claimed)
+                    break
+                except OSError:
                     time.sleep(0.1)
 
     def read_output(self, request: Path, name: str) -> bytes:
-        if not re.match(r"^w[0-9]\.json$", name):
+        if not re.fullmatch(r"w[0-9]\.json", name) or request.parent != self.work:
             raise SpeechError("Unexpected output name from the speech worker")
-        return read_regular(request / name, MAX_OUTPUT_BYTES)
+        if not _ID.fullmatch(request.name):
+            raise SpeechError("Invalid speech request")
+        with self._dir("work", request.name) as fd:
+            return _read_at(fd, name, MAX_OUTPUT_BYTES)
 
     def remove(self, request_id: str) -> None:
         """Delete a request directory wherever it is (never follows symlinks)."""
-        if not _ID.match(request_id):
+        if not _ID.fullmatch(request_id):
             return
-        for parent in (self.work, self.queue, self.staging):
-            path = parent / request_id
-            with contextlib.suppress(OSError):
-                if stat.S_ISDIR(os.lstat(path).st_mode):
-                    shutil.rmtree(path, ignore_errors=True)
+        for parent in ("work", "queue"):
+            with contextlib.suppress(OSError), self._dir(parent) as fd:
+                shutil.rmtree(request_id, dir_fd=fd, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            fd = _open_dir(self.staging)
+            try:
+                shutil.rmtree(request_id, dir_fd=fd, ignore_errors=True)
+            finally:
+                os.close(fd)
 
     def reset(self) -> int:
         """At application start: no request of an earlier run may continue."""
         removed = 0
-        for parent in (self.staging, self.queue, self.work):
+        for parent in ("staging", "queue", "work"):
             try:
-                names = [e.name for e in os.scandir(parent) if _ID.match(e.name)]
+                if parent == "staging":
+                    names = [e.name for e in os.scandir(self.staging) if _ID.fullmatch(e.name)]
+                else:
+                    with self._dir(parent) as fd:
+                        names = [e.name for e in os.scandir(fd) if _ID.fullmatch(e.name)]
             except OSError:
                 continue
             for name in names:
-                if parent == self.work:
+                if parent == "work":
                     self.cancel(name, wait=False)
                 self.remove(name)
                 removed += 1

@@ -6,8 +6,8 @@ result it would see as ``finished`` despite a recorded mismatch for the same
 candidate (made by v1.4.0 during an earlier rollback) would be offered, and
 v1.3.x offers both. So, first:
 
-* every blocked analysis, and every finished one whose candidate has a
-  recorded speech mismatch, is discarded (copy removed, as Discard does);
+* every blocked analysis, and every finished one (any method) whose
+  candidate has a recorded speech mismatch, is discarded (copy removed, as Discard does);
 * it refuses while a speech verification is unfinished.
 
 The recorded mismatches themselves are kept, so they block again after a
@@ -82,7 +82,7 @@ def prepare_rollback(db: Any, sync_dir: Path, *, now: float | None = None) -> di
         rows = conn.execute(
             "SELECT analysis_id, status, method, result_json, candidate_name, library_key, "
             "subtitle_rel, target_sha256, candidate_sha256, reference_json FROM sync_analyses "
-            "WHERE status IN (?, ?) AND outcome = 'candidate' AND method = 'audio'",
+            "WHERE status IN (?, ?) AND outcome = 'candidate'",
             (FINISHED, BLOCKED),
         ).fetchall()
         discarded: dict[str, list[str]] = {}
@@ -92,6 +92,8 @@ def prepare_rollback(db: Any, sync_dir: Path, *, now: float | None = None) -> di
                 conn, speech_policy.candidate_key(dict(row))
             ):
                 reason = "speech_mismatch"
+            elif row["method"] != "audio":
+                continue  # reference-subtitle results: no localized restriction
             else:
                 stored = _localized(row["result_json"])  # None: recorded by v1.3.x
                 if stored is not None and local_check.tier("audio", stored) == local_check.ORDINARY:

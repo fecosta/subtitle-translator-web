@@ -256,3 +256,109 @@ def test_worker_rejects_bad_requests_and_marks_leftovers(tmp_path: Path) -> None
     )
     worker.process(request)
     assert json.loads((request / "done.json").read_text())["status"] == "failed"
+
+
+def test_worker_controlled_links_are_never_followed(tmp_path: Path) -> None:
+    """The worker shares the spool (and the uid): nothing it plants is written or read through."""
+    import time
+
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    runtime = SpeechRuntime(spool)
+    request = runtime.new_request()
+    # Samples are prepared outside the worker's mount.
+    assert spool not in request.parents and request.parent == runtime.staging
+    (request / "w0.wav").write_bytes(b"RIFF")
+    runtime.submit(request, ["w0.wav"])
+    rid = request.name
+    # The worker swaps its claimed request for a link to a directory of the application.
+    outside = tmp_path / "app-data"
+    outside.mkdir()
+    (outside / "done.json").write_text(json.dumps({"status": "completed", "windows": []}))
+    (outside / "w0.json").write_text("{}")
+    os.rename(spool / "queue" / rid, tmp_path / "taken")
+    os.symlink(outside, spool / "work" / rid)
+    with pytest.raises(SpeechError, match="disappeared"):
+        runtime.wait(rid, timeout=1, should_stop=lambda: False, on_progress=lambda *_: None)
+    with pytest.raises(OSError):
+        runtime.read_output(spool / "work" / rid, "w0.json")
+    runtime.cancel(rid, wait=False)
+    assert not (outside / "cancel").exists()
+    runtime.remove(rid)
+    assert (outside / "done.json").exists()
+    # Or swaps the whole work folder for a link.
+    os.unlink(spool / "work" / rid)
+    os.rmdir(spool / "work")
+    os.symlink(outside, spool / "work")
+    (outside / rid).mkdir()
+    (outside / rid / "done.json").write_text("{}")
+    with pytest.raises(SpeechError):
+        runtime.wait(rid, timeout=1, should_stop=lambda: False, on_progress=lambda *_: None)
+    runtime.cancel(rid, wait=False)
+    runtime.remove(rid)
+    assert (outside / rid / "done.json").exists() and not (outside / rid / "cancel").exists()
+    # Malformed heartbeats make the worker unavailable, never an error.
+    beat = {
+        "version": 1,
+        "ready": True,
+        "model": {"sha256": MODEL_SHA256, "verified": True},
+        "runtime": {"commit": WHISPER_COMMIT, "available": True, "threads": "many"},
+    }
+    for bad in ("soon", None, [1], 1e400, time.time() + 3600):
+        (spool / "heartbeat.json").write_text(json.dumps({**beat, "time": bad}))
+        status = runtime.status()
+        assert not status["available"] and "not responding" in status["reason"]
+
+
+def test_transcripts_with_non_finite_numbers_are_rejected() -> None:
+    token = '{"text": " hi", "offsets": {"from": 0, "to": 1}, "t_dtw": Infinity}'
+    doc = '{"transcription": [{"tokens": [' + token + "]}]}"
+    with pytest.raises(matching.TranscriptError):
+        matching.words_from_json(doc.encode(), 0)
+
+
+def test_worker_stops_a_removed_request_and_rechecks_a_changed_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from subtitle_web.speech import worker as worker_mod
+
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    model = tmp_path / "model.bin"
+    model.write_bytes(b"x")
+    calls = []
+    monkeypatch.setattr(
+        worker_mod, "model_status", lambda path=None: calls.append(1) or {"verified": True}
+    )
+    worker = Worker(spool=spool, model=model)
+    worker.prepare()
+    assert len(calls) == 1
+    worker.recheck_model()
+    assert len(calls) == 1  # unchanged file: not hashed again
+    model.write_bytes(b"yy")
+    worker.recheck_model()
+    assert len(calls) == 2
+    request = spool / "work" / ("c" * 32)
+    request.mkdir()
+    assert not worker._cancelled(request)
+    request.rmdir()
+    assert worker._cancelled(request)
+
+
+def test_candidate_key_is_the_content_not_names_dates_or_method() -> None:
+    from subtitle_web.speech import policy
+
+    row = {
+        "method": "audio",
+        "library_key": "movies",
+        "subtitle_rel": "A/a.en.srt",
+        "target_sha256": "1" * 64,
+        "candidate_sha256": "2" * 64,
+        "reference_json": json.dumps({"video": {"rel": "A/a.mkv", "size": 1, "mtime_ns": 2}}),
+    }
+    key = policy.candidate_key(row)
+    renamed = {**row, "subtitle_rel": "A/b.en.srt", "method": "reference", "reference_json": "{}"}
+    assert policy.candidate_key(renamed) == key
+    assert policy.candidate_key({**row, "candidate_sha256": "3" * 64}) != key
+    assert policy.candidate_key({**row, "target_sha256": "3" * 64}) != key
+    assert policy.candidate_key({**row, "candidate_sha256": None}) is None

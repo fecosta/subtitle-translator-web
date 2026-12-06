@@ -186,6 +186,7 @@ class Worker:
         self.queue = spool / "queue"
         self.work = spool / "work"
         self.model: dict[str, Any] = {}
+        self.model_signature: tuple[int, ...] | None = None
         self.runtime: dict[str, Any] = {}
         self.busy: str | None = None
         self.stopping = threading.Event()
@@ -196,6 +197,7 @@ class Worker:
     def prepare(self) -> None:
         for directory in (self.queue, self.work):
             directory.mkdir(mode=0o700, exist_ok=True)
+        self.model_signature = self._model_signature()
         self.model = model_status(self.model_path)
         self.runtime = runtime_status()
         # Requests claimed by an earlier run of this worker were not finished.
@@ -207,6 +209,21 @@ class Worker:
                         {"status": "failed", "error": "The speech worker restarted"},
                     )
         self.heartbeat()
+
+    def _model_signature(self) -> tuple[int, ...] | None:
+        try:
+            st = os.stat(self.model_path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+    def recheck_model(self) -> None:
+        """Hash the model again if the file changed since it was verified."""
+        signature = self._model_signature()
+        if signature != self.model_signature:
+            self.model_signature = signature
+            self.model = model_status(self.model_path)
+            self.heartbeat()
 
     def ready(self) -> bool:
         return bool(self.model.get("verified")) and bool(self.runtime.get("available"))
@@ -279,6 +296,7 @@ class Worker:
         started = time.monotonic()
         done: dict[str, Any] = {"status": "failed", "windows": []}
         try:
+            self.recheck_model()
             if not self.ready():
                 done["error"] = (
                     "The speech model is not verified"
@@ -349,7 +367,12 @@ class Worker:
         return names
 
     def _cancelled(self, request: Path) -> bool:
-        return self.stopping.is_set() or os.path.lexists(request / "cancel")
+        # A request the application removed (restart, give-up) is cancelled too.
+        return (
+            self.stopping.is_set()
+            or os.path.lexists(request / "cancel")
+            or not os.path.isdir(request)
+        )
 
     def _transcribe(self, request: Path, name: str, language: str, number: int) -> dict[str, Any]:
         stem = name[:-4]

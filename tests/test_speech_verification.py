@@ -440,3 +440,46 @@ def test_prepare_rollback_leaves_nothing_v140_would_apply(
     target.write_bytes(original)
     again = analyze(sapi, iid, AUDIO, filename=EN_TARGET)
     assert again["status"] == "blocked" and again["speech"]["inherited"]
+
+
+def test_touching_or_renaming_files_does_not_reopen_a_mismatch(
+    sapi: Any, movie: Path, speech: Any
+) -> None:
+    _spool, fake = speech
+    fake.shift_ms = {2: 3000}
+    iid = item_id(sapi)
+    analysis = analyze(sapi, iid, AUDIO, filename=EN_TARGET)
+    _done, view = run_verification(sapi, analysis["analysis_id"])
+    assert view["status"] == "blocked"
+    fake.shift_ms = {}
+    video = next(movie.glob("*.mkv"))
+    stat = video.stat()
+    os.utime(video, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**10))
+    sapi.scan("library")
+    again = analyze(sapi, item_id(sapi), AUDIO, filename=EN_TARGET)
+    assert again["status"] == "blocked" and not again["applicable"]
+    # The same content under another name is the same synchronized version.
+    renamed = movie / EN_TARGET.replace(".en.srt", ".eng.srt")
+    renamed.write_bytes((movie / EN_TARGET).read_bytes())
+    (movie / EN_TARGET).unlink()
+    sapi.scan("library")
+    moved = analyze(sapi, item_id(sapi), AUDIO, filename=renamed.name)
+    assert moved["status"] == "blocked" and not moved["applicable"]
+
+
+def test_a_resumed_verification_never_runs_beside_an_apply(sapi: Any, movie: Path) -> None:
+    analysis = analyze(sapi, item_id(sapi), AUDIO, filename=EN_TARGET)
+    queued = verify(sapi, analysis["analysis_id"])
+    assert queued.status_code == 201
+    job_id = queued.json()["job"]["id"]
+    with sapi.services.db.transaction() as conn:
+        conn.execute("UPDATE jobs SET status = 'failed' WHERE id = ?", (job_id,))
+    plan, _ = apply(sapi, analysis["analysis_id"])
+    assert confirm(sapi, plan).status_code == 201
+    # Retried from the Jobs page while the apply job waits: it refuses to run.
+    with sapi.services.db.transaction() as conn:
+        conn.execute("UPDATE jobs SET status = 'pending' WHERE id = ?", (job_id,))
+    sapi.run_jobs()
+    done = sapi.get(f"/api/jobs/{job_id}").json()
+    assert done["items"][0]["status"] == "failed"
+    assert "apply job" in done["items"][0]["reason"]

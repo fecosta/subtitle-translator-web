@@ -1264,15 +1264,18 @@ localized mismatch or a global rejection. Results that need individual
 review can be verified for information; they still need it.
 
 **Persistence.** A mismatch belongs to the synchronized version it was found
-in: the library subtitle, its analyzed content, the synchronized content and
-the video file's identity (path, size, modification time). Every analysis
-of that version is blocked, including later analyses of the same subtitle
-and video (they are created *blocked*), and the record survives retries,
-cancellations, discarding, expiry and restarts. **A fresh analysis is one
-that proposes a different version**: the subtitle file or the video file
-changed, or the analysis finds another correction. There is no override;
-adjust the timing manually or replace the subtitle. Failed or cancelled
-verifications never remove a mismatch.
+in: the library, the subtitle's analyzed content and the synchronized
+content (both by SHA-256). Every analysis of that version is blocked, by any
+method, including later analyses of the same subtitle against the audio,
+another stream or a reference subtitle (they are created *blocked*), and the
+record survives retries, cancellations, discarding, expiry and restarts.
+Renaming the subtitle, or touching, renaming or re-copying the video, does
+not change the version. **A fresh analysis is one that proposes a different
+version**: the subtitle's content changed, or the analysis finds another
+correction. A replaced video that yields exactly the same correction stays
+blocked (on purpose). There is no override; adjust the timing manually or
+replace the subtitle. Failed or cancelled verifications never remove a
+mismatch.
 
 Blocked analyses have the stored status `blocked`, so releases before
 v1.4.1, which offer replacement only for `finished` analyses, refuse them as

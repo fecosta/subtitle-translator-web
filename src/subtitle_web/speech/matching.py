@@ -118,6 +118,10 @@ class TranscriptError(ValueError):
     """The recognizer's output cannot be read (message is safe to show)."""
 
 
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"non-finite number {name}")  # NaN / Infinity are not whisper.cpp output
+
+
 def words_from_json(data: bytes, base_ms: float) -> list[Word]:
     """Words of a whisper.cpp ``-ojf`` transcript, on the media timeline.
 
@@ -129,7 +133,7 @@ def words_from_json(data: bytes, base_ms: float) -> list[Word]:
     dropped.
     """
     try:
-        doc = json.loads(data.decode("utf-8", "replace"))
+        doc = json.loads(data.decode("utf-8", "replace"), parse_constant=_no_constant)
     except ValueError:
         raise TranscriptError("The transcript is not valid JSON") from None
     segments = doc.get("transcription") if isinstance(doc, dict) else None

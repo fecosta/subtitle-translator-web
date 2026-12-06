@@ -1290,6 +1290,8 @@ class SyncService:
         if row["status"] in (FINISHED, EXPIRED, BLOCKED):
             self._remove_candidate(row)
             self._update(analysis_id, status=DISCARDED)
+            if self.speech is not None:
+                self.speech.cleanup()  # its dialogue evidence goes with it
         return self.view(self.get_row(analysis_id))
 
     def _remove_candidate(self, row: dict[str, Any]) -> None:

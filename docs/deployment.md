@@ -570,8 +570,8 @@ ports, and one additive table (`speech_verifications`) created on start.
 | Program | `whisper-cli` from whisper.cpp **v1.9.6**, commit `96ec4d9823e9d0211944172da35f9f29134af990` (checked at build), CPU only, built for the host (`GGML_NATIVE=ON`, OpenMP, static), plus the stdlib-only `speech/worker.py` |
 | Model | `ggml-base.bin` (whisper.cpp conversion of OpenAI Whisper *base*, multilingual, F16), 147,951,465 bytes, SHA-256 `60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe` (Hugging Face `ggerganov/whisper.cpp` revision `5359861c739e955e79d9a303bcbc70fb988958b1`; SHA-1 `465707469ff3a37a2b9b8d8f89f2f99de7299dac` as in whisper.cpp `models/README.md`). Outside Git and outside the image; verified in full by the worker at start, which refuses to run otherwise |
 | Licences | whisper.cpp: MIT (its `LICENSE` is in the image at `/opt/whisper/LICENSE`). Whisper model weights: MIT (OpenAI). Python standard library only in the worker |
-| Isolation | `network_mode: none`, read-only root, all capabilities dropped, `no-new-privileges`, uid 1000, no secrets, no `.env`, no Docker socket, no media library, no database. Mounts: the model folder read-only, and `data/speech-spool` (the only shared folder) |
-| Limits | 2 CPUs, 768 MiB memory and no swap (`memswap_limit`), 64 processes, 16 MiB `/tmp`; per sample 90 s, per verification `ST_SPEECH_TIMEOUT_SECONDS` (300 s); output files ≤ 4 MiB, no core dumps |
+| Isolation | `network_mode: none`, read-only root, all capabilities dropped, `no-new-privileges`, uid 1000, no secrets, no `.env`, no Docker socket, no media library, no database. Mounts: the model folder read-only, and `data/speech-spool` (the only shared folder). It runs as the application's uid (both write the spool), so the application treats the spool as hostile: it prepares samples in `data/speech-spool.staging`, which the worker cannot see, and reaches everything in the spool without following symlinks |
+| Limits | 2 CPUs, 768 MiB memory and no swap (`memswap_limit`), 64 processes, 16 MiB `/tmp`; per sample 90 s, per verification, cutting included, `ST_SPEECH_TIMEOUT_SECONDS` (300 s); output files ≤ 4 MiB, no core dumps |
 | Application | unchanged limits (1 GiB, 2 CPUs). It cuts the six samples itself and talks to the worker only through files in the spool |
 
 Measured resources (ARM64, compose limits): about 33 s per verification
@@ -652,7 +652,7 @@ again only to look at it: v1.4.0 would offer the new result.
 
 Rolling back to v1.3.x from v1.4.1 is the same command, then the v1.3.x
 image ([§14f](#14f-update-to-v140-localized-sync-verification)). The model,
-`data/speech-spool` and the worker image can be removed after a rollback;
+`data/speech-spool`, `data/speech-spool.staging` and the worker image can be removed after a rollback;
 nothing else uses them.
 
 ## 15. Back up application data

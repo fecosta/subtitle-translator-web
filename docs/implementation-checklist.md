@@ -459,6 +459,60 @@ research: [research/hybrid-auto-sync-feasibility.md](research/hybrid-auto-sync-f
 Not claimed: localized accuracy beyond the evaluated (synthetic) errors.
 Operational acceptance: passed 13/13 on 2026-12-06 (above).
 
+## v1.4.1 Advanced Speech Verification (2026-12-06, branch `feat/v1.4.1-advanced-speech-verification`)
+
+Details and figures: [auto-sync.md](auto-sync.md#advanced-speech-verification-v141);
+deployment: [deployment.md §14g](deployment.md#14g-advanced-speech-verification-v141-optional).
+
+- [x] Stage 0: v1.4.0 acceptance recorded (13/13); independent review of
+      `prepare-rollback` (another model from the same vendor): no blocker;
+      one material defect fixed separately (v1.3.x-recorded candidates were
+      kept and could be offered again after a rollback), plus two hardening
+      fixes (unreadable records, refusal while an analysis is working).
+- [x] Optional, user-started check of an audio candidate: six 30 s samples
+      cut by the application, recognized by whisper.cpp v1.9.6 (base model,
+      pinned SHA-256, MIT) in a separate container with no network, no
+      secrets and no media; research method E, thresholds unchanged.
+- [x] Scenarios: English subtitle and English-tagged audio (direct);
+      PT-BR through an English subtitle with cue-for-cue identical timing
+      (indirect); everything else unsupported. Untagged audio is
+      unsupported.
+- [x] Policy: a potential textual mismatch blocks replacement and batch
+      approval (status `blocked`, which v1.4.0 already refuses), preview and
+      download stay; it is sticky for the same subtitle, video and
+      candidate. Supported or any other result grants nothing.
+- [x] One speech job at a time, through the sequential job worker (never
+      next to FFsubsync or an apply of the same analysis); cancellation and
+      restart recovery; additive persistence, bounded evidence.
+- [x] Evaluation: research reproduced with the product code (53/53
+      positives, 22/22 end cuts, 14/35 blocks, every case identical);
+      synthetic clip and three real media on the Mac Mini.
+- [x] Resources (ARM64, compose limits): about 33 s, 412–421 MiB peak in
+      the worker (768 MiB limit), about 65 MiB read from the NAS; the
+      application's 1 GiB limit unchanged; production stayed healthy.
+- [x] Rollback: v1.4.0 on unprepared v1.4.1 data cannot apply a
+      speech-blocked candidate; `prepare-rollback` (v1.4.1) also discards
+      results with a recorded mismatch and keeps the records, so a
+      roll-forward blocks the same candidate again (rehearsed on copies,
+      deployment.md §14g). A new analysis made under v1.4.0 is not blocked
+      by it.
+- [x] One independent feature review (another model from the same vendor;
+      limited independence): no blocker. Remediated: the application reaches
+      the shared spool only through descriptors that never follow symlinks
+      and prepares samples where the worker cannot see them; the blocking
+      key is the content (renaming or touching files, or another analysis
+      method, cannot reopen a mismatch); a resumed verification re-checks
+      its guards; malformed worker output is harmless; the worker stops
+      orphaned requests and re-verifies a changed model; the time limit
+      covers the whole verification; paused or interrupted verifications
+      are shown as such.
+- [x] Tests: 502 passed, 19 browser tests passed (4 for this feature,
+      screenshots light/dark, desktop/phone), ruff and `node --check`
+      clean; the real worker container re-checked after the remediation.
+
+Not claimed: detection of errors smaller than the research measured
+(4 % blocks 14/35), translation accuracy, any non-English audio.
+
 ## Consolidated review (2026-11-28/29)
 
 Independent reviewer (separate agent, read-only) over file safety, metering and

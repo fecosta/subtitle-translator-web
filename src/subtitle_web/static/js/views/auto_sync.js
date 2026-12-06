@@ -265,11 +265,14 @@ function speechReferences(e) {
   return html`<fieldset class="field" data-speech-refs><legend>English reference</legend>
     <p class="small muted">The PT-BR subtitle's timing is checked through an English subtitle of the same media with the same timing,
       cue for cue. Its words are matched to the English audio; translation accuracy is not checked.</p>
-    <div class="choice-list" role="radiogroup">${e.references.map((r) => html`<label class="choice"><input type="radio" name="speech-ref"
+    <div class="choice-list" role="radiogroup" aria-label="English reference">${e.references.map((r) => html`<label class="choice"><input type="radio" name="speech-ref"
         value="${r.filename || ""}" ${r.eligible ? "" : "disabled"} ${r.filename === e.default_reference ? "checked" : ""}>
       <span><span class="choice-title">${r.filename || "Synchronized copy"}${r.translation_source ? " · translation source" : ""}</span>
         <span class="small muted">${r.reason}</span></span></label>`)}</div></fieldset>`;
 }
+
+const JOB_STATE = { pending: "Queued", running: "Running", paused: "Paused", interrupted: "Interrupted (the application restarted)" };
+const jobState = (status) => JOB_STATE[status] || status;
 
 /** Advanced Speech Verification: availability, reference, run, progress, evidence. */
 export function speechPanel(a) {
@@ -288,10 +291,11 @@ export function speechPanel(a) {
       : ""}Recognized dialogue does not follow this synchronized version in at least one sampled part. Preview and download stay
       available; check the marked samples in playback, or adjust the timing manually.`) : ""}
     ${s.stale_reason ? callout("info", html`${s.stale_reason}. The earlier result no longer describes this version.`) : ""}
-    ${job ? html`<div class="stack-sm" data-speech-progress data-job="${job.id}">
-        <div class="progress-inline">${progressBar(0, 0, { label: "Speech verification progress", indeterminate: true })}
-          <span data-speech-state>${job.status === "pending" ? "Queued" : "Running"}</span></div>
-        <p class="small" data-speech-current aria-live="polite">${speechStep(job.progress)}</p>
+    ${job ? html`<div class="stack-sm" data-speech-progress data-job="${job.id}" data-status="${job.status}">
+        <div class="progress-inline">${progressBar(0, 0, { label: "Speech verification progress", indeterminate: LIVE.has(job.status) })}
+          <span data-speech-state>${jobState(job.status)}</span></div>
+        <p class="small" data-speech-current aria-live="polite">${LIVE.has(job.status) ? speechStep(job.progress)
+          : "Resume it or cancel it from the job page; replacement stays unavailable until it is finished."}</p>
         <div><button type="button" class="btn btn-sm btn-danger" data-speech-cancel="${job.id}">${icon("stop", { size: 14 })} Cancel verification</button>
           <a class="btn btn-sm btn-ghost" href="#/jobs/${job.id}">Job #${job.id}</a></div></div>` : ""}
     ${s.latest && !job ? speechResult(a, s.latest) : ""}
@@ -319,7 +323,8 @@ export function bindSpeech(root, getAnalysis, reload) {
   const follow = () => {
     clearTimeout(timer);
     const box = root.querySelector("[data-speech-progress]");
-    if (!box || !root.isConnected) return;
+    // Only a queued or running verification moves; a paused or interrupted one waits for the user.
+    if (!box || !root.isConnected || !LIVE.has(box.dataset.status)) return;
     timer = setTimeout(async () => {
       if (!root.isConnected) return;
       try {
@@ -328,7 +333,7 @@ export function bindSpeech(root, getAnalysis, reload) {
           const current = root.querySelector("[data-speech-current]");
           const state = root.querySelector("[data-speech-state]");
           if (current) current.textContent = speechStep(job.current_item);
-          if (state) state.textContent = job.status === "pending" ? "Queued" : "Running";
+          if (state) state.textContent = jobState(job.status);
           follow();
           return;
         }

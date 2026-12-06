@@ -40,12 +40,19 @@ from ..sanitize import safe_error, safe_message
 from ..subtitles import read_library_file, sha256
 from . import matching, policy, relation
 from .matching import Entry
-from .runtime import SpeechError, SpeechRuntime, SpeechStopped, extract_window
+from .runtime import (
+    EXTRACT_TIMEOUT_SECONDS,
+    SpeechError,
+    SpeechRuntime,
+    SpeechStopped,
+    extract_window,
+)
 from .sampling import WINDOW_SECONDS, ProfileError, decode_profile, select_windows
 
 log = logging.getLogger(__name__)
 
 ACTIVE_JOB_STATUSES = ("pending", "running", "paused", "interrupted")
+RECORD_DAYS = 30  # attempts other than mismatches (those are kept for good)
 EVIDENCE_LINES_PER_WINDOW = 6
 EVIDENCE_TEXT_CHARS = 160
 _ENGLISH = ("en", "eng")
@@ -619,16 +626,15 @@ class SpeechService:
             (verification_id,),
         ).fetchone()
         source = conn.execute(
-            "SELECT library_key, subtitle_rel, candidate_sha256 FROM sync_analyses "
-            "WHERE analysis_id = ?",
+            "SELECT library_key, candidate_sha256 FROM sync_analyses WHERE analysis_id = ?",
             (found["analysis_id"],),
         ).fetchone()
         if source is None:
             return
         rows = conn.execute(
-            "SELECT * FROM sync_analyses WHERE library_key = ? AND subtitle_rel = ? "
-            "AND candidate_sha256 = ? AND status = 'finished'",
-            (source["library_key"], source["subtitle_rel"], source["candidate_sha256"]),
+            "SELECT * FROM sync_analyses WHERE library_key = ? AND candidate_sha256 = ? "
+            "AND status = 'finished'",
+            (source["library_key"], source["candidate_sha256"]),
         ).fetchall()
         for other in rows:
             if policy.candidate_key(dict(other)) == found["candidate_key"]:
@@ -652,6 +658,19 @@ class SpeechService:
         row = self.sync._row(analysis_id) if isinstance(analysis_id, str) else None
         if row is None:
             return js.ITEM_FAILED, "The analysis is no longer recorded", {}
+        # The creation guards again: a retried or resumed job did not pass them.
+        with self.db.connect() as conn:
+            other = conn.execute(
+                "SELECT id FROM jobs WHERE type = 'sync_verify' AND id != ? "
+                f"AND status IN ({','.join('?' * len(ACTIVE_JOB_STATUSES))}) "
+                "AND json_extract(params_json, '$.job.analysis_id') = ? LIMIT 1",
+                (ctx.job_id, *ACTIVE_JOB_STATUSES, analysis_id),
+            ).fetchone()
+            applying = self._active_apply(conn, analysis_id)
+        if other is not None:
+            return js.ITEM_FAILED, "Another verification of this result is queued or running", {}
+        if applying is not None:
+            return js.ITEM_FAILED, "An apply job for this result is not finished", {}
         verification_id = uuid.uuid4().hex
         reference_json = json.loads(row["reference_json"] or "{}")
         inputs: dict[str, Any] = {
@@ -809,9 +828,14 @@ class SpeechService:
             request_id = request.name
             files = []
             started = time.monotonic()
+            # ST_SPEECH_TIMEOUT_SECONDS bounds the whole verification: cutting and recognition.
+            deadline = started + self.config.speech.timeout_seconds
             wav_bytes = 0
             for number, window in enumerate(windows):
                 ctx.check_control()
+                left = deadline - time.monotonic()
+                if left <= 1:
+                    return fail("The verification ran out of time while cutting the audio samples")
                 ctx.progress(
                     force=True,
                     current_item=f"{label} — cutting audio sample {number + 1} of {len(windows)}",
@@ -824,6 +848,7 @@ class SpeechService:
                     window.duration_ms,
                     request / name,
                     should_stop=ctx.stopped,
+                    timeout=min(EXTRACT_TIMEOUT_SECONDS, left),
                     env=engine._child_env(None),
                 )
                 files.append(name)
@@ -833,7 +858,9 @@ class SpeechService:
 
             # ---- transcribe in the speech worker
             self.runtime.submit(request, files)
-            remaining = max(30.0, self.config.speech.timeout_seconds - extract_seconds)
+            remaining = deadline - time.monotonic()
+            if remaining <= 1:
+                return fail("The verification ran out of time while cutting the audio samples")
             where, done = self.runtime.wait(
                 request_id,
                 timeout=remaining,
@@ -1047,13 +1074,23 @@ class SpeechService:
         The verdicts themselves (counts, timings, candidate identity; no
         dialogue) are kept: a mismatch keeps blocking its candidate.
         """
+        now = time.time()
         with self.db.transaction() as conn:
-            return conn.execute(
+            cleared = conn.execute(
                 "UPDATE speech_verifications SET evidence_json = NULL WHERE evidence_json IS NOT "
                 "NULL AND analysis_id NOT IN (SELECT analysis_id FROM sync_analyses WHERE status "
                 "IN ('finished', 'blocked', 'applied', 'running') AND expires_at >= ?)",
-                (time.time(),),
+                (now,),
             ).rowcount
+            # Attempts that block nothing are history only: kept for RECORD_DAYS.
+            conn.execute(
+                "DELETE FROM speech_verifications WHERE NOT (status = 'completed' AND result = "
+                "'mismatch') AND status != 'running' AND COALESCE(finished_at, created_at) < ? "
+                "AND analysis_id NOT IN (SELECT analysis_id FROM sync_analyses WHERE status "
+                "IN ('finished', 'blocked', 'applied', 'running') AND expires_at >= ?)",
+                (now - RECORD_DAYS * 86400, now),
+            )
+        return cleared
 
 
 def policy_model_sha() -> str:
