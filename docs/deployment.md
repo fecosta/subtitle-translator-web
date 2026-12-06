@@ -644,7 +644,7 @@ synthetic clip, stand-in recognizer):
 | --- | --- |
 | v1.4.1 data, **not** prepared | nothing blocked: blocked results are not applicable, a plan made before the verification fails at confirmation ("The analysis is blocked"), the subtitle is unchanged; a supported result applies as before |
 | same, then a new analysis under v1.4.0 | that new analysis **is** applicable (v1.4.0 has no speech rule); v1.4.1 blocks it again after a roll-forward |
-| v1.4.1 data after `prepare-rollback` | nothing blocked or with a recorded mismatch (discarded, copies deleted), open plans refused as expired; a second run changes nothing |
+| v1.4.1 data after `prepare-rollback` | nothing blocked or with a recorded mismatch (discarded, copies deleted, including an analysis v1.4.0 had made of the blocked subtitle), open plans refused as expired; a supported, consistent result stays available; a second run changes nothing |
 | prepared data, rolled forward to v1.4.1 | a new analysis of the same subtitle, video and correction is blocked again (the record was kept) |
 
 So after a rollback to v1.4.0, analyze a subtitle that had a speech mismatch
