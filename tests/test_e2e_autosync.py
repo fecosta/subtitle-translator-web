@@ -229,6 +229,8 @@ def test_scenario_a_audio_synchronization(page, env: Env, monkeypatch) -> None:
     # v1.3.1: the audio method shows its agreement and the three sections, not the peak margin.
     expect(result.locator("[data-stat=sections]")).to_have_text("All three agree")
     expect(result.locator("[data-stat=agreement]")).to_be_visible()
+    # One correction for the whole subtitle: a localized error can still pass.
+    expect(result.locator("[data-sync-local-note]")).to_contain_text("last minutes")
     result.locator("[data-sync-evidence] summary").click()
     expect(result.locator("[data-sync-sections]")).to_contain_text(
         "beginning agrees · middle agrees · end agrees"

@@ -833,6 +833,21 @@ dialogue. Before a real replacement:
    the same three moments. Check a dialogue-heavy scene as well.
 4. Apply only if the copy is clearly better at all three moments.
 
+**Product-owner playback acceptance of v1.3.1 (2026-12-05).** The product
+owner compared the original subtitles with the v1.3.1 synchronized copies
+of three media from the evaluation, in playback, outside the library:
+
+| Medium | Correction | Beginning | Middle | End | Final minutes |
+|---|---|---|---|---|---|
+| Feature film | −990 ms | better | better | better | better |
+| Sitcom episode | +940 ms | better | better | better | better |
+| Drama-series episode | +700 ms | better | better | better | better |
+
+Twelve of twelve checkpoints improved; none was worse or inconclusive, and
+there were no other observations. This accepts the perceptual quality of
+these three corrections. It does not show that every audio candidate is
+right, and no library subtitle was replaced for it.
+
 ## Known limitations: when synchronization is unreliable
 
 - **The audio method's evidence is a timing pattern, measured on 14 media.**
@@ -859,7 +874,8 @@ dialogue. Before a real replacement:
   was never detected** (0 of 28), and a short block moved by 4 s was stopped
   only by the cross-check (10 of 14). A drift under about 1 s over the
   running time that is not a standard frame-rate conversion can also pass.
-  Check the end of the video in playback.
+  Check the end of the video in playback. The result says so next to the
+  preview of every accepted alignment.
 - **Subtitles whose parts are timed slightly differently** (a third
   consistently about 0.4 s earlier or later against the speech than the
   rest) are reported as *ambiguous*, even when one correction would still

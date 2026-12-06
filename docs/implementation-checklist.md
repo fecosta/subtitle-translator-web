@@ -27,8 +27,8 @@ verification covered real media and the real NAS. See
 
 **v1.3.1 (audio assessment correction)** is on branch
 `fix/v1.3.1-audio-sync-quality`, candidate image `:6729fc4` (`3deb9cc8b4a6`).
-It is **not deployed** and awaits review, product-owner playback acceptance
-and a separately authorized deployment. See
+The product owner accepted it in playback on 2026-12-05 (12 of 12
+checkpoints better on 3 media); release and deployment are recorded below. See
 [v1.3.1](#v131-real-media-audio-assessment-correction-2026-12-02) below.
 
 ## Stages
@@ -334,9 +334,17 @@ Branch `fix/v1.3.1-audio-sync-quality`, from `0f9891b`. Details and figures:
 - [x] Tests: 438 passed, browser tests passed, ruff and `node --check` clean.
 - [x] Playback package for the product owner: 3 media, original and
       candidate, outside the library and outside Git.
+- [x] Product-owner playback acceptance (2026-12-05): a feature film
+      (−990 ms), a sitcom episode (+940 ms) and a drama-series episode
+      (+700 ms); beginning, middle, end and final minutes better in all
+      three (12 / 12), none worse or inconclusive
+      ([auto-sync.md](auto-sync.md#playback-acceptance)). No library
+      subtitle was replaced.
+- [x] Release check: the accepted result notes that one correction applies
+      to the whole subtitle and that a part needing another one can pass
+      (check the last minutes in playback).
 
-Not verified: perceptual quality in playback (the package is ready, not
-watched), MacBook acceptance, deployment.
+Not claimed: synchronization accuracy beyond the evaluated media.
 
 ## Consolidated review (2026-11-28/29)
 

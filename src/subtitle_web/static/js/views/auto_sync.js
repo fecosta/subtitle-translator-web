@@ -189,7 +189,10 @@ export function syncResult(a) {
       ? html`<div><div class="section-head"><h3>${weak ? "Preview of the rejected alignment" : "Preview"}</h3><span class="preview-note">${icon("eye", { size: 14 })}
           Read-only: the library file is unchanged</span></div>${syncSamplesTable(a)}
           <p class="muted xsmall">Computed timestamps for representative entries. A preview does not prove the subtitles match the
-          dialogue: play the video with the downloaded or applied copy to confirm.</p></div>` : ""}
+          dialogue: play the video with the downloaded or applied copy to confirm.</p>
+          ${a.outcome === "candidate" || a.outcome === "in_sync" ? html`<p class="muted xsmall" data-sync-local-note>One correction
+          applies to the whole subtitle. A part that needs a different one, such as the last minutes of a different cut, can pass
+          this check: in playback, check the beginning, middle, end and the last minutes.</p>` : ""}</div>` : ""}
     ${measured ? evidenceDetails(a) : ""}
   </div>`;
 }
