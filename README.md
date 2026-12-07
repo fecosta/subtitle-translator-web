@@ -23,7 +23,10 @@ v1.3: [Auto Sync — automatic subtitle synchronization](docs/auto-sync.md);
 v1.4: [localized sync verification](docs/auto-sync.md#localized-consistency-verification-v140);
 v1.4.1: [Advanced Speech Verification](docs/auto-sync.md#advanced-speech-verification-v141) (optional).
 
-Current production release: **v1.2.0** (`51e6801`), accepted on 2026-11-30.
+Current production release: **v1.4.1** (`c7d7bbc`), deployed on
+2026-12-06 with Advanced Speech Verification enabled, accepted on
+2026-12-07. The project is in operations and maintenance: further
+development follows operational problems or product-owner requests.
 The release record, with validation, backup and rollback references, is in
 [docs/implementation-checklist.md](docs/implementation-checklist.md#production-release-record).
 
@@ -319,6 +322,13 @@ the NAS, real media, OpenAI or OpenSubtitles.
   subtitle for a different cut cannot be fixed (v1.4 can point to the part
   that differs, but does not correct it). It matches timing patterns, not
   meaning ([docs/auto-sync.md](docs/auto-sync.md#known-limitations-when-synchronization-is-unreliable)).
+  Not every subtitle can be synchronized correctly; playback stays the
+  acceptance test.
+- Advanced Speech Verification samples six 30-second excerpts of English
+  audio only (PT-BR only through an English subtitle with the same timing;
+  untagged audio is unsupported). It can block a replacement, never allow
+  one, and short errors between samples can be missed
+  ([docs/auto-sync.md](docs/auto-sync.md#known-limitations)).
   On CIFS, atomicity and durability depend on the NAS
   ([docs/subtitle-timing.md](docs/subtitle-timing.md)).
 - If the CIFS share is remounted on the host while the container is running,

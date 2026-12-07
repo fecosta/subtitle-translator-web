@@ -17,6 +17,30 @@ scan, nothing is synchronized automatically.
 > wrong episode can align "well" with a similar rhythm. Results are evidence
 > to review, not a guarantee.
 
+## Status and supported workflows
+
+**Production: v1.4.1**, accepted by the product owner on 2026-12-07
+(12/12), with Advanced Speech Verification **enabled**. The Auto Sync
+development cycle is complete; the project is in operations and maintenance
+([release record](implementation-checklist.md#operations-and-maintenance)).
+Not every subtitle can be synchronized correctly: see
+[Known limitations](#known-limitations-when-synchronization-is-unreliable).
+
+| Workflow | Where | Decides |
+| --- | --- | --- |
+| Synchronize one external SRT to the video's audio | Auto Sync dialog → result → **Apply** | global assessment, then the localized consistency check; results needing individual review require the acknowledgment |
+| Synchronize to a correctly timed reference subtitle (external, or embedded text) | same | global assessment |
+| Batch analysis of a selection, season or show | Library → **More → Auto Sync…** | only ordinary candidates can be approved together; the others are reviewed one by one |
+| Keep the corrected copy without replacing | result → **Download** | available while the result and its synchronized copy are stored (not expired), including a blocked one |
+| Undo a replacement | History → backup → **Restore** | the backup taken before the replacement |
+| Advanced speech verification (optional, started by hand) | result → **Run advanced verification** | English subtitle with English-tagged audio, or PT-BR through an English subtitle with the same timing; it can only **block** a replacement, never allow one |
+
+Out of scope, deferred without a plan: piecewise synchronization and
+correction between different cuts, ALASS, cross-language semantic
+alignment, full-media transcription, other speech-recognition models,
+automatic speech verification. The findings behind these decisions are in
+the [Hybrid Auto Sync research](research/hybrid-auto-sync-feasibility.md).
+
 ## What it corrects
 
 The correction is `new time = scale × old time + offset`, applied to every
@@ -1386,6 +1410,21 @@ unchanged (1 GiB); it only runs six short ffmpeg cuts. Jobs are sequential,
 so recognition never overlaps an FFsubsync analysis. During these runs the
 production application on the same host stayed healthy (no restart, no OOM
 kill).
+
+### In production (2026-12-06/07)
+
+Enabled on the Mac Mini with the procedure of
+[deployment.md §14g](deployment.md#14g-advanced-speech-verification-v141-optional),
+release images `c7d7bbc`. Activation check: a fresh analysis and
+verification of a 22-minute episode and of a 130-minute film from the
+library (read-only), both PT-BR through an English reference, both
+*supported* (72 and 46 matched lines, 6 of 6 samples usable); the episode
+stays in individual review. Worker peak 379 MiB anonymous memory (768 MiB
+limit), no memory pressure on the host. The product owner's signed-in
+acceptance (12/12, 2026-12-07) included a new manual verification, the
+six-sample progress, cancellation and the warnings for unsupported
+languages and incompatible references; the product owner kept the feature
+enabled.
 
 ### Known limitations
 

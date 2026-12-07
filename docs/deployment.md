@@ -1,9 +1,12 @@
 # Deployment runbook — Mac Mini homelab
 
-Status: **deployment ready, not deployed.** Everything below was prepared and
-tested in isolation (image build on the Mac Mini, a container on disposable
-fixtures, a read-only NAS identity check). Nothing has been started on port
-8095, and Glance, the NAS and the other stacks have not been touched.
+Status: **deployed, in operations and maintenance.** Production runs
+**v1.4.1** on port 8095 since 2026-12-06, with the optional `speech-worker`
+container enabled (§14g); the product owner accepted it on 2026-12-07.
+Release record, image IDs and backups:
+[implementation-checklist.md](implementation-checklist.md#production-release-record).
+The first deployment was prepared and tested in isolation from step 1 on;
+the host facts below are those verified before it.
 
 Values in angle brackets (`<lan-ip>`, `<tailscale-ip>`, `<host>`, `<tailnet>`,
 `<nas-ip>`, `<share>`, `<user>`, `<wifi-ip>`) stand for this homelab's own
@@ -150,6 +153,11 @@ docker inspect -f '{{.State.Health.Status}}' subtitle-translator
 curl -s http://127.0.0.1:8095/healthz; echo        # {"status":"ok"}
 docker compose logs --tail=100 -f
 ```
+
+With speech verification enabled (§14g), add `--profile speech` so the
+`speech-worker` container is included, for example `docker compose
+--profile speech ps` and `docker inspect -f '{{.State.Health.Status}}'
+subtitle-translator-speech`.
 
 `/healthz` is liveness only. NAS state appears in the app (dashboard and
 Settings → NAS storage) and in the logs.
@@ -660,6 +668,15 @@ blocked the same version again.
 So after a rollback to v1.4.0, analyze a subtitle that had a speech mismatch
 again only to look at it: v1.4.0 would offer the new result.
 
+**Production (2026-12-06)**: v1.4.1 was deployed first with speech
+disabled, then enabled with steps 1–5 above: the model copied with `--from`
+from an earlier verified download (same SHA-256), `.env` backed up before
+the two lines were added, the worker image built from the release commit.
+`COMPOSE_PROFILES` is not set, so production `docker compose` commands need
+`--profile speech`. Accepted by the product owner on 2026-12-07 and kept
+enabled. Keep the rollback images (`:v1.4.0`, `:v1.3.1`), the model,
+`data/speech-spool` and the backups in `backups/`.
+
 Rolling back to v1.3.x from v1.4.1 is the same command, then the v1.3.x
 image ([§14f](#14f-update-to-v140-localized-sync-verification)). The model,
 `data/speech-spool`, `data/speech-spool.staging` and the worker image can be removed after a rollback;
@@ -707,6 +724,12 @@ cd ~/subtitle-translator-stack
 ST_IMAGE_TAG=previous docker compose up -d --no-build
 ```
 
+From the current release (v1.4.1), `:previous` = `:v1.4.0`; follow the
+procedure in [§14g](#14g-advanced-speech-verification-v141-optional)
+instead of the command above (stop the worker, `prepare-rollback`, then
+start `:v1.4.0`). The image of each release is listed in the
+[release record](implementation-checklist.md#production-release-record).
+
 If the new version changed the database, also restore the backup taken before
 the update (step 16).
 
@@ -752,6 +775,9 @@ cd ~/subtitle-translator-stack
 docker compose stop          # keep the container
 docker compose down          # remove the container; data/ and secrets/ stay
 ```
+
+With speech verification enabled, use `docker compose --profile speech
+stop` (or `down`) so the `speech-worker` container stops too.
 
 Run these only in `~/subtitle-translator-stack`. Do not use
 `docker system prune` or `docker compose down` in other stack directories.

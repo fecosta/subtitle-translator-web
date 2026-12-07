@@ -7,38 +7,59 @@ Status legend: `[x]` done · `[~]` in progress · `[ ]` pending
 
 ## Production release record
 
-**Running in production: v1.4.0** (`91d8745`), deployed 2026-12-06.
-**v1.4.0 operational acceptance: PASSED — 13/13** (product owner, signed in,
-2026-12-06; checklist below). The product owner accepted the v1.3.1
-synchronization quality in playback on 2026-12-05. Images are `subtitle-translator-web:<tag>` in
-`~/subtitle-translator-stack`.
+**Running in production: v1.4.1** (`c7d7bbc`), deployed 2026-12-06, with
+Advanced Speech Verification **enabled** (the `speech-worker` container).
+**v1.4.1 operational acceptance: PASSED — 12/12** (product owner, signed in,
+2026-12-07; [checklist](#v141-release-and-operational-acceptance-2026-12-0607)).
+The product owner decided to keep speech verification enabled.
+
+**Auto Sync development cycle: COMPLETE. Project phase: OPERATIONS AND
+MAINTENANCE** (see [Operations and maintenance](#operations-and-maintenance)).
+
+Images are `subtitle-translator-web:<tag>` (and, for the worker,
+`subtitle-translator-speech:<tag>`) in `~/subtitle-translator-stack`.
 
 | Release | PR | Merge commit | Deployed | Image tag (ID) | Product-owner acceptance |
 |---|---|---|---|---|---|
-| **v1.4.0** — localized sync verification | [#9](https://github.com/fecosta/subtitle-translator-web/pull/9) | `91d8745` | 2026-12-06 | `:local` = `:v1.4.0` = `:91d8745` (`066ecb0fa4b4`) | **Operational acceptance passed 2026-12-06 (13 / 13)** |
-| v1.3.1 — audio assessment correction | [#8](https://github.com/fecosta/subtitle-translator-web/pull/8) | `3a23cfd` | 2026-12-06 | `:previous` = `:v1.3.1` = `:3a23cfd` (`f82f6cbd0983`), the v1.4.0 rollback image | Playback quality accepted 2026-12-05 (12 / 12 checkpoints) |
+| **v1.4.1** — Advanced Speech Verification | [#11](https://github.com/fecosta/subtitle-translator-web/pull/11) | `c7d7bbc` | 2026-12-06 | `:local` = `:v1.4.1` = `:c7d7bbc` (`b5ceb12e9ef9`); worker `subtitle-translator-speech:local` = `:v1.4.1` = `:c7d7bbc` (`eed84eb1eea6`) | **Operational acceptance passed 2026-12-07 (12 / 12)** |
+| v1.4.0 — localized sync verification | [#9](https://github.com/fecosta/subtitle-translator-web/pull/9) | `91d8745` | 2026-12-06 | `:previous` = `:v1.4.0` = `:91d8745` (`066ecb0fa4b4`), the v1.4.1 rollback image | Operational acceptance passed 2026-12-06 (13 / 13) |
+| v1.3.1 — audio assessment correction | [#8](https://github.com/fecosta/subtitle-translator-web/pull/8) | `3a23cfd` | 2026-12-06 | `:v1.3.1` = `:3a23cfd` (`f82f6cbd0983`), the v1.4.0 rollback image | Playback quality accepted 2026-12-05 (12 / 12 checkpoints) |
 | v1.3.0 — Auto Sync | [#7](https://github.com/fecosta/subtitle-translator-web/pull/7) | `0f9891b` | 2026-12-02 | `:v1.3.0` = `:0f9891b` (`8ff5da2e8988`), the v1.3.1 rollback image | not recorded here |
-| **v1.2.0** — interface redesign | [#5](https://github.com/fecosta/subtitle-translator-web/pull/5) | `51e6801` | 2026-11-30 | `:local` = `:51e6801` (`d32e93f2fd71`) | **Accepted 2026-11-30** |
-| v1.1.0 — season scope, timing, OpenSubtitles | [#4](https://github.com/fecosta/subtitle-translator-web/pull/4) | `459466c` | 2026-11-30 | `:previous` = `:459466c` (`77b6760358b8`), the v1.2 rollback image | not recorded here |
+| **v1.2.0** — interface redesign | [#5](https://github.com/fecosta/subtitle-translator-web/pull/5) | `51e6801` | 2026-11-30 | `:v1.2.0` = `:51e6801` (`d32e93f2fd71`) | **Accepted 2026-11-30** |
+| v1.1.0 — season scope, timing, OpenSubtitles | [#4](https://github.com/fecosta/subtitle-translator-web/pull/4) | `459466c` | 2026-11-30 | `:459466c` (`77b6760358b8`), the v1.2 rollback image | not recorded here |
 | v1.0.0 — effective coverage fix | [#3](https://github.com/fecosta/subtitle-translator-web/pull/3) | `298e780` | 2026-11-29 | `:298e780` (`c6b82b5d04b2`) | not recorded here |
 | v1.0.0 | [#1](https://github.com/fecosta/subtitle-translator-web/pull/1) | `f9f0e4f` | 2026-11-29 | `:8dd690c` (`b095499377e3`), same tree as `f9f0e4f` | not recorded here |
 
 v1.2 details, validation, backup and rollback references are in
 [v1.2 Unfold-inspired interface](#v12-unfold-inspired-interface-2026-11-30-pr-5) below.
 
-**v1.3 (Auto Sync)** is implemented on branch `feat/v1.3-auto-sync`. Final
-verification covered real media and the real NAS. See
-[v1.3 Auto Sync](#v13-auto-sync-2026-12-0102) below.
+Release sections below: [v1.3 Auto Sync](#v13-auto-sync-2026-12-0102),
+[v1.3.1](#v131-real-media-audio-assessment-correction-2026-12-02),
+[v1.3.1 and v1.4.0 release](#v131-and-v140-release-2026-12-06),
+[v1.4.0](#v140-localized-sync-verification-2026-12-0506),
+[v1.4.1](#v141-advanced-speech-verification-2026-12-06-pr-11) and its
+[release and acceptance](#v141-release-and-operational-acceptance-2026-12-0607).
 
-**v1.3.1 (audio assessment correction)** is on branch
-`fix/v1.3.1-audio-sync-quality`, candidate image `:6729fc4` (`3deb9cc8b4a6`).
-The product owner accepted it in playback on 2026-12-05 (12 of 12
-checkpoints better on 3 media); release and deployment are recorded below. See
-[v1.3.1](#v131-real-media-audio-assessment-correction-2026-12-02) below.
+## Operations and maintenance
 
-**v1.4.0 (localized sync verification)** is on branch
-`feat/v1.4-localized-sync-verification`, on top of the merged v1.3.1. See
-[v1.4.0](#v140-localized-sync-verification-2026-12-0506) below.
+Since 2026-12-07 the project is in operations and maintenance. Auto Sync is
+complete as designed: conventional synchronization (audio or reference
+subtitle), the localized consistency check and the optional, user-started
+speech verification. Supported workflows and known limitations are in
+[auto-sync.md](auto-sync.md#status-and-supported-workflows); operating
+procedures are in [deployment.md](deployment.md).
+
+Not every subtitle can be synchronized correctly: results are evidence to
+review, and playback stays the acceptance test. Known limitations are not
+defects requiring remediation by themselves.
+
+Deferred, with no implementation task (the
+[Hybrid Auto Sync research](research/hybrid-auto-sync-feasibility.md) keeps
+the findings): ALASS integration, piecewise synchronization, cross-language
+semantic alignment, full-media transcription, additional speech-recognition
+models, automatic speech verification, correction between different media
+cuts. Further development follows an actual operational problem or an
+explicit product-owner request.
 
 ## Stages
 
@@ -459,7 +480,7 @@ research: [research/hybrid-auto-sync-feasibility.md](research/hybrid-auto-sync-f
 Not claimed: localized accuracy beyond the evaluated (synthetic) errors.
 Operational acceptance: passed 13/13 on 2026-12-06 (above).
 
-## v1.4.1 Advanced Speech Verification (2026-12-06, branch `feat/v1.4.1-advanced-speech-verification`)
+## v1.4.1 Advanced Speech Verification (2026-12-06, PR #11)
 
 Details and figures: [auto-sync.md](auto-sync.md#advanced-speech-verification-v141);
 deployment: [deployment.md §14g](deployment.md#14g-advanced-speech-verification-v141-optional).
@@ -533,6 +554,58 @@ deployment: [deployment.md §14g](deployment.md#14g-advanced-speech-verification
 
 Not claimed: detection of errors smaller than the research measured
 (4 % blocks 14/35), translation accuracy, any non-English audio.
+
+## v1.4.1 release and operational acceptance (2026-12-06/07)
+
+No library subtitle or video was changed by the release, and no OpenAI or
+OpenSubtitles request was made.
+
+- [x] **Final tests** on the release tree: 502 passed, 20 browser tests
+      passed, ruff and `node --check` clean. The pull request diff was
+      checked for private titles, paths, addresses, credentials and binaries.
+      [#11](https://github.com/fecosta/subtitle-translator-web/pull/11)
+      merged as `c7d7bbc`.
+- [x] **Deployment, speech disabled** (runbook §14g): no active job; backup
+      `backups/subtitle-translator-data-20261206-161912.tar.gz` verified
+      (database integrity, 21 subtitle backups, rows and files);
+      `:previous` = `:v1.4.0` kept. Healthy, version 1.4.1, only
+      `speech_verifications` added, all row counts unchanged, NAS identity
+      verified, unauthenticated API requests refused, compose limits,
+      `.env` and secrets unchanged.
+- [x] **Controlled activation** (§14g): no memory pressure on the host
+      before or after (PSI below 0.2 %, no swap-out); model provisioned with
+      the documented script (SHA-256 verified); `.env` backed up, then
+      `ST_SPEECH_ENABLED` and `ST_SPEECH_MODELS_HOST_PATH` added; worker
+      healthy with no network, read-only root, no capabilities, no secrets,
+      768 MiB without swap, 2 CPUs. A fresh analysis and verification of an
+      episode and of a film (read-only): both *supported* (PT-BR through an
+      English reference; the episode stays in individual review), worker
+      peak 379 MiB anonymous, the application's 1 GiB limit unchanged, no
+      OOM, restart or error.
+
+**Rollback**: from v1.4.1 to v1.4.0, stop the worker and the application,
+run `subtitle-web prepare-rollback` from the v1.4.1 image, then start
+`:v1.4.0` ([deployment.md §14g](deployment.md#14g-advanced-speech-verification-v141-optional)).
+No data restore is needed.
+
+**v1.4.1 operational acceptance: PASSED — 12/12.** The product owner
+completed the signed-in operational acceptance on 2026-12-07; every
+criterion passed and no problem or further observation was reported. The
+product owner decided to keep Advanced Speech Verification enabled.
+
+- [x] 1. Settings displays version 1.4.1.
+- [x] 2. Advanced Speech Verification is available.
+- [x] 3. Conventional Auto Sync remains functional.
+- [x] 4. Previous history and backups remain available.
+- [x] 5. Prepared results display *Supported by sampled dialogue*.
+- [x] 6. The English reference for indirect PT-BR verification is identified.
+- [x] 7. Ambiguous episodes continue to require individual review.
+- [x] 8. Whisper does not improperly change Apply eligibility.
+- [x] 9. A new manual verification completed successfully.
+- [x] 10. Progress across six samples is displayed correctly.
+- [x] 11. Cancellation interrupts verification.
+- [x] 12. Unsupported languages or incompatible references display
+      appropriate warnings.
 
 ## Consolidated review (2026-11-28/29)
 
