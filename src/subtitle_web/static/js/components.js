@@ -67,6 +67,7 @@ export const JOB_TYPE = {
   batch_translate: "Batch translation",
   timing_adjust: "Timing adjustment",
   subtitle_restore: "Subtitle restore",
+  subtitle_delete: "Subtitle deletion",
   provider_search: "OpenSubtitles search",
   provider_download: "OpenSubtitles download",
   sync_analyze: "Auto Sync analysis",
@@ -662,6 +663,17 @@ function specialPlanBody(plan) {
       <p class="small">Restore <code>${plan.subtitle.filename}</code> to the version saved ${fmtDate(plan.backup.created_at)}
         (${plan.backup.reason}).</p>`;
   }
+  if (plan.kind === "subtitle_delete") {
+    const v = plan.subtitle.verification;
+    return html`<div class="stat-row" data-delete-facts>
+        <div class="stat"><span>Media item</span><strong data-stat="item">${plan.item.label}</strong></div>
+        <div class="stat stat-accent"><span>Subtitle</span><strong data-stat="file"><code>${plan.subtitle.filename}</code></strong></div>
+        <div class="stat"><span>Size</span><strong>${fmtInt(plan.subtitle.size)} B</strong></div>
+        <div class="stat"><span>Language</span><strong>${plan.subtitle.language?.label || "?"}</strong></div>
+        <div class="stat"><span>Content check</span><strong>${v ? humanize(v.status) : "Not checked"}</strong></div></div>
+      <p class="small">Coverage now: ${humanize(plan.coverage.before.status)} · after deletion: ${humanize(plan.coverage.after.status)}.
+        SHA-256 <code>${plan.subtitle.sha256.slice(0, 12)}…</code></p>`;
+  }
   if (plan.kind === "verify_language") {
     return html`<div class="stat-row">
         <div class="stat stat-accent"><span>To verify</span><strong data-stat="verify">${fmtInt(t.verify)}</strong></div>
@@ -892,6 +904,7 @@ const PLAN_TITLE = {
   batch_translate: "Translation plan",
   timing_adjust: "Timing adjustment plan",
   subtitle_restore: "Restore plan",
+  subtitle_delete: "Delete subtitle?",
   provider_search: "OpenSubtitles search plan",
   provider_download: "OpenSubtitles download plan",
   sync_analyze: "Auto Sync analysis plan",
@@ -906,6 +919,7 @@ const PLAN_COST = {
   batch_translate: ["Paid · OpenAI (estimate)", "warning"],
   timing_adjust: ["Local files · backup first", "info"],
   subtitle_restore: ["Local files · backup first", "info"],
+  subtitle_delete: ["Local files · backup first", "warning"],
   provider_search: ["Read-only · no allowance", "muted"],
   provider_download: ["Uses OpenSubtitles allowance", "violet"],
   sync_analyze: ["Local processing · no files changed", "teal"],
@@ -925,6 +939,13 @@ function acknowledgment(plan) {
     return html`<label class="check"><input type="checkbox" name="ack" required>
       <span>Replace the current <code>${plan.subtitle.filename}</code> with the backup from ${fmtDate(plan.backup.created_at)}.
       The current version is backed up and verified first.</span></label>`;
+  }
+  if (plan.kind === "subtitle_delete") {
+    return html`<p data-delete-text>The selected subtitle will be removed from your media library.
+      A verified backup will be created before deletion. You can restore the subtitle from History.
+      No video files will be modified.</p>
+      <label class="check"><input type="checkbox" name="ack" required>
+      <span>Delete <code>${plan.subtitle.filename}</code> from <strong>${plan.item.label}</strong> after a verified backup.</span></label>`;
   }
   if (plan.kind === "verify_language") {
     return html`<label class="check"><input type="checkbox" name="ack" required>
@@ -972,6 +993,7 @@ export function confirmPlan(plan, { onStarted } = {}) {
   const extension = plan.language === "pt-BR" ? ".pt-BR.srt" : ".en.srt";
   const override = plan.override;
   const [costLabel, costTone] = PLAN_COST[plan.kind] || ["", "muted"];
+  const deleting = plan.kind === "subtitle_delete";
   const modal = openModal({
     title: PLAN_TITLE[plan.kind] || "Plan",
     subtitle: html`${costLabel ? badge(costLabel, costTone) : ""}${plan.executable ? badge("Review before confirming", "outline")
@@ -997,7 +1019,7 @@ export function confirmPlan(plan, { onStarted } = {}) {
           Videos and existing subtitles are never modified. No OpenAI requests are made.</span></label>`)}
         <div class="form-actions">
           <button type="button" class="btn btn-ghost" data-close>Cancel</button>
-          <button type="submit" class="btn btn-primary">${icon("play", { size: 16 })} Confirm and start</button>
+          <button type="submit" class="btn ${deleting ? "btn-danger" : "btn-primary"}">${icon(deleting ? "alert" : "play", { size: 16 })} ${deleting ? "Delete subtitle" : "Confirm and start"}</button>
         </div></form>` : html`<div class="form-actions"><button class="btn" data-close>Close</button></div>`}`,
   });
   const form = modal.content.querySelector("[data-confirm]");
@@ -1019,7 +1041,7 @@ export function confirmPlan(plan, { onStarted } = {}) {
         if (onStarted) onStarted(result.job);
       } catch (error) {
         button.disabled = false;
-        button.textContent = "Confirm and start";
+        button.textContent = deleting ? "Delete subtitle" : "Confirm and start";
         const box = document.createElement("div");
         setHTML(box, errorBox(error.message));
         form.prepend(box);

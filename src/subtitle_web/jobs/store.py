@@ -47,6 +47,7 @@ JOB_TYPES = (
     "batch_translate",
     "timing_adjust",
     "subtitle_restore",
+    "subtitle_delete",
     "provider_search",
     "provider_download",
     "sync_analyze",
@@ -67,6 +68,7 @@ JOB_CATEGORIES: dict[str, str] = {
     "extract": "local_write",
     "timing_adjust": "local_write",
     "subtitle_restore": "local_write",
+    "subtitle_delete": "local_write",
     "sync_apply": "local_write",
     # Auto Sync analysis: reads media, writes only application storage.
     "sync_analyze": "local_processing",
@@ -86,6 +88,7 @@ _RUNNABLE: dict[str, frozenset[str]] = {
     "translate": frozenset({ScanStatus.TRANSLATE}),
     "timing_adjust": frozenset({"READY"}),
     "subtitle_restore": frozenset({"READY"}),
+    "subtitle_delete": frozenset({"READY"}),
     "sync_analyze": frozenset({"ANALYZE"}),
     "sync_apply": frozenset({"READY"}),
     "sync_verify": frozenset({"VERIFY"}),
@@ -544,6 +547,8 @@ class JobStore:
                 title = f"Adjust timing: {body['subtitle']['filename']} ({body['offset_text']})"
             elif kind == "subtitle_restore":
                 title = f"Restore subtitle: {body['subtitle']['filename']}"
+            elif kind == "subtitle_delete":
+                title = f"Delete subtitle: {body['subtitle']['filename']}"
             elif kind == "sync_analyze":
                 runnable_count = body["totals"]["analyze"]
                 title = (
@@ -754,12 +759,13 @@ class JobStore:
             updates.setdefault("finished_at", now)
             updates["control"] = None
             conn.execute("DELETE FROM active_destinations WHERE job_id = ?", (job_id,))
-            # A timing/restore operation that never reached the replacement step left
-            # the subtitle untouched; one stopped while publishing needs a manual check.
+            # A timing/restore/delete operation that never reached the replacement or
+            # removal step left the subtitle untouched; one stopped while publishing
+            # needs a manual check.
             conn.execute(
                 "UPDATE subtitle_operations SET status = CASE WHEN status = 'publishing' "
                 "THEN 'recovery_needed' ELSE 'cancelled' END, updated_at = ?, finished_at = ?, "
-                "message = CASE WHEN status = 'publishing' THEN 'Stopped while replacing the "
+                "message = CASE WHEN status = 'publishing' THEN 'Stopped while changing the "
                 "subtitle; compare the current file with the backup before acting' ELSE "
                 "'Stopped before the subtitle was changed' END WHERE job_id = ? AND status IN "
                 "('pending','backing_up','publishing')",

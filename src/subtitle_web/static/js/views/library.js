@@ -379,7 +379,9 @@ function externalPanel(item) {
           ${s.filename.toLowerCase().endsWith(".srt") ? html`${item.auto_sync ? html`<button type="button" class="btn btn-xs" data-sync-file="${s.filename}"
             title="Align automatically to the video's audio or a reference subtitle (local analysis, review before applying)">${icon("sparkles", { size: 14 })} Auto Sync…</button>` : ""}
           <button type="button" class="btn btn-xs" data-timing-file="${s.filename}"
-            title="Shift every timestamp by a constant offset (read-only preview first)">${icon("clock", { size: 14 })} Adjust timing…</button>` : ""}</div></td>
+            title="Shift every timestamp by a constant offset (read-only preview first)">${icon("clock", { size: 14 })} Adjust timing…</button>
+          <button type="button" class="btn btn-xs btn-danger" data-delete-file="${s.filename}"
+            title="Remove this subtitle file after a verified backup (no video is modified)">${icon("x", { size: 14 })} Delete subtitle…</button>` : ""}</div></td>
       </tr>`)}</tbody></table></div>
     ${item.backups ? html`<p class="small">${icon("archive", { size: 14 })} ${fmtInt(item.backups)} verified backup(s).
       <button type="button" class="link-button link-inline" data-goto-tab="history">Open subtitle history</button></p>` : ""}`;
@@ -452,6 +454,19 @@ export async function planLanguageVerification(library, body, onStarted) {
   } catch (error) {
     toast(error.message, "danger");
   }
+}
+
+export async function planSubtitleDeletion(item, filename, onStarted, button) {
+  const page = pageToken();
+  if (button) button.disabled = true;
+  try {
+    // Read-only: creating the plan removes nothing; the dialog asks for confirmation.
+    const plan = await api.post("/api/plans/delete-subtitle", { item_id: item.id, filename });
+    if (!page.stale()) confirmPlan(plan, { onStarted });
+  } catch (error) {
+    toast(error.message, "danger");
+  }
+  if (button) button.disabled = false;
 }
 
 export async function planExtraction(library, body, onStarted) {
@@ -853,6 +868,7 @@ export async function libraryView(root, params, ctx) {
     on(dialog, "click", "[data-goto-tab]", (_ev, el) => showTab(el.dataset.gotoTab));
     on(dialog, "click", "[data-timing-file]", (_ev, el) => timingDialog(item, el.dataset.timingFile, { onStarted: started }));
     on(dialog, "click", "[data-sync-file]", (_ev, el) => autoSyncDialog(item, el.dataset.syncFile, { onStarted: started }));
+    on(dialog, "click", "[data-delete-file]", (_ev, el) => planSubtitleDeletion(item, el.dataset.deleteFile, started, el));
   };
 
   const reload = debounce(() => {

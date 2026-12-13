@@ -767,7 +767,11 @@ def create_job(body: ConfirmBody, request: Request, response: Response) -> dict[
         review_acknowledged=body.review_acknowledged,
         language_acknowledged=body.language_acknowledged,
         # v1.4.1: never while a speech verification of one of its results runs.
-        guard=svc.speech.apply_guard(plan) if plan["kind"] == "sync_apply" else None,
+        guard=svc.speech.apply_guard(plan)
+        if plan["kind"] == "sync_apply"
+        else svc.subtitles.delete_guard(plan)
+        if plan["kind"] == "subtitle_delete"
+        else None,
     )
     svc.worker.wake()
     if not created.created:
@@ -879,7 +883,9 @@ def _item_view(item: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
             k: track.get(k)
             for k in ("stream_index", "subtitle_stream_index", "codec", "language_tag", "title")
         }
-    view["downloadable"] = item["status"] == js.ITEM_DONE and bool(output)
+    view["downloadable"] = (
+        item["status"] == js.ITEM_DONE and bool(output) and item["output_mode"] != "delete"
+    )
     return view
 
 
@@ -968,7 +974,12 @@ def download_item(job_id: int, item_id: int, request: Request) -> FileResponse:
     svc = services(request)
     _job_or_404(svc, job_id)
     item = svc.store.item(job_id, item_id)
-    if item is None or item["status"] != js.ITEM_DONE or not item["output_path"]:
+    if (
+        item is None
+        or item["status"] != js.ITEM_DONE
+        or not item["output_path"]
+        or item["output_mode"] == "delete"
+    ):
         raise HTTPException(404, "No downloadable output for this item")
     path = Path(item["output_path"])
     allowed = is_within(path, svc.config.outputs_dir) or any(
@@ -1207,6 +1218,11 @@ class RestoreBody(BaseModel):
     backup_id: str = Field(min_length=32, max_length=32, pattern=r"^[0-9a-f]{32}$")
 
 
+class DeleteBody(BaseModel):
+    item_id: int
+    filename: str = Field(min_length=1, max_length=1000)
+
+
 def _attachment(name: str, data: bytes) -> Response:
     ascii_name = name.encode("ascii", "replace").decode().replace('"', "_")
     return Response(
@@ -1248,6 +1264,12 @@ def plan_timing(body: TimingBody, request: Request) -> dict[str, Any]:
 def plan_restore(body: RestoreBody, request: Request) -> dict[str, Any]:
     plan = services(request).subtitles.restore_plan(body.item_id, body.filename, body.backup_id)
     return public_plan(plan)
+
+
+@api.post("/plans/delete-subtitle", status_code=201)
+def plan_delete_subtitle(body: DeleteBody, request: Request) -> dict[str, Any]:
+    """Read-only plan: nothing is backed up, written or removed until it is confirmed."""
+    return public_plan(services(request).subtitles.delete_plan(body.item_id, body.filename))
 
 
 @api.get("/library/items/{item_id}/subtitle-history")

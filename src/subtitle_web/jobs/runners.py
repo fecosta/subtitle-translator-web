@@ -176,7 +176,7 @@ def _finish(
 
 def run_job(deps: RunnerDeps, job: dict[str, Any]) -> None:
     from .provider_jobs import JobInterrupt, run_provider_download, run_provider_search
-    from .subtitle_jobs import run_subtitle_change
+    from .subtitle_jobs import run_subtitle_change, run_subtitle_delete
     from .sync_jobs import run_speech_verification, run_sync_analysis
 
     ctx = JobContext(deps, job)
@@ -189,6 +189,7 @@ def run_job(deps: RunnerDeps, job: dict[str, Any]) -> None:
         "batch_translate": run_translation,
         "timing_adjust": run_subtitle_change,
         "subtitle_restore": run_subtitle_change,
+        "subtitle_delete": run_subtitle_delete,
         "sync_apply": run_subtitle_change,
         "sync_analyze": run_sync_analysis,
         "sync_verify": run_speech_verification,

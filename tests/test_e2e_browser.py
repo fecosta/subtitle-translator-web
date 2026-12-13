@@ -475,3 +475,63 @@ def test_v1_2_shell_themes_settings_and_mobile_navigation(browser, tmp_path: Pat
         assert errors == []
     finally:
         server.stop()
+
+
+def test_delete_subtitle_dialog_backup_and_restore(browser, tmp_path: Path) -> None:
+    """Delete subtitle…: read-only dialog, exact wording, backup, removal and History restore."""
+    config = build_environment(tmp_path, real_video=False)
+    season = tmp_path / "media" / "tv" / "Parks and Recreation" / "Season 05"
+    target = season / "Parks.and.Recreation.S05E01.720p.pt-BR.srt"
+    original = target.read_bytes()
+    server = ServerThread(config, slow_fake(0.0), _free_port()).start()
+    errors: list[str] = []
+    try:
+        page = browser.new_context(viewport={"width": 1280, "height": 900}).new_page()
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        url = server.url
+        _sign_in(page, url)
+        for kind in ("library", "coverage"):
+            page.goto(f"{url}/#/library?lib=tv")
+            page.click(f"[data-scan={kind}]")
+            _open_new_job(page)
+            _job_status(page, "Completed")
+
+        page.goto(f"{url}/#/library?lib=tv&show=Parks%20and%20Recreation&season=5")
+        page.get_by_role("button", name=re.compile("S05E01")).click()
+        page.click("dialog [data-detail-tab=external]")
+        page.click(f"dialog [data-delete-file='{target.name}']")
+        # Opening the confirmation only creates a read-only plan.
+        facts = page.locator("dialog [data-delete-facts]")
+        expect(facts).to_contain_text(target.name)
+        top = page.locator("dialog").last  # the confirmation sits above the item dialog
+        expect(top).to_contain_text("Delete subtitle?")
+        text = page.locator("dialog [data-delete-text]")
+        expect(text).to_contain_text(
+            "The selected subtitle will be removed from your media library."
+        )
+        expect(text).to_contain_text("A verified backup will be created before deletion.")
+        expect(text).to_contain_text("You can restore the subtitle from History.")
+        expect(text).to_contain_text("No video files will be modified.")
+        expect(top).to_contain_text("This is the only available Brazilian Portuguese subtitle.")
+        assert target.read_bytes() == original
+        confirm = page.locator("dialog [data-confirm] button[type=submit]")
+        confirm.focus()
+        page.keyboard.press("Escape")  # dismissing the dialog deletes nothing
+        assert target.exists()
+
+        page.click(f"dialog [data-delete-file='{target.name}']")
+        _confirm(page)
+        assert not target.exists()
+        assert (season / "Parks.and.Recreation.S05E01.720p.en.srt").exists()
+
+        page.goto(f"{url}/#/library?lib=tv&show=Parks%20and%20Recreation&season=5")
+        page.get_by_role("button", name=re.compile("S05E01")).click()
+        page.click("dialog [data-detail-tab=history]")
+        expect(page.locator("dialog").last).to_contain_text("Delete subtitle")
+        expect(page.locator("dialog").last).to_contain_text("Verified backup")
+        page.locator("dialog [data-restore]").first.click()
+        _confirm(page)
+        assert target.read_bytes() == original
+        assert errors == []
+    finally:
+        server.stop()

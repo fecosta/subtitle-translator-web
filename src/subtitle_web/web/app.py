@@ -210,7 +210,11 @@ def create_app(
                     "Marked %d abandoned job(s) as interrupted: %s", len(recovered), recovered
                 )
             from ..jobs.provider_jobs import purge_stale_links
+            from ..jobs.subtitle_jobs import reconcile_deletions
 
+            reconciled = reconcile_deletions(services)
+            if reconciled:
+                log.warning("Reconciled %d interrupted subtitle deletion(s)", reconciled)
             purged = purge_stale_links(services.db)
             if purged:
                 log.info("Cleared %d expired or used download link(s)", purged)
