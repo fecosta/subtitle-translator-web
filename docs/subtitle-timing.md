@@ -155,3 +155,5 @@ provided by [Auto Sync](auto-sync.md).
 Not supported by either: speech recognition, piecewise (per-scene)
 alignment, non-standard drift, text editing, merging or splitting entries,
 other subtitle formats, and any change to the videos or embedded tracks.
+
+Deletion also uses the verified-backup transaction described here; backups are not limited to timing operations. See [effective coverage](effective-coverage.md) for language verification and deletion policy.

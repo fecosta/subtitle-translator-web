@@ -60,6 +60,8 @@ The release record, with validation, backup and rollback references, is in
   row actions menu, a batch toolbar that always names its scope, and a tabbed
   media details dialog (Overview, External subtitles, Embedded tracks, Find
   subtitles, History).
+- **Language verification** — verify declared versus detected subtitle language offline, for one file, a selection or a season; conservative results are cached by whole-file identity and never trigger automatic scans.
+- **Safe subtitle deletion** — remove one external SRT through a confirmed, backup-first plan; History and Restore keep the verified backup.
 - **Timing adjustment (v1.1)** — shift an external SRT by a constant offset
   with a read-only preview and boundary rules. Confirmed replacements make a
   verified backup in application storage first, and earlier versions can be

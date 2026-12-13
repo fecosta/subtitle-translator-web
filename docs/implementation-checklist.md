@@ -677,3 +677,9 @@ phone layout for the library table.
 - Tailscale <tailscale-ip>, MagicDNS `<host>.<tailnet>.ts.net`. No Tailscale Serve config.
 - NAS: CIFS `//<nas-ip>/<share>` on `/mnt/nas/data` (systemd automount, soft, uid/gid 1000).
 - Port 8095 free. firewalld zone FedoraWorkstation allows 1025-65535/tcp on LAN interfaces.
+
+## Unreleased: subtitle language verification and safe deletion (post-v1.4.1)
+
+Implementation commits: `e914827` (U1), `81ac892` (U2), and review remediation `d8fc3a9` (base `f7f89d0`). Validation: ruff clean; full pytest **622 passed + 1 known preexisting Auto Sync failure**, versus baseline **501 passed / 1 failed / 4 skipped** on `f7f89d0` (121 new tests and baseline marker configuration account for the difference); e2e **21 passed with Chromium**; Docker build OK and offline `py3langid` import in the x86_64 image; `docker compose config` OK with a copied `.env.example`. ARM64 execution, real CIFS, real provider/FFmpeg extraction, rollback against the previous image, and production acceptance were not verified.
+
+Independent review: U1+U2 received `CHANGES_REQUIRED` with findings R1-1..R1-3 from `gpt-5.6-sol-review` via review-openai; remediated in `d8fc3a9`, focused re-review passed. No production acceptance or deployment is recorded. No version bump was applied; **v1.5.0** is suggested.
