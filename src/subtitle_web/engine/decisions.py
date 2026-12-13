@@ -105,7 +105,17 @@ def translation_decision(
     *,
     target_lang: str,
     include_variants: bool = False,
+    verifications: Any | None = None,
 ) -> TranslationDecision:
+    """The CLI translation decision for one item.
+
+    Without ``verifications`` this is the raw CLI classification. With a
+    ``VerificationStore`` (web effective layer), English files whose stored
+    language verification is current and a confident ``mismatch`` are dropped
+    before the CLI ambiguity/selection rules run, so a valid alternative can be
+    chosen; if no English candidate remains the raw CLI result stands. Stale,
+    inconclusive and unchecked records never exclude a file.
+    """
     ambiguous = state.ambiguous.get(stem) or []
     if ambiguous:
         # Web addition: never translate when coverage cannot attribute the
@@ -118,7 +128,11 @@ def translation_decision(
         (parse_subtitle_name(inv.path) for inv in state.associated.get(stem, [])),
         key=lambda name: name.path.name,
     )
-    english, portuguese, _variants = _classify_group(names, include_variants)
+    usable = [name for name in names if not _english_mismatch(name, verifications)]
+    english, portuguese, _variants = _classify_group(usable, include_variants)
+    if not english and len(usable) != len(names):
+        # Nothing valid is left: keep the CLI decision (the mismatch is reported by coverage).
+        english, portuguese, _variants = _classify_group(names, include_variants)
 
     if portuguese:
         pt = portuguese[0]
@@ -148,6 +162,14 @@ def translation_decision(
     return TranslationDecision(
         ScanStatus.TRANSLATE, "English found, Portuguese missing", source.path, output
     )
+
+
+def _english_mismatch(sub: Any, verifications: Any | None) -> bool:
+    """A file named as plain English whose current stored verification is a mismatch."""
+    if verifications is None or not sub.is_source_language or sub.has_specialized_variant:
+        return False
+    found = verifications.lookup_path(sub.path, sub.language_tag)
+    return bool(found) and not found.get("stale") and found["status"] == "mismatch"
 
 
 _CLI_PORTUGUESE_REASONS = frozenset(
@@ -214,7 +236,8 @@ def item_coverage(
 ) -> dict[str, Any]:
     """Effective PT-BR coverage of one item from a fresh directory read and probes."""
     videos = sorted(state.videos.get(stem, []))
-    cli = translation_decision(state, stem, target_lang=PT_BR)
+    raw = translation_decision(state, stem, target_lang=PT_BR)
+    cli = translation_decision(state, stem, target_lang=PT_BR, verifications=verifications)
     return evaluate_item(
         videos=[video.name for video in videos],
         external=external_dicts(state, stem, verifications),
@@ -222,6 +245,7 @@ def item_coverage(
         probes=probes.states,
         cli_status=cli.status,
         cli_reason=cli.reason,
+        raw_cli=(raw.status, raw.reason),
     )
 
 

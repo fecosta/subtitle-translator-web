@@ -423,6 +423,7 @@ def evaluate_item(
     probes: dict[str, dict[str, Any]],
     cli_status: str,
     cli_reason: str,
+    raw_cli: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Effective PT-BR coverage of one media item.
 
@@ -430,14 +431,15 @@ def evaluate_item(
     ``subtitle_to_dict`` dicts. ``tracks``: embedded tracks as dicts (with
     ``video_file``). ``probes``: per video ``{"state": ok|error|not_probed,
     "error": str|None}``. ``cli_status``/``cli_reason``: the CLI translation
-    decision for the item (external subtitles only).
+    decision for the item (external subtitles only); ``raw_cli`` is the same
+    decision before verified-mismatch candidates were removed (reported as-is).
 
     Returns a JSON-serializable dict; ``blocker`` is set whenever automatic
     paid PT-BR translation must not be authorized.
     """
     # Verified content language (engine.language): a confident mismatch removes
     # the file from the language it claims. Everything else keeps the metadata rules.
-    raw_cli_status = cli_status
+    raw_cli_status, raw_cli_reason = raw_cli or (cli_status, cli_reason)
     mismatched = [s for s in external if _verification_status(s) == "mismatch" and _claimed_role(s)]
     external = [s for s in external if s not in mismatched]
     ext_std_br = [
@@ -610,7 +612,11 @@ def evaluate_item(
         )
     # The CLI picked its English source from the file name; when every English
     # file's text is not English there is no source left, whatever the name says.
-    if cli_status == "TRANSLATE" and any(_claimed_role(s) == "en" for s in mismatched):
+    if (
+        cli_status == "TRANSLATE"
+        and not ext_en
+        and any(_claimed_role(s) == "en" for s in mismatched)
+    ):
         cli_status = "SKIP"
     mismatch_notes = [_mismatch_note(s) for s in mismatched]
     notes += mismatch_notes
@@ -740,7 +746,7 @@ def evaluate_item(
         "evidence": evidence,
         "evidence_keys": keys,
         "notes": notes,
-        "cli_translate": {"status": raw_cli_status, "reason": cli_reason},
+        "cli_translate": {"status": raw_cli_status, "reason": raw_cli_reason},
         "language_mismatches": [_mismatch_view(s) for s in mismatched],
         "content_unverified": unverified,
     }

@@ -399,7 +399,9 @@ class Inventory:
         category = state.category(stem)
         coverage = item_coverage(state, stem, probes, self.verifications)
         tdecision = policy_decision(
-            translation_decision(state, stem, target_lang=DEFAULT_TARGET_LANG),
+            translation_decision(
+                state, stem, target_lang=DEFAULT_TARGET_LANG, verifications=self.verifications
+            ),
             coverage,
             target_lang=DEFAULT_TARGET_LANG,
         )

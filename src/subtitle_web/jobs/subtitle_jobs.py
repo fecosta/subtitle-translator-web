@@ -98,6 +98,9 @@ def run_subtitle_change(ctx: Any) -> None:
             item["id"], status=js.ITEM_DONE, reason=outcome, finished_at=time.time()
         )
         ctx.log("info", f"{item['label']}: {outcome}")
+        if kind == "subtitle_restore":
+            # The restored bytes are not the ones whose language was verified.
+            deps.inventory.verifications.forget(params["library"], params["subtitle_rel"])
         if item["library_key"] and item["item_key"]:
             deps.inventory.refresh_item(item["library_key"], item["item_key"])
     ctx.progress(force=True, processed_items=ctx.job["total_items"], current_item=None)

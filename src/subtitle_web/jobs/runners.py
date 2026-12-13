@@ -819,7 +819,11 @@ def run_translation(ctx: JobContext) -> None:
                 continue
             stem = item["item_key"].rpartition("/")[2]
             decision = translation_decision(
-                state, stem, target_lang=settings.target_lang, include_variants=include_variants
+                state,
+                stem,
+                target_lang=settings.target_lang,
+                include_variants=include_variants,
+                verifications=deps.inventory.verifications,
             )
             if (
                 decision.status != ScanStatus.TRANSLATE
@@ -856,11 +860,7 @@ def run_translation(ctx: JobContext) -> None:
 
         # The language of the bytes about to be sent is verified again here: a plan
         # made earlier, or a source replaced since, cannot bypass the check.
-        language_refusal = (
-            _language_refusal(ctx, item, source, settings.source_lang)
-            if item["source_kind"] == "library"
-            else None
-        )
+        language_refusal = _language_refusal(ctx, item, source, settings.source_lang)
         if language_refusal is not None:
             finish_item(js.ITEM_SKIPPED, f"{js.LANGUAGE_SKIP}: {language_refusal}")
             ctx.log("warning", f"Not translated (no OpenAI request): {label}: {language_refusal}")

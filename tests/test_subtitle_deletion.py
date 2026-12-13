@@ -714,6 +714,28 @@ def test_verification_is_not_reused_after_delete_and_restore(
     assert (restored["verification"] or {"status": "not_checked"})["status"] == "not_checked"
 
 
+def test_restore_over_an_existing_subtitle_forgets_its_verification(
+    media: Path, api: Api, folder: Path
+) -> None:
+    from subtitle_web.db import Database
+
+    detail = start(api)
+    original = (folder / NAME).read_bytes()
+    plan = api.post(
+        "/api/plans/timing", json={"item_id": detail["id"], "filename": NAME, "offset_ms": 1500}
+    ).json()
+    assert run(api, plan)["status"] == "completed"
+    (backup,) = history(api, detail)["backups"]
+    verify_all(api, listed(api))
+    assert listed(api)["external"][0]["verification"]["status"] == "mismatch"
+    plan = api.post("/api/plans/restore", json=restore_body(detail, backup)).json()
+    assert plan["executable"], plan  # overwrites the current (adjusted) file
+    assert run(api, plan)["status"] == "completed"
+    assert (folder / NAME).read_bytes() == original
+    with Database(api.services.config.db_path).connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM subtitle_verifications").fetchone()[0] == 0
+
+
 # ------------------------------------------------------------------ coverage
 
 

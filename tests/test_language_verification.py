@@ -474,6 +474,125 @@ def test_batch_never_silently_overrides_a_mismatch(
     assert not (bad / "Bad.pt-BR.srt").exists()
 
 
+# ------------------------------------------------------------------ uploads
+
+
+def upload(api: Api, texts: list[str], name: str = "Up.en.srt") -> dict:
+    response = api.client.post(
+        "/api/uploads",
+        files={"file": (name, srt_text(texts).encode(), "text/plain")},
+        headers=api._headers(None),
+    )
+    assert response.status_code == 201, response.text
+    return {"source_type": "upload", "upload_id": response.json()["upload_id"]}
+
+
+def plan_upload(api: Api, source: dict) -> dict:
+    return plan_single(api, source, destination="download_only")
+
+
+def test_upload_confident_mismatch_is_blocked_at_plan_time(
+    media: Path, api: Api, fake_openai: FakeOpenAI
+) -> None:
+    plan = plan_upload(api, upload(api, PL))  # declared English, actually Polish
+    assert not plan["executable"] and plan["language_review"] is None
+    assert any("Language mismatch" in b for b in plan["blockers"])
+    assert plan["entries"][0]["language"]["status"] == "mismatch"
+    assert api.confirm(plan).status_code >= 400 and fake_openai.calls == []
+    with Database(api.services.config.db_path).connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM subtitle_verifications").fetchone()[0] == 0
+
+
+def test_upload_inconclusive_needs_acknowledgement(
+    media: Path, api: Api, fake_openai: FakeOpenAI
+) -> None:
+    plan = plan_upload(api, upload(api, ["Hello.", "Goodbye."]))
+    assert plan["executable"] and plan["language_review"]["count"] == 1
+    refused = api.confirm(plan, language_acknowledged=False)
+    assert refused.status_code == 409 and fake_openai.calls == []
+    job_id = api.confirm(plan, language_acknowledged=True).json()["job"]["id"]
+    api.run_jobs()
+    assert job(api, job_id)["status"] == "completed" and fake_openai.calls
+
+
+def test_upload_match_proceeds_and_is_not_cached(
+    media: Path, api: Api, fake_openai: FakeOpenAI
+) -> None:
+    plan = plan_upload(api, upload(api, EN))
+    assert plan["executable"] and plan["language_review"] is None
+    language = plan["entries"][0]["language"]
+    assert language["status"] == "match" and len(language["sha256"]) == 64
+    job_id = start(api, plan)
+    api.run_jobs()
+    assert job(api, job_id)["status"] == "completed" and fake_openai.calls
+    with Database(api.services.config.db_path).connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM subtitle_verifications").fetchone()[0] == 0
+
+
+def test_upload_changed_after_planning_is_refused_at_run(
+    media: Path, api: Api, fake_openai: FakeOpenAI
+) -> None:
+    source = upload(api, EN)
+    plan = plan_upload(api, source)
+    job_id = start(api, plan)
+    with Database(api.services.config.db_path).connect() as conn:
+        stored = conn.execute(
+            "SELECT stored_path FROM uploads WHERE id = ?", (source["upload_id"],)
+        ).fetchone()[0]
+    Path(stored).write_text(srt_text(PL), encoding="utf-8")  # swapped for Polish after approval
+    api.run_jobs()
+    (item,) = job(api, job_id)["items"]
+    assert item["status"] == "skipped" and fake_openai.calls == []
+    assert "changed since the plan" in item["reason"]
+
+
+# ----------------------------------- verified mismatch among English candidates
+
+
+def test_valid_english_alternative_is_selected_over_a_mismatched_one(media: Path, api: Api) -> None:
+    folder = movie(media)
+    put(folder / "Film.en.srt", PL)  # labelled English, actually Polish
+    put(folder / "Film.eng.srt", EN)
+    scanned(api)
+    assert listed(api)["translate_status"] == "AMBIGUOUS"  # nothing verified yet: CLI parity
+    verify(api, listed(api))
+    detail = listed(api)
+    assert detail["translate_status"] == "TRANSLATE", detail
+    assert detail["coverage"]["cli_translate"]["status"] == "AMBIGUOUS"  # raw CLI result kept
+    plan = plan_batch(api)
+    (entry,) = plan["entries"]
+    assert entry["status"] == "TRANSLATE" and entry["source_rel"].endswith("Film.eng.srt")
+
+
+def test_single_mismatched_english_without_alternative_keeps_the_review_state(
+    media: Path, api: Api
+) -> None:
+    folder = movie(media)
+    put(folder / "Film.en.srt", PL)
+    scanned(api)
+    verify(api, listed(api))
+    detail = listed(api)
+    assert detail["translate_status"] == "SKIP"
+    assert detail["coverage_status"] == Effective.LANGUAGE_MISMATCH
+
+
+def test_stale_inconclusive_and_unchecked_records_exclude_nothing(media: Path, api: Api) -> None:
+    folder = movie(media)
+    bad = put(folder / "Film.en.srt", PL)
+    put(folder / "Film.eng.srt", ["Hello.", "Goodbye."])  # inconclusive
+    put(folder / "Film.en.sdh.srt", EN)  # specialized: never a candidate or excluded
+    scanned(api)
+    assert listed(api)["translate_status"] == "AMBIGUOUS"  # not_checked
+    verify(api, listed(api))
+    # Only the current mismatch is excluded; the inconclusive file stays a candidate.
+    assert listed(api)["translate_status"] == "TRANSLATE"
+    # The mismatch excludes nothing once it is stale.
+    bad.write_text(srt_text(EN), encoding="utf-8")
+    api.scan("library", ["movies"])
+    assert external(listed(api), "Film.en.srt")["verification"]["stale"]
+    assert listed(api)["translate_status"] == "AMBIGUOUS"
+
+
 # ------------------------------------------------------ provider downloads
 
 

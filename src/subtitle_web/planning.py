@@ -423,8 +423,9 @@ class Planner:
 
         if entry["status"] == ScanStatus.TRANSLATE:
             self._dry_run_entry(entry, src, settings)
-        if entry["status"] == ScanStatus.TRANSLATE and entry["source_kind"] == "library":
-            # ponytail: uploads have no declared language; only library files are checked.
+        if entry["status"] == ScanStatus.TRANSLATE:
+            # Library files and uploads alike: the bytes to be sent are verified against
+            # the declared source language (uploads are never written to the cache table).
             self._check_source_language(entry, src, settings.source_lang)
             sha = (entry.get("language") or {}).get("sha256")
             if sha and entry.get("source_sha256") and sha != entry["source_sha256"]:
@@ -594,7 +595,11 @@ class Planner:
                     entries.append(entry)
                     continue
                 cli = translation_decision(
-                    state, stem, target_lang=settings.target_lang, include_variants=include_variants
+                    state,
+                    stem,
+                    target_lang=settings.target_lang,
+                    include_variants=include_variants,
+                    verifications=self.inventory.verifications,
                 )
                 # Effective coverage (external + embedded), probing at most
                 # PLAN_PROBE_LIMIT videos that have no valid cached probe.
