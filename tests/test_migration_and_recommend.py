@@ -18,7 +18,13 @@ from subtitle_web.recommend import recommend
 
 REPO = Path(__file__).resolve().parents[1]
 BASELINE = "298e7801"  # v1.0 with effective coverage (PR #3)
-NEW_TABLES = {"subtitle_operations", "subtitle_backups", "provider_searches", "provider_downloads"}
+NEW_TABLES = {
+    "subtitle_operations",
+    "subtitle_backups",
+    "provider_searches",
+    "provider_downloads",
+    "subtitle_verifications",
+}
 
 
 def _baseline_db_module(tmp_path: Path) -> Any:

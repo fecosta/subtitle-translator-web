@@ -139,7 +139,13 @@ class Api:
         self.run_jobs()
         return self.get(f"/api/jobs/{response.json()['job_id']}").json()
 
-    def confirm(self, plan: dict, key: str | None = None) -> Any:
+    def confirm(
+        self, plan: dict, key: str | None = None, language_acknowledged: bool | None = None
+    ) -> Any:
+        # Tiny fixture subtitles are language-inconclusive; by default the helper acknowledges
+        # that warning like a user would. Tests of the guard pass language_acknowledged=False.
+        if language_acknowledged is None:
+            language_acknowledged = bool(plan.get("language_review"))
         import uuid
 
         return self.post(
@@ -148,6 +154,7 @@ class Api:
                 "plan_id": plan["id"],
                 "plan_hash": plan["plan_hash"],
                 "confirm": True,
+                "language_acknowledged": language_acknowledged,
                 "idempotency_key": key or uuid.uuid4().hex,
             },
         )

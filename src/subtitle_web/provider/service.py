@@ -23,6 +23,7 @@ from subtranslate.srt import load_subtitles
 from ..config import AppConfig
 from ..db import Database
 from ..engine.coverage import Effective
+from ..engine.language import MISMATCH, declared_family, detect_language, language_name
 from ..engine.timing import decode_for_parsing
 from ..paths import PathRejected, safe_join
 from ..sanitize import safe_message
@@ -50,8 +51,16 @@ def language_label(language: str) -> str:
     return {"pt-BR": "PT-BR", "en": "English"}.get(language, language)
 
 
-def validate_download(data: bytes, *, max_bytes: int, tmp_dir: Path) -> tuple[bytes, int]:
-    """Untrusted provider content → UTF-8 SRT bytes and entry count, or ``DownloadInvalid``."""
+def validate_download(
+    data: bytes, *, max_bytes: int, tmp_dir: Path, expected_language: str | None = None
+) -> tuple[bytes, int]:
+    """Untrusted provider content → UTF-8 SRT bytes and entry count, or ``DownloadInvalid``.
+
+    With ``expected_language`` the text must not be confidently in another
+    language (``engine.language``). An inconclusive result (short, mixed or
+    unrecognized text) keeps the existing semantics: a structurally valid file
+    the user confirmed is accepted.
+    """
     if not data:
         raise DownloadInvalid("The download was empty")
     if len(data) > max_bytes:
@@ -102,6 +111,13 @@ def validate_download(data: bytes, *, max_bytes: int, tmp_dir: Path) -> tuple[by
         raise DownloadInvalid(f"The subtitle could not be loaded: {exc}") from None
     finally:
         Path(name).unlink(missing_ok=True)
+    if expected_language:
+        verdict = detect_language(normalized, expected_language)
+        if verdict.status == MISMATCH:
+            raise DownloadInvalid(
+                f"The text is {language_name(verdict.detected)}, not "
+                f"{language_name(declared_family(expected_language))}; it was not saved"
+            )
     return normalized, len(entries)
 
 

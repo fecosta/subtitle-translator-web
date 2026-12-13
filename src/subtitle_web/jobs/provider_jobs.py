@@ -387,7 +387,9 @@ def run_provider_download(ctx: Any) -> None:
         # ---- fetch, validate, publish (no allowance involved from here on)
         try:
             raw = client.fetch(link, max_bytes=max_bytes)
-            data, entries = validate_download(raw, max_bytes=max_bytes, tmp_dir=deps.config.tmp_dir)
+            data, entries = validate_download(
+                raw, max_bytes=max_bytes, tmp_dir=deps.config.tmp_dir, expected_language=language
+            )
         except ProviderError as exc:
             if exc.kind == "not_found":
                 _update(deps, row_id, status="expired", link=None, message=str(exc))

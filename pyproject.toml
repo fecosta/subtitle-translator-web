@@ -13,6 +13,7 @@ dependencies = [
     "uvicorn>=0.32,<1.0",
     "python-multipart>=0.0.18",
     "ffsubsync==0.5.1",
+    "py3langid==0.4.0",
 ]
 
 [project.optional-dependencies]

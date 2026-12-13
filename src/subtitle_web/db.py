@@ -393,6 +393,28 @@ CREATE TABLE IF NOT EXISTS speech_verifications (
 CREATE INDEX IF NOT EXISTS speech_verifications_analysis ON speech_verifications(analysis_id, id);
 CREATE INDEX IF NOT EXISTS speech_verifications_candidate
     ON speech_verifications(candidate_key, status, result);
+
+-- v1.5 subtitle content language verification (engine.language). One current
+-- result per external subtitle, trusted only while size, mtime and the
+-- detector/policy version still match. No subtitle text is stored.
+CREATE TABLE IF NOT EXISTS subtitle_verifications (
+    id INTEGER PRIMARY KEY,
+    library_key TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    subtitle_rel TEXT NOT NULL,
+    declared TEXT,
+    detected TEXT,
+    status TEXT NOT NULL,
+    confidence REAL,
+    reason TEXT,
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    detector_version TEXT NOT NULL,
+    verified_at REAL NOT NULL,
+    UNIQUE(library_key, subtitle_rel)
+);
 """
 
 

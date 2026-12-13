@@ -254,10 +254,46 @@ Effective coverage is unchanged in v1.1; the new features read it:
 
 ## Limits
 
-- Decisions use metadata only: tags, titles, dispositions and codecs. Subtitle
-  text is never read to guess its language.
+- Decisions use metadata (tags, titles, dispositions, codecs). Subtitle text is
+  read only by the explicit **Verify subtitle languages** action and by the
+  guards described below; scans and listings never read subtitles.
 - Image-based PT-BR counts as coverage for playback but cannot be converted to
   SRT (no OCR).
 - Library batches still use the CLI pair (English → PT-BR). Coverage checks
   apply to every PT-BR target spelling (`pt-BR`, `pt_BR`, `pob`, `ptbr`,
   `por-BR`, `porbr`).
+
+## Subtitle content language verification
+
+An external subtitle can be labelled in one language and contain another.
+"Verify subtitle languages" (one subtitle, a selection, or a season) detects
+the language of the text, offline, with `py3langid` (BSD-3-Clause, bundled
+model, no network). It makes no library writes, no OpenAI or provider request.
+
+- **States**: `not_checked`, `match`, `mismatch`, `inconclusive`. An error is
+  never a mismatch. Portuguese is one family: pt-BR/pt-PT both detect as `pt`,
+  so a `match` never proves the Brazilian variant.
+- **Sampling** (`engine/language.py`): dialogue only (no timestamps, numbers,
+  markup, music, `[sounds]`, speaker labels; repeated cues once), at most 6
+  evenly spaced samples of 600 characters, files up to 10 MiB. A sample votes
+  only at probability >= 0.90 with a margin >= 0.50; one language must hold
+  >= 85 % of the sampled letters in >= 2 samples. Too little dialogue, mixed,
+  low-confidence or unsupported languages are `inconclusive`.
+- **Identity**: a result is keyed by library, relative path, the SHA-256 of the
+  whole file and the detector/policy version. Size and mtime are only the cheap
+  check used when listing or scanning (no file is read): if they differ the
+  result is shown as `not_checked` (stale). A sampled hash would not prove
+  identity, so before critical operations the whole file is hashed again.
+- **Coverage** (`RULES_VERSION` 3): a `mismatch` removes that file from the
+  language it claims. With no valid alternative the item becomes
+  `LANGUAGE_MISMATCH` (review; nothing is replaced automatically); with an
+  embedded or another external alternative coverage is kept and the mismatch is
+  still listed. `match`, `not_checked` and `inconclusive` keep the metadata
+  behavior (the last two are flagged "content unverified"). Embedded tracks are
+  never content-verified. Forced/SDH/commentary rules are unchanged.
+- **Guards**: a paid translation hashes and checks the bytes it will send, at
+  planning and again at execution (a changed source is refused). A mismatch
+  blocks; `inconclusive` needs an explicit language acknowledgement. Provider
+  downloads and embedded extraction reject a confident mismatch before
+  publishing (the destination is untouched); an inconclusive but structurally
+  valid download keeps the existing confirmed-download semantics.

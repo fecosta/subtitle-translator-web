@@ -571,6 +571,11 @@ class BatchTranslationBody(SelectionBody):
     budget_usd: float | None = Field(default=None, gt=0, le=10_000)
 
 
+class VerifyLanguageBody(SelectionBody):
+    # One subtitle of the (single) selected item; omitted: every labelled subtitle in scope.
+    filename: str | None = Field(default=None, max_length=1000)
+
+
 class ExtractionBody(SelectionBody):
     track_overrides: dict[str, dict[str, int]] | None = None
     language: Literal["en", "pt-BR"] = "en"
@@ -698,6 +703,16 @@ def plan_extraction(body: ExtractionBody, request: Request) -> dict[str, Any]:
     return public_plan(plan)
 
 
+@api.post("/plans/language-verification", status_code=201)
+def plan_language_verification(body: VerifyLanguageBody, request: Request) -> dict[str, Any]:
+    svc = services(request)
+    ids, scope = _selection(svc, body)
+    plan = svc.planner.language_verification(
+        library=body.library, item_ids=ids, filename=body.filename, scope=scope
+    )
+    return public_plan(plan)
+
+
 @api.get("/plans/{plan_id}")
 def get_plan(plan_id: int, request: Request) -> dict[str, Any]:
     plan = services(request).planner.get(plan_id)
@@ -722,6 +737,8 @@ class ConfirmBody(BaseModel):
     # Required (in addition to ``confirm``) for an Auto Sync result whose
     # localized synchronization could not be verified (individual review).
     review_acknowledged: StrictBool = False
+    # Required for a translation plan whose source language could not be confirmed.
+    language_acknowledged: StrictBool = False
 
 
 @api.post("/jobs", status_code=201)
@@ -748,6 +765,7 @@ def create_job(body: ConfirmBody, request: Request, response: Response) -> dict[
         openai_configured=svc.config.openai_configured,
         override_confirmed=body.override_confirmed,
         review_acknowledged=body.review_acknowledged,
+        language_acknowledged=body.language_acknowledged,
         # v1.4.1: never while a speech verification of one of its results runs.
         guard=svc.speech.apply_guard(plan) if plan["kind"] == "sync_apply" else None,
     )

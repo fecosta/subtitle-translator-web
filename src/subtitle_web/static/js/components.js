@@ -27,6 +27,7 @@ export const COVERAGE = {
   NEEDS_TRANSLATION: { label: "Needs translation", tone: "info", hint: "English source available and no Portuguese subtitle" },
   NEEDS_EXTRACTION: { label: "Extract English", tone: "violet", hint: "Only embedded English: extract it before translating" },
   NO_SOURCE: { label: "No source", tone: "muted", hint: "No Portuguese subtitle and no usable English source" },
+  LANGUAGE_MISMATCH: { label: "Language mismatch", tone: "danger", hint: "A subtitle's text is not in the language its name claims: review it" },
   PROBE_FAILED: { label: "Probe failed", tone: "orange", hint: "Embedded subtitles could not be inspected" },
   NOT_INSPECTED: { label: "Not inspected", tone: "muted", hint: "Embedded subtitles not inspected yet (run Discover embedded)" },
 };
@@ -71,6 +72,7 @@ export const JOB_TYPE = {
   sync_analyze: "Auto Sync analysis",
   sync_apply: "Auto Sync apply",
   sync_verify: "Advanced speech verification",
+  verify_language: "Language verification",
 };
 
 // What a job can affect (from the server's job category).
@@ -660,6 +662,12 @@ function specialPlanBody(plan) {
       <p class="small">Restore <code>${plan.subtitle.filename}</code> to the version saved ${fmtDate(plan.backup.created_at)}
         (${plan.backup.reason}).</p>`;
   }
+  if (plan.kind === "verify_language") {
+    return html`<div class="stat-row">
+        <div class="stat stat-accent"><span>To verify</span><strong data-stat="verify">${fmtInt(t.verify)}</strong></div>
+        <div class="stat"><span>Skipped (no declared language)</span><strong>${fmtInt(t.skipped)}</strong></div>
+        <div class="stat"><span>Cost</span><strong>Local only</strong><small>no OpenAI · no allowance</small></div></div>`;
+  }
   if (plan.kind === "sync_analyze") {
     return html`<div class="stat-row">
         ${plan.batch ? html`<div class="stat"><span>Items in scope</span><strong>${fmtInt(t.items)}</strong></div>` : ""}
@@ -716,6 +724,9 @@ function specialEntries(plan) {
   }
   if (plan.kind === "provider_search") {
     return simpleEntries(plan, (e) => e.reason);
+  }
+  if (plan.kind === "verify_language") {
+    return simpleEntries(plan, (e) => html`Declared <code>${e.declared}</code>`, { cards: true });
   }
   if (plan.kind === "sync_analyze") {
     return simpleEntries(plan, (e) => html`${e.reason}${e.reference_label ? html`<div class="muted">Reference: ${e.reference_label}</div>` : ""}`,
@@ -780,6 +791,15 @@ export function timingPreviewTable(timing) {
       <td class="small wrap">${e.text}</td></tr>`)}</tbody></table></div>`;
 }
 
+/** Warning for translation sources whose language could not be confirmed (text + icon, not color alone). */
+export function languageReview(plan) {
+  const review = plan.language_review;
+  if (!review) return "";
+  return html`<div class="callout callout-warning" data-language-review>${icon("alert")}<div>
+    <strong>Language not confirmed for ${fmtInt(review.count)} subtitle(s).</strong> ${review.statement}
+    <ul class="small">${review.files.map((f) => html`<li>${f.label}: ${f.reason}${f.detected ? ` (detected ${f.detected})` : ""}</li>`)}</ul></div></div>`;
+}
+
 function legacyPlanSummary(plan) {
   const t = plan.totals;
   const blockers = plan.blockers || [];
@@ -816,6 +836,7 @@ function legacyPlanSummary(plan) {
     ${coverageDetails(plan)}
     ${blockers.map((b) => callout("danger", b))}
     ${warnings.map((w) => callout("warning", w))}
+    ${languageReview(plan)}
     ${notes.map((n) => callout("info", n))}
     ${planEntriesTable(plan)}
     ${planFooterNote(plan)}`;
@@ -827,7 +848,10 @@ const VARIANT_TEXT = { sdh: "SDH", forced: "forced", commentary: "commentary" };
 export function evidenceText(ev) {
   const language = ev.language || "conflicting language metadata";
   const variant = VARIANT_TEXT[ev.variant] ? `, ${VARIANT_TEXT[ev.variant]}` : "";
-  if (ev.kind === "external") return `External file ${ev.file}: ${language}${variant}`;
+  if (ev.kind === "external") {
+    const content = { mismatch: " — text language does not match", match: " — language verified" }[ev.content] || "";
+    return `External file ${ev.file}: ${language}${variant}${content}`;
+  }
   if (ev.kind === "embedded") {
     const title = ev.title ? ` “${ev.title}”` : "";
     const tag = ev.raw_language_tag ? `tag ${ev.raw_language_tag}, ` : "";
@@ -872,6 +896,7 @@ const PLAN_TITLE = {
   provider_download: "OpenSubtitles download plan",
   sync_analyze: "Auto Sync analysis plan",
   sync_apply: "Auto Sync apply plan",
+  verify_language: "Language verification plan",
 };
 
 // What a confirmed plan can affect: shown next to the title so cost is never a surprise.
@@ -885,6 +910,7 @@ const PLAN_COST = {
   provider_download: ["Uses OpenSubtitles allowance", "violet"],
   sync_analyze: ["Local processing · no files changed", "teal"],
   sync_apply: ["Local files · backup first", "info"],
+  verify_language: ["Read-only · no cost", "teal"],
 };
 
 function acknowledgment(plan) {
@@ -899,6 +925,11 @@ function acknowledgment(plan) {
     return html`<label class="check"><input type="checkbox" name="ack" required>
       <span>Replace the current <code>${plan.subtitle.filename}</code> with the backup from ${fmtDate(plan.backup.created_at)}.
       The current version is backed up and verified first.</span></label>`;
+  }
+  if (plan.kind === "verify_language") {
+    return html`<label class="check"><input type="checkbox" name="ack" required>
+      <span>Read ${fmtInt(t.verify)} subtitle(s) and detect their language. Nothing in the library changes; no OpenAI
+      requests, no OpenSubtitles allowance, no translation, download, deletion or extraction.</span></label>`;
   }
   if (plan.kind === "sync_analyze") {
     return html`<label class="check"><input type="checkbox" name="ack" required>
@@ -953,6 +984,9 @@ export function confirmPlan(plan, { onStarted } = {}) {
           <span><strong>Retranslate anyway.</strong> I understand that this item already has
           target-language subtitles (${override.reason}) and that this paid translation is normally
           unnecessary. If those subtitles change before the job runs, it will not translate.</span></label>` : ""}
+        ${plan.language_review ? html`<label class="check override-ack"><input type="checkbox" name="language_ack" required>
+          <span><strong>Language not confirmed.</strong> I reviewed the warning above and still want to send
+          ${plan.language_review.count === 1 ? "this subtitle" : "these subtitles"} to a paid translation.</span></label>` : ""}
         ${special || (paid ? html`<label class="check">
           <input type="checkbox" name="ack" required>
           <span>I authorize OpenAI API calls for this plan. Estimated cost <strong>${fmtUSD(cost)}</strong>
@@ -978,6 +1012,7 @@ export function confirmPlan(plan, { onStarted } = {}) {
           plan_id: plan.id, plan_hash: plan.plan_hash, confirm: true, idempotency_key: idempotencyKey,
           override_confirmed: Boolean(override && form.elements.override_ack?.checked),
           review_acknowledged: Boolean(plan.review && form.elements.review_ack?.checked),
+          language_acknowledged: Boolean(plan.language_review && form.elements.language_ack?.checked),
         });
         modal.close();
         toast(result.created ? `Job #${result.job.id} started` : `Job #${result.job.id} was already started`, "success");

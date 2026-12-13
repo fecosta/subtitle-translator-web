@@ -33,12 +33,14 @@ from .engine.decisions import (
     policy_decision,
     translation_decision,
 )
+from .engine.language import INCONCLUSIVE, MISMATCH, language_name
 from .engine.library import ProbeCache, embedded_to_dict, probe_item_videos, read_directory
 from .engine.translation import dry_run, make_settings
 from .inventory import Inventory
 from .paths import PathRejected, assert_regular_file, relative_to_root, safe_join
 from .sanitize import safe_message
 from .storage import StorageMonitor
+from .verification import VerificationError
 
 # Version 2: translation plans carry the effective-coverage policy. Paid plans
 # of an earlier version are refused at confirmation time.
@@ -225,6 +227,10 @@ class Planner:
             ),
             "extract_first": coverage_in({Effective.NEEDS_EXTRACTION}),
             "excluded_by_coverage": sum(1 for e in skipped if e.get("policy_skip")),
+            "language_mismatch": sum(1 for e in skipped if e.get("language_skip")),
+            "language_unconfirmed": sum(
+                1 for e in eligible if (e.get("language") or {}).get("status") == INCONCLUSIVE
+            ),
             "ambiguous": sum(1 for e in entries if e["status"] == ScanStatus.AMBIGUOUS),
             "errors": sum(1 for e in entries if e["status"] == ScanStatus.ERROR),
             "entries": sum(e.get("entries", 0) for e in eligible),
@@ -238,6 +244,68 @@ class Planner:
         status = self.storage.check(force=True)
         if not status.ok:
             raise PlanError(f"Media storage is unavailable: {status.message}")
+
+    # ------------------------------------------------------ language check
+    def _check_source_language(self, entry: dict[str, Any], source: Path, declared: str) -> None:
+        """Verify the bytes a paid translation would send (never authorizes spending).
+
+        Confident mismatch → the entry is skipped (no override exists for it).
+        Inconclusive or unreadable → the entry stays eligible but is listed for
+        explicit confirmation (``language_review``). The SHA-256 of the verified
+        bytes is recorded and compared again at execution time.
+        """
+        try:
+            checked = self.inventory.verifications.check_file(
+                source, declared, item_key=entry.get("item_key")
+            )
+        except VerificationError as exc:
+            entry["language"] = {
+                "status": INCONCLUSIVE,
+                "declared": declared,
+                "detected": None,
+                "reason": safe_message(str(exc), 300),
+            }
+            return
+        verdict = checked.verdict
+        entry["language"] = {
+            "status": verdict.status,
+            "declared": declared,
+            "detected": verdict.detected,
+            "detected_name": language_name(verdict.detected) if verdict.detected else None,
+            "confidence": verdict.confidence,
+            "reason": verdict.reason,
+            "sha256": checked.sha256,
+        }
+        if verdict.status == MISMATCH:
+            entry["status"] = ScanStatus.SKIP
+            entry["reason"] = (
+                f"Language mismatch: this subtitle is declared {language_name(declared)} but its "
+                f"text is {language_name(verdict.detected)}; it is not used as a translation source"
+            )
+            entry["language_skip"] = True
+
+    @staticmethod
+    def _language_review(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+        pending = [
+            {
+                "label": e["label"],
+                "reason": e["language"]["reason"],
+                "detected": e["language"].get("detected"),
+            }
+            for e in entries
+            if e["status"] == ScanStatus.TRANSLATE
+            and (e.get("language") or {}).get("status") == INCONCLUSIVE
+        ]
+        if not pending:
+            return None
+        return {
+            "count": len(pending),
+            "files": pending[:20],
+            "statement": (
+                "The language of the subtitle(s) to be translated could not be confirmed. "
+                "Translating a file in another language wastes the cost shown."
+            ),
+        }
 
     # ------------------------------------------------------- single file plan
     def single_translation(
@@ -355,6 +423,13 @@ class Planner:
 
         if entry["status"] == ScanStatus.TRANSLATE:
             self._dry_run_entry(entry, src, settings)
+        if entry["status"] == ScanStatus.TRANSLATE and entry["source_kind"] == "library":
+            # ponytail: uploads have no declared language; only library files are checked.
+            self._check_source_language(entry, src, settings.source_lang)
+            sha = (entry.get("language") or {}).get("sha256")
+            if sha and entry.get("source_sha256") and sha != entry["source_sha256"]:
+                entry["status"] = ScanStatus.ERROR
+                entry["reason"] = "The subtitle changed while the plan was being created; try again"
 
         totals = self._totals([entry])
         blockers = []
@@ -395,6 +470,7 @@ class Planner:
             "coverage_policy": coverage is not None,
             "override": override,
             "override_available": override_available,
+            "language_review": self._language_review([entry]),
             "executable": not blockers,
         }
         return self._store("translate", body)
@@ -409,7 +485,7 @@ class Planner:
         if stem not in state.videos:
             raise PlanError("Media item no longer present; rescan the library")
         probes = probe_item_videos(state.videos[stem], self.probe_cache, allow_probe=True)
-        return item_coverage(state, stem, probes)
+        return item_coverage(state, stem, probes, self.inventory.verifications)
 
     def _upload(self, upload_id: str) -> dict[str, Any]:
         with self.db.connect() as conn:
@@ -529,7 +605,7 @@ class Planner:
                     max_fresh=probe_budget,
                 )
                 probe_budget -= probes.fresh
-                coverage = item_coverage(state, stem, probes)
+                coverage = item_coverage(state, stem, probes, self.inventory.verifications)
                 decision = policy_decision(cli, coverage, target_lang=settings.target_lang)
                 entry["status"], entry["reason"] = decision.status, decision.reason
                 entry["coverage"] = _coverage_view(coverage, full=False)
@@ -545,6 +621,8 @@ class Planner:
                     entry["output_rel"] = relative_to_root(decision.output, root.path)
                 if decision.status == ScanStatus.TRANSLATE and decision.source is not None:
                     self._dry_run_entry(entry, decision.source, settings)
+                if entry["status"] == ScanStatus.TRANSLATE and decision.source is not None:
+                    self._check_source_language(entry, decision.source, settings.source_lang)
                 entries.append(entry)
 
         totals = self._totals(entries)
@@ -592,6 +670,7 @@ class Planner:
             "notes": notes,
             "coverage_policy": is_brazilian_target(settings.target_lang),
             "scope": scope,
+            "language_review": self._language_review(entries),
             "executable": not blockers,
         }
         return self._store("batch_translate", body)
@@ -688,3 +767,74 @@ class Planner:
             "executable": not blockers,
         }
         return self._store("extract", body)
+
+    # ------------------------------------------------- language verification
+    def language_verification(
+        self,
+        *,
+        library: str,
+        item_ids: list[int] | None,
+        filename: str | None = None,
+        scope: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Plan "Verify subtitle languages": read-only, offline, no cost.
+
+        One entry per external SRT that declares a language (unlabeled files have
+        nothing to compare with). ``filename`` limits an item to one subtitle.
+        """
+        self._require_storage()
+        rows = self._item_rows(library, item_ids)
+        root = self.config.root(library)
+        entries: list[dict[str, Any]] = []
+        skipped = 0
+        for _rel_dir, state, dir_rows, _error in self._grouped(library, rows):
+            for row in dir_rows:
+                stem = row["item_key"].rpartition("/")[2]
+                if state is None or stem not in state.videos:
+                    skipped += 1
+                    continue
+                for sub in state.associated.get(stem, []):
+                    if filename is not None and sub.path.name != filename:
+                        continue
+                    if not sub.language_tag:
+                        skipped += 1
+                        continue
+                    entries.append(
+                        {
+                            "seq": len(entries),
+                            "label": f"{row['rel_dir']}/{sub.path.name}"
+                            if row["rel_dir"]
+                            else sub.path.name,
+                            "library": library,
+                            "item_id": row["id"],
+                            "item_key": row["item_key"],
+                            "source_kind": "library",
+                            "source_path": str(sub.path),
+                            "source_rel": relative_to_root(sub.path, root.path),
+                            "output_mode": "none",
+                            "status": "VERIFY_LANGUAGE",
+                            "reason": "",
+                            "track": {"declared": sub.language_tag},
+                            "declared": sub.language_tag,
+                            "filename": sub.path.name,
+                        }
+                    )
+        if filename is not None and not entries:
+            raise PlanError("Subtitle is not associated with this media item")
+        blockers = [] if entries else ["No subtitles with a declared language to verify."]
+        body = {
+            "kind": "verify_language",
+            "library": library,
+            "entries": entries,
+            "totals": {"verify": len(entries), "skipped": skipped},
+            "blockers": blockers,
+            "warnings": [],
+            "notes": [
+                "Subtitles are only read; nothing in the library changes. Results are kept in "
+                "application storage and refresh coverage. No OpenAI requests, no provider "
+                "allowance, no translation, download, deletion or extraction.",
+            ],
+            "scope": scope,
+            "executable": not blockers,
+        }
+        return self._store("verify_language", body)

@@ -30,6 +30,7 @@ from ..engine.decisions import (
     translation_decision,
 )
 from ..engine.extraction import ExtractionFailedError, extract_track_entries
+from ..engine.language import INCONCLUSIVE, MISMATCH, detect_language, language_name
 from ..engine.library import ProbeCache, probe_item_videos, probe_video, read_directory
 from ..engine.meter import MeteredClient, RequestEstimate
 from ..engine.output import publish_to_app_dir, publish_to_library, serialize_and_validate
@@ -47,6 +48,7 @@ from ..inventory import Inventory, ScanFailed
 from ..paths import PathRejected, assert_regular_file, is_within, relative_to_root, safe_join
 from ..sanitize import safe_error
 from ..storage import OutputExists, StorageMonitor, StorageUnavailable, TempJournal
+from ..verification import VerificationError
 from . import store as js
 from .store import JobStore
 
@@ -182,6 +184,7 @@ def run_job(deps: RunnerDeps, job: dict[str, Any]) -> None:
         "library_scan": run_scan,
         "coverage_scan": run_scan,
         "extract": run_extraction,
+        "verify_language": run_language_verification,
         "translate": run_translation,
         "batch_translate": run_translation,
         "timing_adjust": run_subtitle_change,
@@ -316,6 +319,63 @@ def _run_scoped_discovery(ctx: JobContext, *, reprobe: bool) -> None:
             reason=f"Coverage: {refreshed['coverage_status']}" if refreshed else "Inspected",
             finished_at=time.time(),
         )
+    ctx.progress(force=True, processed_items=total, current_item=None)
+
+
+# ---------------------------------------------------------------------------
+# Language verification
+# ---------------------------------------------------------------------------
+
+
+def run_language_verification(ctx: JobContext) -> None:
+    """Verify the language of approved subtitles. Reads files; writes nothing to the library.
+
+    A file that cannot be read fails alone; the others are still verified.
+    """
+    deps = ctx.deps
+    items = deps.store.pending_items(ctx.job_id)
+    total = ctx.job["total_items"]
+    done_before = total - len(items)
+    refreshed: set[tuple[str, str]] = set()
+    for offset, item in enumerate(items):
+        ctx.check_control()
+        deps.storage.require_ok()
+        deps.store.update_item(item["id"], status=js.ITEM_RUNNING, started_at=time.time())
+        ctx.progress(current_item=item["label"], processed_items=done_before + offset)
+        source = Path(item["source_path"])
+        declared = (json.loads(item["track_json"]) if item["track_json"] else {}).get("declared")
+        try:
+            _revalidate(deps.config, source)
+            checked = deps.inventory.verifications.check_file(
+                source, declared, item_key=item["item_key"]
+            )
+        except (PathRejected, VerificationError) as exc:
+            _escalate_if_storage_down(deps, exc)
+            deps.store.update_item(
+                item["id"],
+                status=js.ITEM_FAILED,
+                reason=f"Could not verify: {safe_error(exc)}",
+                finished_at=time.time(),
+            )
+            continue
+        verdict = checked.verdict
+        deps.store.update_item(
+            item["id"],
+            status=js.ITEM_DONE,
+            reason=(
+                f"{verdict.status}: {verdict.reason}"
+                + (f" (detected {language_name(verdict.detected)})" if verdict.detected else "")
+            ),
+            source_sha256=checked.sha256,
+            finished_at=time.time(),
+        )
+        ctx.log("info", f"{item['label']}: {verdict.status}")
+        key = (item["library_key"], item["item_key"])
+        if key[0] and key[1] and key not in refreshed:
+            refreshed.add(key)
+    # One refresh per media item (coverage and recommendations read the stored results).
+    for library_key, item_key in sorted(refreshed):
+        deps.inventory.refresh_item(library_key, item_key)
     ctx.progress(force=True, processed_items=total, current_item=None)
 
 
@@ -499,6 +559,14 @@ def run_extraction(ctx: JobContext) -> None:
                 video, track, deps.config.tmp_dir, should_stop=ctx.stopped
             )
             data, report = serialize_and_validate(entries, entries, deps.config.tmp_dir)
+            expected = "pt-BR" if language == "pt-BR" else "en"
+            verdict = detect_language(data, expected)
+            if verdict.status == MISMATCH:
+                # Never publish text in another language under this language's name.
+                raise ExtractionFailedError(
+                    f"The embedded track is labelled {language_name(expected)} but its text is "
+                    f"{language_name(verdict.detected)}; it was not extracted"
+                )
             if reconciling:
                 if _existing_bytes(output) != data:
                     skip("output exists")
@@ -507,6 +575,9 @@ def run_extraction(ctx: JobContext) -> None:
             else:
                 method = publish_to_library(
                     data, output, storage=deps.storage, journal=deps.journal, job_id=ctx.job_id
+                )
+                deps.inventory.verifications.record_published(
+                    output, data, verdict, item_key=item["item_key"]
                 )
         except InterruptedError:
             ctx.check_control()
@@ -782,6 +853,18 @@ def run_translation(ctx: JobContext) -> None:
                 ctx.log("warning", f"Not translated (no OpenAI request): {label}: {refusal}")
                 continue
 
+        # The language of the bytes about to be sent is verified again here: a plan
+        # made earlier, or a source replaced since, cannot bypass the check.
+        language_refusal = (
+            _language_refusal(ctx, item, source, settings.source_lang)
+            if item["source_kind"] == "library"
+            else None
+        )
+        if language_refusal is not None:
+            finish_item(js.ITEM_SKIPPED, f"{js.LANGUAGE_SKIP}: {language_refusal}")
+            ctx.log("warning", f"Not translated (no OpenAI request): {label}: {language_refusal}")
+            continue
+
         meter = _JobMeter(ctx, item["id"], budget)
         client = MeteredClient(inner_client, meter)
 
@@ -949,6 +1032,34 @@ def _coverage_refusal(
             f"{blocker['reason']}"
         )
     return f"Existing target-language coverage: {blocker['reason']}"
+
+
+def _language_refusal(
+    ctx: JobContext, item: dict[str, Any], source: Path, declared: str
+) -> str | None:
+    """Why the source must not be sent to a paid translation, or ``None`` when it may.
+
+    Confident mismatch always refuses. An inconclusive result passes only when
+    the confirmed plan carried (and the user acknowledged) the language warning.
+    Verification never authorizes spending: this runs after every other check.
+    """
+    try:
+        checked = ctx.deps.inventory.verifications.check_file(
+            source, declared, item_key=item["item_key"]
+        )
+    except VerificationError as exc:
+        return f"The source language could not be verified: {safe_error(exc)}"
+    if item["source_sha256"] and checked.sha256 != item["source_sha256"]:
+        return "Source subtitle changed since the plan was approved; create a new plan"
+    verdict = checked.verdict
+    if verdict.status == MISMATCH:
+        return (
+            f"Source is declared {language_name(declared)} but its text is "
+            f"{language_name(verdict.detected)}"
+        )
+    if verdict.status == INCONCLUSIVE and not ctx.job["params"].get("language_ack"):
+        return f"Source language could not be confirmed ({verdict.reason}) and was not acknowledged"
+    return None
 
 
 def _complete_reconciled(ctx: JobContext, item: dict[str, Any], settings: Any) -> None:

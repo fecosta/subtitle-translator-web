@@ -8,7 +8,8 @@ the user may choose to do next, in the documented priority order:
 1. suitable external PT-BR exists → no action;
 2. suitable embedded PT-BR exists → use the existing track (3. extraction is
    offered as an option when eligible);
-4. generic Portuguese / specialized-only / partial / ambiguous → review;
+4. generic Portuguese / specialized-only / partial / ambiguous / a subtitle whose
+   verified text is not in its labelled language and nothing valid replaces it → review;
    (coverage not inspected or inspection failed → discover first: unknown is
    never treated as absent)
 5. PT-BR absent and the provider is configured → search OpenSubtitles;
@@ -65,6 +66,23 @@ def recommend(
     provider_configured: bool,
     searching: bool = False,
 ) -> dict[str, Any]:
+    rec = _recommend(item, search, provider_configured=provider_configured, searching=searching)
+    # A mismatched file is never hidden, even when another source keeps coverage intact.
+    mismatches = (item.get("coverage") or {}).get("language_mismatches") or []
+    if mismatches and item.get("coverage_status") != Effective.LANGUAGE_MISMATCH:
+        names = ", ".join(m["file"] for m in mismatches[:3])
+        rec["detail"] += f". Language mismatch in {names}: review it"
+        rec["language_mismatch"] = True
+    return rec
+
+
+def _recommend(
+    item: dict[str, Any],
+    search: dict[str, Any] | None = None,
+    *,
+    provider_configured: bool,
+    searching: bool = False,
+) -> dict[str, Any]:
     status = item.get("coverage_status")
     action = item.get("coverage_action")
     reason = item.get("coverage_reason") or ""
@@ -97,6 +115,7 @@ def recommend(
         Effective.PT_BR_SPECIALIZED,
         Effective.GENERIC_PT,
         Effective.AMBIGUOUS,
+        Effective.LANGUAGE_MISMATCH,
     ):
         if provider_configured:
             options.append("search_provider")

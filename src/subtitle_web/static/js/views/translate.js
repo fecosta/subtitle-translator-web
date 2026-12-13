@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import {
-  COVERAGE, badge, bindTabs, callout, coverageBadge, emptyState, errorBox, loadingState, modelOptions, modelPriceHint,
+  COVERAGE, badge, bindTabs, callout, coverageBadge, emptyState, errorBox, languageReview, loadingState, modelOptions, modelPriceHint,
   pageHeader, planSummary, progressBar, statusBadge, tabList, tabPanel, toast,
 } from "../components.js";
 import { $, $all, debounce, fmtDuration, fmtInt, fmtUSD, html, on, randomKey, setHTML } from "../dom.js";
@@ -220,7 +220,10 @@ export async function translateView(root, params, ctx) {
           normally unnecessary and costs money. To do it anyway, create a separate plan that records this
           decision; it must be confirmed explicitly and is re-checked before any request.</p>
         <button class="btn" type="button" data-override>${icon("translate", { size: 16 })} Retranslate anyway…</button></div>` : ""}
+      ${languageReview(plan)}
       ${plan.executable ? html`<form data-go class="confirm-form">
+        ${plan.language_review ? html`<label class="check override-ack"><input type="checkbox" name="language_ack" required>
+          <span><strong>Language not confirmed.</strong> I reviewed the warning and still want to translate this subtitle.</span></label>` : ""}
         ${plan.override ? html`<label class="check override-ack"><input type="checkbox" name="override_ack" required>
           <span><strong>Retranslate anyway.</strong> This item already has target-language subtitles
           (${plan.override.reason}). I want a new paid translation regardless.</span></label>` : ""}
@@ -298,6 +301,7 @@ export async function translateView(root, params, ctx) {
           plan_id: state.plan.id, plan_hash: state.plan.plan_hash, confirm: true,
           idempotency_key: state.idempotencyKey,
           override_confirmed: Boolean(state.plan.override && el.elements.override_ack?.checked),
+          language_acknowledged: Boolean(state.plan.language_review && el.elements.language_ack?.checked),
         });
         history.replaceState(null, "", `#/translate?job=${result.job.id}`);
         toast(result.created ? `Translation job #${result.job.id} started` : `Job #${result.job.id} already exists`, "success");

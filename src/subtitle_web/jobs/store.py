@@ -52,6 +52,7 @@ JOB_TYPES = (
     "sync_analyze",
     "sync_apply",
     "sync_verify",
+    "verify_language",
 )
 PAID_TYPES = frozenset({"translate", "batch_translate"})
 # Provider download authorizations count against the OpenSubtitles allowance
@@ -71,6 +72,8 @@ JOB_CATEGORIES: dict[str, str] = {
     "sync_analyze": "local_processing",
     # v1.4.1 Advanced Speech Verification: six audio samples, local inference.
     "sync_verify": "local_processing",
+    # Subtitle language verification: reads subtitles, writes only application storage.
+    "verify_language": "local_processing",
     "provider_download": "provider_quota",
     "translate": "openai_paid",
     "batch_translate": "openai_paid",
@@ -86,6 +89,7 @@ _RUNNABLE: dict[str, frozenset[str]] = {
     "sync_analyze": frozenset({"ANALYZE"}),
     "sync_apply": frozenset({"READY"}),
     "sync_verify": frozenset({"VERIFY"}),
+    "verify_language": frozenset({"VERIFY_LANGUAGE"}),
     "provider_search": frozenset({"SEARCH"}),
     "provider_download": frozenset({"DOWNLOAD"}),
 }
@@ -106,10 +110,16 @@ ITEM_RESUMABLE = frozenset({ITEM_PENDING, ITEM_RUNNING, ITEM_INTERRUPTED})
 
 # Reason prefix of items skipped by the effective-coverage policy (no OpenAI request).
 COVERAGE_SKIP = "COVERAGE"
+# Reason prefix of items skipped because the subtitle's text is not in its declared language.
+LANGUAGE_SKIP = "LANGUAGE"
 
 
 def _skip_reason(entry: dict[str, Any]) -> str:
-    prefix = COVERAGE_SKIP if entry.get("policy_skip") else entry["status"]
+    prefix = entry["status"]
+    if entry.get("policy_skip"):
+        prefix = COVERAGE_SKIP
+    elif entry.get("language_skip"):
+        prefix = LANGUAGE_SKIP
     return f"{prefix}: {entry['reason']}"
 
 
@@ -442,6 +452,7 @@ class JobStore:
         override_confirmed: bool = False,
         request_hash: str | None = None,
         review_acknowledged: bool = False,
+        language_acknowledged: bool = False,
         guard: Callable[[sqlite3.Connection], None] | None = None,
     ) -> CreatedJob:
         # What the key stands for: by default the confirmed plan. A request that
@@ -492,6 +503,12 @@ class JobStore:
                 raise JobError(
                     "This plan retranslates although target-language subtitles exist; "
                     "confirm the override explicitly",
+                    status_code=409,
+                )
+            if body.get("language_review") and not language_acknowledged:
+                raise JobError(
+                    "The language of a subtitle to translate could not be confirmed; "
+                    "acknowledge the language warning explicitly",
                     status_code=409,
                 )
             review = body.get("review") if kind == "sync_apply" else None
@@ -546,6 +563,8 @@ class JobStore:
                     title = f"Apply Auto Sync: {first['filename']} ({change})"
                 else:
                     title = f"Apply Auto Sync ({count} subtitle(s))"
+            elif kind == "verify_language":
+                title = f"Verify subtitle languages ({body['totals']['verify']} file(s))"
             elif kind == "sync_verify":
                 title = f"Advanced speech verification: {body['subtitle']['filename']}"
             elif kind == "provider_search":
@@ -585,6 +604,7 @@ class JobStore:
                         else None
                     ),
                     "scope": body.get("scope"),
+                    "language_ack": bool(body.get("language_review")),
                     "job": body.get("job_params"),
                     "review": (
                         {
@@ -666,6 +686,14 @@ class JobStore:
                     "warning",
                     "Retranslation override confirmed despite existing target-language "
                     f"subtitles: {body['override']['reason']}",
+                )
+            if body.get("language_review"):
+                self._event(
+                    conn,
+                    job_id,
+                    "warning",
+                    f"Language warning acknowledged for {body['language_review']['count']} "
+                    "subtitle(s) whose language could not be confirmed",
                 )
             if review:
                 self._event(

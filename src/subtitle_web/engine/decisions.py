@@ -31,7 +31,13 @@ from subtranslate.extract import (
 from subtranslate.naming import parse_subtitle_name
 from subtranslate.scanner import ScanStatus, _classify_group
 
-from .coverage import DISCOVERY_STATUSES, evaluate_item, is_brazilian_target, normalize_track
+from .coverage import (
+    DISCOVERY_STATUSES,
+    Effective,
+    evaluate_item,
+    is_brazilian_target,
+    normalize_track,
+)
 from .library import (
     DirectoryState,
     VideoProbes,
@@ -49,6 +55,7 @@ __all__ = [
     "ScanStatus",
     "TranslationDecision",
     "eligible_tracks",
+    "external_dicts",
     "extraction_decisions",
     "extraction_output_path",
     "policy_decision",
@@ -165,9 +172,18 @@ def policy_decision(
         ScanStatus.ERROR,
     ):
         return cli
-    if cli.status == ScanStatus.SKIP and cli.reason in _CLI_PORTUGUESE_REASONS:
+    mismatch = (coverage or {}).get("status") == Effective.LANGUAGE_MISMATCH
+    if cli.status == ScanStatus.SKIP and cli.reason in _CLI_PORTUGUESE_REASONS and not mismatch:
         return cli
     blocker = (coverage or {}).get("blocker")
+    if blocker is None and cli.status == ScanStatus.TRANSLATE and cli.source is not None:
+        for mismatch_file in (coverage or {}).get("language_mismatches") or []:
+            if mismatch_file["file"] == cli.source.name and mismatch_file["role"] == "en":
+                reason = (
+                    f"{cli.source.name} is labelled English but its text is not English; "
+                    "it is not used as a translation source"
+                )
+                return TranslationDecision(ScanStatus.SKIP, reason, cli.source, cli.output)
     if blocker is None:
         return cli
     if cli.status == ScanStatus.SKIP and blocker["status"] in DISCOVERY_STATUSES:
@@ -176,13 +192,32 @@ def policy_decision(
     return TranslationDecision(ScanStatus.SKIP, blocker["reason"], cli.source, cli.output)
 
 
-def item_coverage(state: DirectoryState, stem: str, probes: VideoProbes) -> dict[str, Any]:
+def external_dicts(
+    state: DirectoryState, stem: str, verifications: Any | None = None
+) -> list[dict[str, Any]]:
+    """Associated external subtitles as dicts, with their stored language verification.
+
+    ``verifications`` (``VerificationStore``) is consulted by size/mtime only:
+    no subtitle is read.
+    """
+    result = []
+    for sub in state.associated.get(stem, []):
+        data = subtitle_to_dict(sub)
+        if verifications is not None:
+            data["verification"] = verifications.lookup_path(sub.path, sub.language_tag)
+        result.append(data)
+    return result
+
+
+def item_coverage(
+    state: DirectoryState, stem: str, probes: VideoProbes, verifications: Any | None = None
+) -> dict[str, Any]:
     """Effective PT-BR coverage of one item from a fresh directory read and probes."""
     videos = sorted(state.videos.get(stem, []))
     cli = translation_decision(state, stem, target_lang=PT_BR)
     return evaluate_item(
         videos=[video.name for video in videos],
-        external=[subtitle_to_dict(sub) for sub in state.associated.get(stem, [])],
+        external=external_dicts(state, stem, verifications),
         tracks=probes.tracks,
         probes=probes.states,
         cli_status=cli.status,
