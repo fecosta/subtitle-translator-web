@@ -8,7 +8,8 @@ v1.3.x offers both. So, first:
 
 * every blocked analysis, and every finished one (any method) whose
   candidate has a recorded speech mismatch, is discarded (copy removed, as Discard does);
-* it refuses while a speech verification is unfinished.
+* it refuses while a speech verification or a subtitle deletion is unfinished
+  (v1.4.1 and older cannot run or recover a deletion).
 
 The recorded mismatches themselves are kept, so they block again after a
 roll-forward. The rest serves a rollback to v1.3.x (harmless for v1.4.0,
@@ -59,13 +60,14 @@ def prepare_rollback(db: Any, sync_dir: Path, *, now: float | None = None) -> di
     now = time.time() if now is None else now
     with db.transaction() as conn:
         busy = conn.execute(
-            "SELECT id, type, status FROM jobs WHERE type IN ('sync_apply', 'sync_verify') "
-            "AND status IN (?, ?, ?, ?)",
+            "SELECT id, type, status FROM jobs WHERE type IN "
+            "('sync_apply', 'sync_verify', 'subtitle_delete') AND status IN (?, ?, ?, ?)",
             UNFINISHED_JOBS,
         ).fetchall()
         if busy:
             raise RollbackRefused(
-                "Auto Sync apply jobs or speech verifications are not finished ("
+                "Auto Sync apply jobs, speech verifications or subtitle deletions are not "
+                "finished ("
                 + ", ".join(f"#{r['id']} {r['status']}" for r in busy)
                 + "): let them finish or cancel them first"
             )

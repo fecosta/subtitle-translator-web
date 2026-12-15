@@ -682,6 +682,84 @@ image ([§14f](#14f-update-to-v140-localized-sync-verification)). The model,
 `data/speech-spool`, `data/speech-spool.staging` and the worker image can be removed after a rollback;
 nothing else uses them.
 
+## 14h. Update to v1.5.0 (language verification and deletion)
+
+Not released yet. Same compose file, limits, secrets and ports; one additive table
+(`subtitle_verifications`), created on start. Update with the steps of
+[§14d](#14d-update-to-v13-auto-sync), with `:previous` = v1.4.1.
+
+**Validation on the Mac Mini before the release.** Nothing touches the running stack,
+the production data or the media: the candidate has its own tag, the containers have no
+network, and only a new, empty scratch folder of the share is mounted, *as* the NAS
+mount point, so no real media is visible to them. `tests/release_validation.py` creates
+its fixtures in a uniquely named folder there and removes only that folder.
+
+```bash
+# The PR branch, in its own checkout
+git clone --branch feat/subtitle-language-verification-and-deletion \
+  https://github.com/fecosta/subtitle-translator-web.git ~/st-candidate
+cd ~/st-candidate && docker build -t subtitle-translator-web:rc-v1.5.0 . && uname -m   # aarch64
+free -h; swapon --show; cat /proc/pressure/memory                  # before
+SCRATCH=/mnt/nas/data/st-validation-scratch                        # must not exist yet
+SOURCE=$(findmnt -nro SOURCE -t cifs /mnt/nas/data); echo "$SOURCE"   # //<nas-ip>/<share>
+mkdir "$SCRATCH"
+run() { docker run --rm --init --network none --user 1000:1000 --cpus 2 --memory 1g \
+  --pids-limit 256 --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  --tmpfs /tmp:size=64m,mode=1777 --tmpfs /app/data:uid=1000,gid=1000 \
+  -v "$SCRATCH":/mnt/nas/data -v "$PWD/tests":/validation:ro \
+  -e ST_NAS_MOUNT_POINT=/mnt/nas/data -e ST_NAS_EXPECTED_FSTYPE=cifs \
+  -e ST_NAS_EXPECTED_SOURCE="$SOURCE" subtitle-translator-web:rc-v1.5.0 \
+  python /validation/release_validation.py "$1"; }
+run detector     # model offline, languages, time per file, peak memory: "0 failed"
+run storage      # plan, backup, delete, restore, recovery, wrong identity: "0 failed"
+rmdir "$SCRATCH"                                                   # fails if anything is left
+free -h; cat /proc/pressure/memory                                 # after
+# Known Auto Sync failure: the same test on the release and on the candidate
+for rev in f7f89d0 HEAD; do git worktree add -f "/tmp/st-$rev" "$rev" && (cd "/tmp/st-$rev" && \
+  uv run --all-extras --all-groups pytest -q tests/test_autosync_engine.py -k sparse_surround); done
+```
+
+If the source printed for the bind differs from `findmnt` (the `storage` run then says
+"is mounted from …, expected …"), stop: that is the identity check working.
+
+**Rollback to v1.4.1.** v1.4.1 cannot run or recover a deletion: it fails such a job with
+*Unknown job type* and changes nothing in the library. Settle them first, in this order:
+
+1. Jobs → Active and Interrupted: let every *Delete subtitle* job finish, **Resume** it, or
+   cancel it. A cancelled one whose removal had started is listed as *recovery needed*:
+   compare the file with its backup.
+2. Stop the application and run `subtitle-web prepare-rollback` **from the v1.5.0 image**
+   (the commands of [§14g](#14g-advanced-speech-verification-v141-optional)). It refuses
+   while a deletion is unfinished.
+3. Start `:v1.4.1`. Backups of deleted subtitles stay in History and can be restored there.
+
+Rehearsal on a **copy** of the production data (pending; no media and no network, so
+no job can run). The counts must not change from one image to the next, except that the
+first start adds `subtitle_verifications`:
+
+```bash
+mkdir -p ~/st-rollback-copy/data                  # then extract a new step 15 archive there
+for tag in rc-v1.5.0 v1.4.1 rc-v1.5.0; do
+  docker run -d --name st-rollback --network none --user 1000:1000 --memory 1g --cpus 2 \
+    --read-only --tmpfs /tmp:size=64m,mode=1777 -v ~/st-rollback-copy/data:/app/data \
+    subtitle-translator-web:$tag && sleep 15
+  docker exec st-rollback python -c "import sqlite3, urllib.request as u; \
+print('$tag', u.urlopen('http://127.0.0.1:8095/healthz').status); \
+c = sqlite3.connect('/app/data/app.db'); \
+[print(t, c.execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0]) for t in ('jobs', \
+'sync_analyses', 'speech_verifications', 'subtitle_operations', 'subtitle_backups')]"
+  docker rm -f st-rollback
+done
+```
+
+Rehearsed on synthetic data with images of both revisions (2026-12-15, x86_64; **not** on
+a copy of the production data): the upgrade left jobs, operations, backups, analyses and
+speech records unchanged; a translation plan made by v1.4.1 for a wrong-language source
+sent nothing; v1.4.1 started on the upgraded data, executed none of the queued, interrupted
+or only planned deletions (also without step 1), and restored a deleted subtitle byte for
+byte; after rolling forward an explicit **Retry** settled each one. A retry after a rollback
+may add a second backup of the same subtitle.
+
 ## 15. Back up application data
 
 `subtitle-web backup` takes a consistent online snapshot: it uses the SQLite

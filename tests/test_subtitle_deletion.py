@@ -921,6 +921,20 @@ def test_startup_does_not_wait_for_an_unresponsive_nas(
         assert ops.get(op_id)["status"] == "completed"
 
 
+def test_prepare_rollback_refuses_an_unfinished_deletion(
+    media: Path, api: Api, folder: Path
+) -> None:
+    from subtitle_web.rollback import RollbackRefused, prepare_rollback
+
+    services = api.services
+    claimed, _op_id = removed_but_not_recorded(api, folder)
+    services.store.recover_after_restart()
+    with pytest.raises(RollbackRefused, match=f"#{claimed['id']} interrupted"):
+        prepare_rollback(services.db, services.config.sync_dir)
+    assert resume_interrupted(api, claimed["id"])["status"] == "completed"
+    prepare_rollback(services.db, services.config.sync_dir)
+
+
 # ------------------------------------------------------------------ restore
 
 

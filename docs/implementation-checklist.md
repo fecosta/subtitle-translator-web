@@ -683,3 +683,10 @@ phone layout for the library table.
 Implementation commits: `e914827` (U1), `81ac892` (U2), and review remediation `d8fc3a9` (base `f7f89d0`). Validation: ruff clean; full pytest **622 passed + 1 known preexisting Auto Sync failure**, versus baseline **501 passed / 1 failed / 4 skipped** on `f7f89d0` (121 new tests and baseline marker configuration account for the difference); e2e **21 passed with Chromium**; Docker build OK and offline `py3langid` import in the x86_64 image; `docker compose config` OK with a copied `.env.example`. ARM64 execution, real CIFS, real provider/FFmpeg extraction, rollback against the previous image, and production acceptance were not verified.
 
 Independent review: U1+U2 received `CHANGES_REQUIRED` with findings R1-1..R1-3 from `gpt-5.6-sol-review` via review-openai; remediated in `d8fc3a9`, focused re-review passed. No production acceptance or deployment is recorded. No version bump was applied; **v1.5.0** is suggested.
+
+**Release remediation (2026-12-15).** Two defects found after that review were fixed:
+
+- Recovery: at startup, a missing file plus a verified backup was taken as a finished deletion without checking the storage (wrong share, stale bind or ordinary directory), and a hung NAS blocked the start. See [effective coverage](effective-coverage.md#language-verification-and-safeguards).
+- Language model: it was unpacked through a 65 MiB temporary file, larger than the container's 64 MiB `/tmp`. In the production container language verification failed and translation plans for library subtitles returned 500.
+
+The validation on the Mac Mini (ARM64, CIFS, production-data copy) is pending; the procedure is in [deployment §14h](deployment.md#14h-update-to-v150-language-verification-and-deletion).
