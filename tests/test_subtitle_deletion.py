@@ -6,6 +6,8 @@ Synthetic media only (disposable tmp libraries, fake probes); nothing here touch
 from __future__ import annotations
 
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -512,6 +514,79 @@ def test_stale_auto_sync_analysis_is_rejected_after_deletion(
     assert not (sync_movie / TARGET).exists()
 
 
+# ------------------------------------------------------------------ external writers during removal
+
+
+def external_change(folder: Path, how: str) -> None:
+    path = folder / NAME
+    if how == "replaced":
+        put(folder / "new.srt", EN).replace(path)
+    elif how == "edited":
+        path.write_bytes(srt_text(EN).encode())
+    else:
+        folder.rename(folder.with_name("Renamed"))
+
+
+@pytest.mark.parametrize("how", ["replaced", "edited", "folder_renamed"])
+def test_external_change_before_the_final_check_is_never_removed(
+    media: Path, api: Api, folder: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """The writer acts after the verified backup, right before the final check."""
+    plan = good_plan(api, start(api))
+    real = api.services.storage.verify_destination_dir
+    monkeypatch.setattr(
+        api.services.storage,
+        "verify_destination_dir",
+        lambda *a: (external_change(folder, how), real(*a)),
+    )
+    assert run(api, plan)["status"] != "completed"
+    where = folder.with_name("Renamed") if how == "folder_renamed" else folder
+    left = PL if how == "folder_renamed" else EN
+    assert (where / NAME).read_bytes() == srt_text(left).encode()
+    assert len(backups_on_disk(api)) == 1
+
+
+@pytest.mark.parametrize("how", ["replaced", "edited", "folder_renamed", "recreated_after"])
+def test_boundary_of_the_check_then_unlink_window(
+    media: Path, api: Api, folder: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """Known limit: POSIX and CIFS have no compare-and-unlink.
+
+    A writer acting between the last check and ``unlink`` (injected here) loses the
+    version it just wrote: the name is removed and only the approved version is in the
+    backup. A renamed folder is safe (the directory handle follows it, so the approved
+    file is the one removed) and a file recreated after the removal is never touched.
+    """
+    original = (folder / NAME).read_bytes()
+    plan = good_plan(api, start(api))
+    real = os.unlink
+
+    def unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+        if path != NAME or not kwargs.get("dir_fd"):
+            return real(path, *args, **kwargs)
+        if how != "recreated_after":
+            external_change(folder, how)
+        real(path, *args, **kwargs)
+        if how == "recreated_after":
+            put(folder / NAME, EN)
+        return None
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    done = run(api, plan)
+    (stored,) = backups_on_disk(api)
+    assert stored.read_bytes() == original  # the approved version is always recoverable
+    if how == "recreated_after":
+        assert done["status"] == "failed" and "present after removal" in done["items"][0]["reason"]
+        assert (folder / NAME).read_bytes() == srt_text(EN).encode()
+        monkeypatch.undo()
+        assert api.post(f"/api/jobs/{done['id']}/retry", json={}).status_code == 200
+        api.run_jobs()
+        assert (folder / NAME).read_bytes() == srt_text(EN).encode()  # nor by a retry
+    else:
+        assert done["status"] == "completed"
+        assert not list(media.rglob(NAME))
+
+
 # ------------------------------------------------------------------ recovery
 
 
@@ -663,6 +738,187 @@ def test_completed_operation_is_never_re_executed(media: Path, api: Api, folder:
     done = resume(api, claimed["id"])
     assert done["status"] == "completed" and "Already deleted" in done["items"][0]["reason"]
     assert (folder / NAME).read_bytes() == recreated
+
+
+# ------------------------------------------------------------------ startup reconciliation
+
+
+def removed_but_not_recorded(api: Api, folder: Path, *, unlink: bool = True) -> tuple[dict, int]:
+    """A crash between ``unlink`` and its bookkeeping (verified backup already recorded)."""
+    data = (folder / NAME).read_bytes()
+    claimed = interrupted_job(api, good_plan(api, start(api)))
+    op_id = start_op(api, claimed, "backing_up")
+    make_backup(api, claimed, op_id, data)
+    api.services.ops.update(op_id, status="publishing")
+    if unlink:
+        (folder / NAME).unlink()
+    return claimed, op_id
+
+
+def break_storage(api: Api, media: Path, how: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the expected NAS unavailable while the same folders stay visible at the path."""
+    from subtitle_web import storage as storage_module
+
+    mountinfo = api.services.config.mountinfo_path
+    if how == "ordinary_directory":
+        mountinfo.write_text("21 1 8:1 / / rw,relatime shared:1 - btrfs /dev/root rw\n")
+    elif how == "other_share":
+        write_mountinfo(mountinfo, media, source="//other.test/data")
+    elif how == "other_filesystem":
+        write_mountinfo(mountinfo, media, fstype="ext4")
+    elif how == "stale_bind":
+        write_mountinfo(mountinfo, media, device="0:9999")
+    else:
+        real = storage_module.run_bounded
+
+        def hung(key: str, fn: Any, timeout: float) -> Any:
+            if key == "mount-stat":
+                raise storage_module.StorageTimeout("Storage did not respond within 3s")
+            return real(key, fn, timeout)
+
+        monkeypatch.setattr(storage_module, "run_bounded", hung)
+
+
+@pytest.mark.parametrize(
+    "how",
+    ["ordinary_directory", "other_share", "other_filesystem", "stale_bind", "unresponsive"],
+)
+def test_absence_without_the_expected_nas_is_not_evidence_of_deletion(
+    media: Path, api: Api, folder: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    from subtitle_web.jobs.subtitle_jobs import reconcile_deletions
+
+    claimed, op_id = removed_but_not_recorded(api, folder)
+    before = (api.services.ops.get(op_id), tree_hashes(media), backups_on_disk(api))
+    with monkeypatch.context() as broken:
+        break_storage(api, media, how, broken)
+        assert reconcile_deletions(api.services) == 0
+        assert (api.services.ops.get(op_id), tree_hashes(media), backups_on_disk(api)) == before
+        api.services.store.recover_after_restart()
+        refused = api.post(f"/api/jobs/{claimed['id']}/resume", json={})
+        assert refused.status_code == 409 and "storage" in refused.text
+    write_mountinfo(api.services.config.mountinfo_path, media)  # the NAS is back
+    assert reconcile_deletions(api.services) == 1
+    assert api.services.ops.get(op_id)["status"] == "completed"
+    assert reconcile_deletions(api.services) == 0
+    assert resume_interrupted(api, claimed["id"])["status"] == "completed"
+    assert len(backups_on_disk(api)) == 1
+
+
+def resume_interrupted(api: Api, job_id: int) -> dict:
+    assert api.post(f"/api/jobs/{job_id}/resume", json={}).status_code == 200
+    api.run_jobs()
+    return job(api, job_id)
+
+
+def test_resume_recovers_after_the_storage_returns(
+    media: Path, api: Api, folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    claimed, op_id = removed_but_not_recorded(api, folder)
+    api.services.store.recover_after_restart()
+    assert api.post(f"/api/jobs/{claimed['id']}/resume", json={}).status_code == 200
+    break_storage(api, media, "ordinary_directory", monkeypatch)  # lost before the job runs
+    api.run_jobs()
+    assert job(api, claimed["id"])["status"] == "interrupted"
+    assert api.services.ops.get(op_id)["status"] == "publishing"
+    write_mountinfo(api.services.config.mountinfo_path, media)
+    done = resume_interrupted(api, claimed["id"])
+    assert done["status"] == "completed" and "Recovered" in done["items"][0]["reason"]
+    assert api.services.ops.get(op_id)["status"] == "completed"
+    assert len(backups_on_disk(api)) == 1
+
+
+@pytest.mark.parametrize("state", ["present", "folder_missing", "folder_is_symlink"])
+def test_reconcile_needs_the_file_gone_from_its_verified_folder(
+    media: Path, api: Api, folder: Path, state: str
+) -> None:
+    from subtitle_web.jobs.subtitle_jobs import reconcile_deletions
+
+    _claimed, op_id = removed_but_not_recorded(api, folder, unlink=state != "present")
+    if state != "present":
+        moved = folder.rename(folder.with_name("Renamed"))
+        if state == "folder_is_symlink":
+            folder.symlink_to(moved, target_is_directory=True)
+    before = tree_hashes(media)
+    assert reconcile_deletions(api.services) == 0
+    assert api.services.ops.get(op_id)["status"] == "publishing"
+    assert tree_hashes(media) == before
+
+
+def test_reconcile_notices_a_folder_replaced_while_looking(
+    media: Path, api: Api, folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from subtitle_web.jobs import subtitle_jobs
+
+    _claimed, op_id = removed_but_not_recorded(api, folder)
+    real = subtitle_jobs._exists_at
+
+    def swap(name: str, dir_fd: int) -> bool:
+        found = real(name, dir_fd)
+        folder.rename(folder.with_name("Renamed"))
+        folder.mkdir()
+        return found
+
+    monkeypatch.setattr(subtitle_jobs, "_exists_at", swap)
+    assert subtitle_jobs.reconcile_deletions(api.services) == 0
+    assert api.services.ops.get(op_id)["status"] == "publishing"
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupted"])
+def test_reconcile_needs_an_intact_backup(media: Path, api: Api, folder: Path, damage: str) -> None:
+    from subtitle_web.jobs.subtitle_jobs import reconcile_deletions
+
+    _claimed, op_id = removed_but_not_recorded(api, folder)
+    (stored,) = backups_on_disk(api)
+    if damage == "missing":
+        stored.unlink()
+    else:
+        stored.write_bytes(stored.read_bytes() + b"x")
+    assert reconcile_deletions(api.services) == 0
+    assert api.services.ops.get(op_id)["status"] == "publishing"
+
+
+def test_startup_does_not_wait_for_an_unresponsive_nas(
+    media: Path, config: Any, api: Api, folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real startup with a hung NAS: serves at once, leaves the operation, recovers later."""
+    from fastapi.testclient import TestClient
+
+    from subtitle_web.web.app import create_app
+
+    _claimed, op_id = removed_but_not_recorded(api, folder)
+    api.services.lock.release()  # the first process died
+    release, asked = threading.Event(), threading.Event()
+    real_stat, real_lstat = os.stat, os.lstat
+
+    def slow(real: Any) -> Any:
+        def call(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if not isinstance(path, int) and str(path).startswith(str(media)):
+                asked.set()
+                release.wait(20)
+            return real(path, *args, **kwargs)
+
+        return call
+
+    with monkeypatch.context() as hung:
+        hung.setattr(os, "stat", slow(real_stat))
+        hung.setattr(os, "lstat", slow(real_lstat))
+        app = create_app(config, openai_factory=lambda _k, _t: None)
+        started = time.monotonic()
+        with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)) as client:
+            assert client.get("/healthz").status_code == 200
+            assert time.monotonic() - started < config.storage_probe_timeout
+            assert asked.wait(5)
+            assert app.state.services.ops.get(op_id)["status"] == "publishing"
+            release.set()
+    # Next start, NAS healthy: the worker reconciles before it takes any job.
+    app = create_app(config, openai_factory=lambda _k, _t: None)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000)):
+        ops = app.state.services.ops
+        deadline = time.monotonic() + 15
+        while ops.get(op_id)["status"] == "publishing" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ops.get(op_id)["status"] == "completed"
 
 
 # ------------------------------------------------------------------ restore

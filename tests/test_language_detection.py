@@ -206,3 +206,21 @@ def test_verdict_never_contains_subtitle_text() -> None:
     verdict: Any = detect_language(srt(PL), "pt-BR")
     dumped = str(verdict.to_dict())
     assert not any(line[:20] in dumped for line in PL)
+
+
+def test_model_loads_without_temporary_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The container's /tmp (64 MiB) is smaller than the unpacked model (65 MiB)."""
+    import tempfile
+
+    from py3langid.langid import MODEL_FILE, LanguageIdentifier
+
+    reference = LanguageIdentifier.from_model_file(MODEL_FILE, norm_probs=True)
+
+    def full(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError(28, "No space left on device")
+
+    for name in ("TemporaryFile", "NamedTemporaryFile", "mkstemp"):
+        monkeypatch.setattr(tempfile, name, full)
+    loaded = lang._identifier.__wrapped__()
+    for cues in CORPUS.values():
+        assert loaded.rank(" ".join(cues)) == reference.rank(" ".join(cues))

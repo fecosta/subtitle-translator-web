@@ -12,6 +12,7 @@ from pathlib import Path
 
 from ..sanitize import safe_error
 from .runners import RunnerDeps, run_job
+from .subtitle_jobs import reconcile_deletions
 
 log = logging.getLogger(__name__)
 
@@ -110,6 +111,13 @@ class Worker:
 
     def _loop(self) -> None:
         log.info("Job worker started")
+        try:
+            # Here, not during startup: it needs the NAS and must not overlap a job.
+            reconciled = reconcile_deletions(self.deps)
+            if reconciled:
+                log.warning("Reconciled %d interrupted subtitle deletion(s)", reconciled)
+        except Exception:  # noqa: BLE001 - best effort; Resume repeats the checks
+            log.exception("Could not reconcile interrupted subtitle deletions")
         while not self.deps.stop_event.is_set():
             self.last_heartbeat = time.time()
             try:

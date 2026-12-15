@@ -25,6 +25,8 @@ Policy (never a guess):
 from __future__ import annotations
 
 import hashlib
+import io
+import lzma
 import re
 import threading
 from dataclasses import dataclass, field
@@ -163,9 +165,28 @@ def content_sha256(data: bytes) -> str:
 
 @lru_cache(maxsize=1)
 def _identifier() -> Any:
-    from py3langid.langid import MODEL_FILE, LanguageIdentifier
+    """The bundled model, unpacked in memory.
 
-    return LanguageIdentifier.from_model_file(MODEL_FILE, norm_probs=True)
+    py3langid's own loader (``from_model_file``) unpacks it through a temporary file of
+    65 MiB, which does not fit the container's 64 MiB ``/tmp``. Same arrays and same
+    constructor as that loader; py3langid is pinned to an exact version.
+    """
+    import numpy as np
+    from py3langid.langid import MODEL_DIR, MODEL_FILE, LanguageIdentifier
+    from py3langid.modelio import _to_array
+
+    with lzma.open(MODEL_DIR / MODEL_FILE) as packed:
+        unpacked = io.BytesIO(packed.read())
+    with np.load(unpacked, allow_pickle=False) as model:
+        return LanguageIdentifier(
+            model["ptc"],
+            model["pc"],
+            model["classes"].tolist(),
+            _to_array(model["nextmove"]),
+            model["out_feat"].tolist(),
+            norm_probs=True,
+            tk_row=_to_array(model["nextmove_row"]),
+        )
 
 
 def _rank(text: str) -> list[tuple[str, float]]:

@@ -28,9 +28,9 @@ from pathlib import Path
 from typing import Any
 
 from ..engine.timing import TimingError, offset_text_short, shift_srt, transform_srt
-from ..paths import PathRejected, safe_join
+from ..paths import PathRejected
 from ..sanitize import safe_error
-from ..storage import StorageUnavailable
+from ..storage import StorageUnavailable, run_bounded
 from ..subtitles import (
     DELETE_REASON,
     BackupError,
@@ -542,38 +542,59 @@ def _delete(ctx: Any, params: dict[str, Any], item: dict[str, Any], path: Path) 
     return f"Deleted; verified backup {backup['backup_id'][:8]} kept (restore it from History)"
 
 
-def reconcile_deletions(services: Any) -> int:
-    """Startup: a removal that finished before a crash is recorded as completed.
+def reconcile_deletions(deps: Any) -> int:
+    """Record as completed a removal that finished right before a crash.
 
-    Only an interrupted ``publishing`` delete whose file is gone *and* whose backup
-    verifies against the approved hash is reconciled. Everything else is left for the
-    explicit resume, which re-checks identity and hash before touching anything.
+    Only an interrupted ``publishing`` delete is considered, and a missing file proves
+    nothing by itself: the expected NAS must be verified, the file must be absent from
+    its folder on that NAS, and the backup must still match the approved hash. Anything
+    else stays as it is for the explicit resume, which repeats every check. Never
+    changes the library.
+
+    The worker runs it once, before its first job: every look at the NAS up to the
+    decision is time-bounded, startup never waits for it, and it cannot overlap a job.
     """
-    done = 0
-    with services.db.connect() as conn:
+    with deps.db.connect() as conn:
         rows = conn.execute(
             "SELECT * FROM subtitle_operations WHERE kind = 'subtitle_delete' "
             "AND status = 'publishing'"
         ).fetchall()
+    if not rows or not deps.storage.check(force=True).ok:
+        return 0
+    done = 0
     for row in map(dict, rows):
         try:
-            root = services.config.root(row["library_key"])
-            safe_join(root.path, row["subtitle_rel"], must_exist=False)
-            os.lstat(root.path / row["subtitle_rel"])
-            continue  # still there: resuming re-checks it before removal
-        except FileNotFoundError:
-            pass
-        except (OSError, PathRejected, KeyError):
+            path = deps.config.root(row["library_key"]).path / row["subtitle_rel"]
+            if not _absent_from_verified_folder(deps, path):
+                continue  # still there: resuming re-checks it before removal
+        except (OSError, PathRejected, StorageUnavailable, KeyError):
             continue
-        if verified_backup(services.backups, row["backup_id"], row["expected_sha256"]) is None:
+        if verified_backup(deps.backups, row["backup_id"], row["expected_sha256"]) is None:
             continue
-        services.ops.update(
+        deps.ops.update(
             row["id"],
             status="completed",
             message="Recovered after a restart: the subtitle was already removed",
         )
         with contextlib.suppress(Exception):
-            services.inventory.verifications.forget(row["library_key"], row["subtitle_rel"])
-            services.inventory.refresh_item(row["library_key"], row["item_key"])
+            deps.inventory.verifications.forget(row["library_key"], row["subtitle_rel"])
+            deps.inventory.refresh_item(row["library_key"], row["item_key"])
         done += 1
     return done
+
+
+def _absent_from_verified_folder(deps: Any, path: Path) -> bool:
+    """Whether ``path`` is missing from its own folder on the verified NAS (read-only)."""
+    dir_fd = deps.storage.open_destination_dir(path)  # NAS identity + no-follow directory handle
+    try:
+        present = run_bounded(
+            "reconcile-stat",
+            lambda: _exists_at(path.name, dir_fd),
+            deps.config.storage_probe_timeout,
+        )
+        if present:
+            return False
+        deps.storage.verify_destination_dir(path, dir_fd)  # still the NAS, still that folder
+        return True
+    finally:
+        os.close(dir_fd)
