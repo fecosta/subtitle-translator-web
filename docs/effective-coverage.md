@@ -324,4 +324,4 @@ The window is normally a few system calls, but on CIFS a change made directly on
 
 The additive table leaves `SCHEMA_VERSION` at 1. Older releases ignore the extra table under existing database conventions; stale rows are harmless. Rollback is redeployment of the prior image; deletion backups remain in application storage. Rebuild the Docker image for deployment. Before a rollback, unfinished deletions must be settled ([deployment §14h](deployment.md#14h-update-to-v150-language-verification-and-deletion)). The language model (65 MiB unpacked) is loaded in memory, because the container's `/tmp` is 64 MiB.
 
-The original MobLand incident reproduced a metadata-trust defect, which justifies this implementation. It does not establish that Subtitle Translator misclassified the incident; the Jellyfin playback cause was not established.
+The original incident (one TV series) led to a reproduced metadata-trust defect, which justifies this implementation. It does not establish that Subtitle Translator misclassified that subtitle; the Jellyfin playback cause was not established.
