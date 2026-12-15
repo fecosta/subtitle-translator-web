@@ -864,6 +864,47 @@ def test_reconcile_notices_a_folder_replaced_while_looking(
     assert api.services.ops.get(op_id)["status"] == "publishing"
 
 
+@pytest.mark.parametrize("hang", ["exists", "reopened"])
+def test_reconcile_is_bounded_and_ignores_a_late_answer(
+    media: Path, api: Api, folder: Path, monkeypatch: pytest.MonkeyPatch, hang: str
+) -> None:
+    """The NAS hangs after its identity was verified, and answers after the time limit."""
+    from subtitle_web.jobs import subtitle_jobs
+
+    _claimed, op_id = removed_but_not_recorded(api, folder)
+    release, finished = threading.Event(), threading.Event()
+    used: list[int] = []
+    real_exists, real_close = subtitle_jobs._exists_at, os.close
+    real_verify = api.services.storage.verify_destination_dir
+
+    def exists(name: str, dir_fd: int) -> bool:
+        used.append(dir_fd)
+        if hang == "exists":
+            release.wait(20)
+        return real_exists(name, dir_fd)  # the handle is still the open folder
+
+    def verify(path: Path, dir_fd: int) -> None:
+        if hang == "reopened":
+            release.wait(20)
+        real_verify(path, dir_fd)
+
+    def close(fd: int) -> None:
+        real_close(fd)
+        if release.is_set() and fd in used:
+            finished.set()
+
+    monkeypatch.setattr(subtitle_jobs, "_exists_at", exists)
+    monkeypatch.setattr(api.services.storage, "verify_destination_dir", verify)
+    monkeypatch.setattr(os, "close", close)
+    started = time.monotonic()
+    assert subtitle_jobs.reconcile_deletions(api.services) == 0
+    assert time.monotonic() - started < api.services.config.storage_probe_timeout + 1
+    os.fstat(used[0])  # not closed under the blocked probe
+    release.set()
+    assert finished.wait(5)
+    assert api.services.ops.get(op_id)["status"] == "publishing"
+
+
 @pytest.mark.parametrize("damage", ["missing", "corrupted"])
 def test_reconcile_needs_an_intact_backup(media: Path, api: Api, folder: Path, damage: str) -> None:
     from subtitle_web.jobs.subtitle_jobs import reconcile_deletions

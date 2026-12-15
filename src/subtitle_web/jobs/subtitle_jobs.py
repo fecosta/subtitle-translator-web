@@ -24,6 +24,7 @@ import contextlib
 import json
 import os
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -559,13 +560,18 @@ def reconcile_deletions(deps: Any) -> int:
             "SELECT * FROM subtitle_operations WHERE kind = 'subtitle_delete' "
             "AND status = 'publishing'"
         ).fetchall()
-    if not rows or not deps.storage.check(force=True).ok:
-        return 0
     done = 0
     for row in map(dict, rows):
         try:
             path = deps.config.root(row["library_key"]).path / row["subtitle_rel"]
-            if not _absent_from_verified_folder(deps, path):
+            # One bounded probe: after a timeout its thread still owns (and closes) the
+            # folder handle, its late answer is ignored and the next row fails at once.
+            absent = run_bounded(
+                "reconcile-deletion",
+                partial(_absent_from_verified_folder, deps.storage, path),
+                deps.config.storage_probe_timeout,
+            )
+            if not absent:
                 continue  # still there: resuming re-checks it before removal
         except (OSError, PathRejected, StorageUnavailable, KeyError):
             continue
@@ -583,18 +589,13 @@ def reconcile_deletions(deps: Any) -> int:
     return done
 
 
-def _absent_from_verified_folder(deps: Any, path: Path) -> bool:
+def _absent_from_verified_folder(storage: Any, path: Path) -> bool:
     """Whether ``path`` is missing from its own folder on the verified NAS (read-only)."""
-    dir_fd = deps.storage.open_destination_dir(path)  # NAS identity + no-follow directory handle
+    dir_fd = storage.open_destination_dir(path)  # NAS identity + no-follow directory handle
     try:
-        present = run_bounded(
-            "reconcile-stat",
-            lambda: _exists_at(path.name, dir_fd),
-            deps.config.storage_probe_timeout,
-        )
-        if present:
+        if _exists_at(path.name, dir_fd):
             return False
-        deps.storage.verify_destination_dir(path, dir_fd)  # still the NAS, still that folder
+        storage.verify_destination_dir(path, dir_fd)  # still the NAS, still that folder
         return True
     finally:
         os.close(dir_fd)
