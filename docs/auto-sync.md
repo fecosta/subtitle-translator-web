@@ -19,8 +19,8 @@ scan, nothing is synchronized automatically.
 
 ## Status and supported workflows
 
-**Production: v1.4.1**, accepted by the product owner on 2026-12-07
-(12/12), with Advanced Speech Verification **enabled**. The Auto Sync
+**Production: v1.5.0**, with Auto Sync unchanged since v1.4.1, which the
+product owner accepted on 2026-12-07 (12/12), with Advanced Speech Verification **enabled**. The Auto Sync
 development cycle is complete; the project is in operations and maintenance
 ([release record](implementation-checklist.md#operations-and-maintenance)).
 Not every subtitle can be synchronized correctly: see
