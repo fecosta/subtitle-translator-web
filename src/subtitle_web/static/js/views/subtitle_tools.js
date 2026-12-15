@@ -470,12 +470,20 @@ function opLabel(op) {
     return html`Auto Sync ${fmtOffset(op.offset_ms)}${scale && Math.abs(scale - 1) > 1e-12 ? ` · ×${scale.toFixed(6)}` : ""}
       ${op.details?.reference ? html`<div class="cell-sub">${op.details.reference}</div>` : ""}`;
   }
+  if (op.kind === "subtitle_delete") return "Delete subtitle";
   return `Restore ${op.source_backup_id ? op.source_backup_id.slice(0, 8) : ""}`;
+}
+
+function opBackup(op) {
+  if (op.kind !== "subtitle_delete" || !op.backup_id) return "";
+  return op.backup_available
+    ? html`<div class="cell-sub">${badge("Verified backup", "success")} <code>${op.backup_id.slice(0, 8)}</code></div>`
+    : html`<div class="cell-sub">${badge("Backup unavailable", "warning")}</div>`;
 }
 
 const OP_TONE = { completed: "success", failed: "danger", cancelled: "muted", recovery_needed: "warning", pending: "info", backing_up: "info", publishing: "info" };
 
-/** Timing, Auto Sync and restore history and verified backups of an item, mounted into ``container``. */
+/** Timing, Auto Sync, deletion and restore history and verified backups of an item, mounted into ``container``. */
 export async function mountHistory(container, item, { onStarted } = {}) {
   setHTML(container, loadingState("Loading history…"));
   let data;
@@ -501,10 +509,11 @@ export async function mountHistory(container, item, { onStarted } = {}) {
     <section><div class="section-head"><h3>Operations</h3></div>
       ${data.operations.length ? html`<div class="table-wrap"><table class="table compact table-cards"><thead><tr><th>When</th><th>Subtitle</th><th>Operation</th><th>Status</th><th>Job</th></tr></thead>
         <tbody>${data.operations.map((op) => html`<tr><td class="nowrap">${fmtDate(op.created_at)}</td><td data-label="Subtitle"><span class="file-name">${op.filename}</span></td>
-          <td data-label="Operation">${opLabel(op)}</td>
+          <td data-label="Operation">${opLabel(op)}${opBackup(op)}
+            ${op.kind === "subtitle_delete" && op.status === "completed" && op.backup_available ? html`<div><button type="button" class="btn btn-xs" data-restore="${op.backup_id}" data-file="${op.filename}">${icon("history", { size: 14 })} Restore…</button></div>` : ""}</td>
           <td data-label="Status">${badge(humanize(op.status), OP_TONE[op.status] || "muted", "", "badge-dot")}${op.message ? html`<div class="cell-sub">${op.message}</div>` : ""}</td>
           <td data-label="Job">${op.job_id ? html`<a href="#/jobs/${op.job_id}">#${op.job_id}</a>` : "—"}</td></tr>`)}</tbody></table></div>`
-        : html`<p class="empty-inline">No timing adjustments, Auto Sync applications or restorations yet.</p>`}</section>
+        : html`<p class="empty-inline">No timing adjustments, Auto Sync applications, deletions or restorations yet.</p>`}</section>
   </div>`);
   const off = on(container, "click", "[data-restore]", async (_ev, el) => {
     el.disabled = true;

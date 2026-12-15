@@ -88,3 +88,5 @@ effective coverage on their own.
 The **OpenSubtitles match** quick filter lists items with a recommended PT-BR
 result that has not expired. The dashboard's OpenSubtitles card counts
 matches, results needing a choice, no results, failures and expired results.
+
+Language verification uses the same explicit selected, all-matching, or entire season scope. It is read-only and does not automatically scan outside that scope.

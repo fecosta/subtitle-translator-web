@@ -19,6 +19,12 @@ transaction:
 If any step before the rename fails, the active subtitle is untouched. If the
 process stops after the rename, resuming the job reconciles by content hash.
 Every replaced version stays recoverable from its backup.
+
+Deleting an external subtitle (``subtitle_delete``) reuses the same pieces: the
+exact approved file (inode, size, mtime, SHA-256) is re-read through the
+no-follow directory handle, copied to a verified backup, re-checked, and only
+then removed with ``unlink`` relative to that handle. Nothing is removed without
+a verified backup; a deleted subtitle is restored from History (no-clobber).
 """
 
 from __future__ import annotations
@@ -37,6 +43,9 @@ from typing import Any
 
 from .config import AppConfig
 from .db import Database
+from .engine.coverage import Effective
+from .engine.decisions import item_coverage
+from .engine.library import probe_item_videos, read_directory
 from .engine.timing import MAX_SUBTITLE_BYTES, TimingError, format_ms, shift_srt, validate_offset
 from .paths import PathRejected, assert_regular_file, relative_to_root, safe_join
 from .sanitize import safe_message
@@ -65,11 +74,39 @@ class BackupError(Exception):
 
 
 class ConflictingOperation(Exception):
-    """Another timing/restore operation is active for the same subtitle."""
+    """Another timing/restore/delete operation is active for the same subtitle."""
 
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def identity(st: os.stat_result) -> tuple[int, int, int]:
+    """(inode, size, mtime_ns): what must not change between approval and action.
+
+    ``st_dev`` is only recorded as plan evidence: it can change when the NAS is remounted.
+    """
+    return st.st_ino, st.st_size, st.st_mtime_ns
+
+
+DELETE_REASON = "before deletion"
+ONLY_PTBR_WARNING = (
+    "This is the only available Brazilian Portuguese subtitle. Deleting it will change the "
+    "episode's subtitle coverage."
+)
+_ACTIVE_JOBS = "('pending','running','paused','interrupted')"
+_OPEN_ITEMS = "('pending','running','interrupted')"
+
+
+def busy_jobs(conn: sqlite3.Connection, path: str) -> list[tuple[int, str]]:
+    """Unfinished jobs that still read or write ``path`` (source or destination)."""
+    rows = conn.execute(
+        "SELECT DISTINCT j.id, j.type FROM job_items i JOIN jobs j ON j.id = i.job_id "
+        f"WHERE j.status IN {_ACTIVE_JOBS} AND i.status IN {_OPEN_ITEMS} "
+        "AND (i.source_path = ? OR i.output_path = ?) ORDER BY j.id",
+        (path, path),
+    ).fetchall()
+    return [(row["id"], row["type"]) for row in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +261,20 @@ class BackupStore:
         return {"count": row["n"], "bytes": row["bytes"]}
 
 
+def verified_backup(
+    backups: BackupStore, backup_id: str | None, expected_sha256: str
+) -> dict[str, Any] | None:
+    """The recorded backup if its stored bytes still hash to ``expected_sha256``."""
+    backup = backups.get(backup_id or "")
+    if backup is None or backup["sha256"] != expected_sha256:
+        return None
+    try:
+        backups.read(backup)
+    except BackupError:
+        return None
+    return backup
+
+
 # ---------------------------------------------------------------------------
 # Operation records
 # ---------------------------------------------------------------------------
@@ -247,7 +298,8 @@ class SubtitleOps:
                 ).lastrowid
         except sqlite3.IntegrityError:
             raise ConflictingOperation(
-                "Another timing, restore or Auto Sync operation is in progress for this subtitle"
+                "Another timing, restore, Auto Sync or delete operation is in progress "
+                "for this subtitle"
             ) from None
 
     def update(self, op_id: int, **fields: Any) -> None:
@@ -449,7 +501,7 @@ def current_state(path: Path) -> tuple[str | None, int | None]:
 
 
 class SubtitlePlanner:
-    """Builds ``timing_adjust`` and ``subtitle_restore`` plans via the shared plan store."""
+    """Builds ``timing_adjust``, ``subtitle_restore`` and ``subtitle_delete`` plans."""
 
     def __init__(self, planner: Any, backups: BackupStore, ops: SubtitleOps) -> None:
         self.planner = planner
@@ -486,7 +538,7 @@ class SubtitlePlanner:
             if not known:
                 raise PlanError("Subtitle is not associated with this media item")
         if not filename.lower().endswith(".srt"):
-            raise PlanError("Only SRT subtitles can be adjusted")
+            raise PlanError("Only external SRT subtitles are supported")
         root = self.config.root(item["library"])
         try:
             path = safe_join(root.path, rel, must_exist=False)
@@ -673,6 +725,18 @@ class SubtitlePlanner:
         blockers: list[str] = []
         if current_sha == backup["sha256"]:
             blockers.append("The subtitle already has exactly this content.")
+        source_op = self.ops.get(backup["operation_id"]) if backup["operation_id"] else None
+        if (
+            source_op is not None
+            and source_op["kind"] == "subtitle_delete"
+            and current is not None
+            and current_sha != backup["sha256"]
+        ):
+            # ponytail: reject instead of an extra override confirmation; delete that file first.
+            blockers.append(
+                "A different subtitle with this name now exists. Restoring a deleted subtitle "
+                "never overwrites it; delete that file first."
+            )
         active = self._active_view(item["library"], rel)
         if active is not None:
             blockers.append(
@@ -734,6 +798,183 @@ class SubtitlePlanner:
         _ = content  # verified above; the job reads and verifies it again
         return self.planner.store_plan("subtitle_restore", body)
 
+    def _snapshot(self, path: Path) -> tuple[bytes, os.stat_result]:
+        """Content and identity of the subtitle, read without following symlinks."""
+        from .planning import PlanError
+
+        try:
+            before = assert_regular_file(path)
+            data = read_library_file(path)
+            after = assert_regular_file(path)
+        except FileNotFoundError:
+            raise PlanError("The subtitle file no longer exists; rescan the library") from None
+        except TimingError as exc:
+            raise PlanError(str(exc)) from exc
+        except (OSError, PathRejected) as exc:
+            raise PlanError(f"Subtitle is not accessible: {safe_message(str(exc), 300)}") from exc
+        if identity(before) != identity(after) or len(data) != after.st_size:
+            raise PlanError("The subtitle changed while it was being read; try again")
+        return data, after
+
+    def _coverage(self, item: dict[str, Any], path: Path, *, without: bool) -> dict[str, Any]:
+        """Coverage from a fresh directory read (cached probes), optionally minus ``path``."""
+        from .planning import PlanError
+
+        try:
+            with os.scandir(path.parent) as entries:
+                names = [
+                    e.name
+                    for e in entries
+                    if (e.is_symlink() or e.is_file(follow_symlinks=False))
+                    and not (without and e.name == path.name)
+                ]
+            state = read_directory(path.parent, names)
+        except OSError as exc:
+            raise PlanError(
+                f"Coverage could not be evaluated: {safe_message(str(exc), 200)}"
+            ) from exc
+        stem = item["item_key"].rpartition("/")[2]
+        if stem not in state.videos:
+            raise PlanError("The media item is no longer present; rescan the library")
+        probes = probe_item_videos(
+            state.videos[stem], self.inventory.probe_cache, allow_probe=False
+        )
+        return item_coverage(state, stem, probes, self.inventory.verifications)
+
+    def delete_plan(self, item_id: Any, filename: Any) -> dict[str, Any]:
+        """Read-only plan to delete ONE external SRT (backup first; never a video)."""
+        self._require_storage()
+        item, path, rel = self.locate(item_id, filename)
+        data, st = self._snapshot(path)
+        digest = sha256(data)
+        blockers: list[str] = []
+        active = self._active_view(item["library"], rel)
+        if active is not None:
+            blockers.append(
+                f"Another operation on this subtitle is still {active['status']} "
+                f"(job #{active['job_id']}); finish or cancel it first."
+            )
+        with self.ops.db.connect() as conn:
+            for job_id, kind in busy_jobs(conn, str(path)):
+                blockers.append(
+                    f"Job #{job_id} ({kind}) still uses this subtitle; finish or cancel it first."
+                )
+        declared = next(
+            (s.get("language_tag") for s in item["external"] if s["filename"] == path.name), None
+        )
+        stored = self.inventory.verifications.lookup_path(path, declared)
+        verification = (
+            {
+                k: stored.get(k)
+                for k in (
+                    "status",
+                    "reason",
+                    "declared",
+                    "detected",
+                    "detected_name",
+                    "verified_at",
+                )
+            }
+            if stored and not stored.get("stale")
+            else None
+        )
+        before = self._coverage(item, path, without=False)
+        after = self._coverage(item, path, without=True)
+        only_ptbr = before["status"] == Effective.PT_BR and after["status"] != Effective.PT_BR
+        warnings = [ONLY_PTBR_WARNING] if only_ptbr else []
+        entry = {
+            "seq": 0,
+            "label": f"{item['rel_path']} · {path.name}",
+            "status": "READY" if not blockers else "SKIP",
+            "reason": "Ready to delete" if not blockers else blockers[0],
+            "library": item["library"],
+            "item_id": item["id"],
+            "item_key": item["item_key"],
+            "source_kind": "library",
+            "source_path": str(path),
+            "source_sha256": digest,
+            "output_path": str(path),
+            "output_name": path.name,
+            "output_mode": "delete",
+        }
+        body = {
+            "kind": "subtitle_delete",
+            "library": item["library"],
+            "item": {
+                "id": item["id"],
+                "kind": item["kind"],
+                "label": item["rel_path"],
+                "video_files": item["video_files"],
+            },
+            "subtitle": {
+                "filename": path.name,
+                "rel": rel,
+                "size": len(data),
+                "sha256": digest,
+                "language": _subtitle_language(item, path.name),
+                "verification": verification,
+            },
+            "identity": {
+                "device": st.st_dev,
+                "inode": st.st_ino,
+                "size": st.st_size,
+                "mtime_ns": st.st_mtime_ns,
+            },
+            "coverage": {
+                "before": {"status": before["status"], "reason": before["reason"]},
+                "after": {"status": after["status"], "reason": after["reason"]},
+                "only_ptbr": only_ptbr,
+            },
+            "backup": {
+                "location": "application storage (outside the media library)",
+                "size": len(data),
+                "restore": "Restore from the item's History; the restored file is byte-identical.",
+            },
+            "entries": [entry],
+            "totals": {},
+            "job_params": {
+                "library": item["library"],
+                "item_key": item["item_key"],
+                "subtitle_rel": rel,
+                "expected_sha256": digest,
+                "device": st.st_dev,
+                "inode": st.st_ino,
+                "size": st.st_size,
+                "mtime_ns": st.st_mtime_ns,
+            },
+            "blockers": blockers,
+            "warnings": warnings,
+            "notes": [
+                "The subtitle is backed up and verified before it is removed. "
+                "No video files are modified; nothing else is deleted."
+            ],
+            "executable": not blockers,
+        }
+        return self.planner.store_plan("subtitle_delete", body)
+
+    def delete_guard(self, plan: dict[str, Any]) -> Any:
+        """Checked inside the transaction that turns a delete plan into a job."""
+
+        def guard(conn: sqlite3.Connection) -> None:
+            from .jobs.store import JobError
+
+            entry = plan["body"]["entries"][0]
+            params = plan["body"]["job_params"]
+            if busy_jobs(conn, entry["source_path"]):
+                raise JobError(
+                    "Another job still uses this subtitle; finish or cancel it first",
+                    status_code=409,
+                )
+            row = conn.execute(
+                "SELECT 1 FROM subtitle_operations WHERE library_key = ? AND subtitle_rel = ? "
+                f"AND status IN ({','.join('?' * len(ACTIVE_OP_STATUSES))})",
+                (params["library"], params["subtitle_rel"], *ACTIVE_OP_STATUSES),
+            ).fetchone()
+            if row is not None:
+                raise JobError("Another operation on this subtitle is in progress", status_code=409)
+
+        return guard
+
     # -------------------------------------------------------------- history
     def history(self, item_id: Any) -> dict[str, Any]:
         from .planning import PlanError
@@ -746,6 +987,7 @@ class SubtitlePlanner:
             raise PlanError("Media item not found; rescan the library")
         backups = self.backups.for_item(item["library"], item["item_key"])
         ops = self.ops.history(item["library"], item["item_key"])
+        verified_ids = {b["backup_id"] for b in backups if b["verified_at"]}
         return {
             "item_id": item["id"],
             "operations": [
@@ -768,6 +1010,7 @@ class SubtitlePlanner:
                 | {
                     "offset_text": offset_text(op["offset_ms"]) if op["offset_ms"] else None,
                     "details": _details(op.get("details_json")),
+                    "backup_available": op["backup_id"] in verified_ids,
                 }
                 for op in ops
             ],

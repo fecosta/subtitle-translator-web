@@ -12,8 +12,12 @@ adapter adds what the CLI does not consider:
   (supported text codec);
 * per-video evaluation, so an item is covered only when every video is.
 
-Everything here is metadata-based: a track labelled Brazilian Portuguese is
-treated as such, but its content is never linguistically verified.
+Coverage is metadata-based: a track labelled Brazilian Portuguese is treated as
+such. The one exception is an external subtitle whose text was verified
+(``engine.language``, an explicit and cached action): a confident *mismatch*
+(e.g. a ``.pt-BR.srt`` that is Polish) no longer counts for the language it
+claims. Unverified and inconclusive files keep their metadata behavior and are
+flagged "content unverified". Embedded tracks are never content-verified.
 
 The result is a separate *effective* coverage view. CLI categories, CLI
 eligibility rules and CLI reasons are left untouched and remain available.
@@ -28,7 +32,7 @@ from typing import Any
 
 # Bump when normalization or policy rules change: stored inventory rows with an
 # older version are re-evaluated from their stored metadata at startup.
-RULES_VERSION = 2
+RULES_VERSION = 3
 
 BRAZILIAN_TARGET_TAGS = frozenset({"pt-br", "pob", "ptbr"})
 
@@ -52,6 +56,9 @@ class Effective:
     NEEDS_TRANSLATION = "NEEDS_TRANSLATION"  # eligible English source, nothing Portuguese
     NEEDS_EXTRACTION = "NEEDS_EXTRACTION"  # embedded English only: extract before translating
     NO_SOURCE = "NO_SOURCE"  # no Portuguese and no usable English source
+    # A subtitle's text is not in the language its name claims and nothing valid
+    # replaces it: review, never an automatic replacement.
+    LANGUAGE_MISMATCH = "LANGUAGE_MISMATCH"
 
 
 EFFECTIVE_ORDER = [
@@ -60,6 +67,7 @@ EFFECTIVE_ORDER = [
     Effective.PT_BR_SPECIALIZED,
     Effective.GENERIC_PT,
     Effective.AMBIGUOUS,
+    Effective.LANGUAGE_MISMATCH,
     Effective.NEEDS_TRANSLATION,
     Effective.NEEDS_EXTRACTION,
     Effective.NO_SOURCE,
@@ -72,6 +80,7 @@ REVIEW_STATUSES = frozenset(
         Effective.PT_BR_SPECIALIZED,
         Effective.GENERIC_PT,
         Effective.AMBIGUOUS,
+        Effective.LANGUAGE_MISMATCH,
     }
 )
 DISCOVERY_STATUSES = frozenset({Effective.PROBE_FAILED, Effective.NOT_INSPECTED})
@@ -329,6 +338,49 @@ def markers_has(markers: Iterable[str], word: str) -> bool:
 _ACCESSIBILITY = frozenset({"sdh", "hi", "cc"})
 
 
+def _verification_status(sub: dict[str, Any]) -> str:
+    return (sub.get("verification") or {}).get("status") or "not_checked"
+
+
+def _claimed_role(sub: dict[str, Any]) -> str | None:
+    """The language role a file's name claims: ``pt-BR``, ``pt`` or ``en`` (else ``None``).
+
+    Only roles that coverage counts: forced/commentary files and other
+    specialized variants keep their existing rules and are never excluded.
+    """
+    if sub.get("is_brazilian_portuguese") or sub.get("is_generic_portuguese"):
+        if _external_variant(sub) not in ("standard", "sdh"):
+            return None
+        return "pt-BR" if sub.get("is_brazilian_portuguese") else "pt"
+    if sub.get("is_english") and not sub.get("is_specialized_variant"):
+        return "en"
+    return None
+
+
+def _mismatch_view(sub: dict[str, Any]) -> dict[str, Any]:
+    verification = sub.get("verification") or {}
+    return {
+        "file": sub["filename"],
+        "role": _claimed_role(sub),
+        "declared": verification.get("declared"),
+        "detected": verification.get("detected"),
+        "confidence": verification.get("confidence"),
+    }
+
+
+def _mismatch_note(sub: dict[str, Any]) -> str:
+    from .language import language_name
+
+    verification = sub.get("verification") or {}
+    role = {"pt-BR": "Brazilian Portuguese", "pt": "Portuguese", "en": "English"}[
+        _claimed_role(sub) or "en"
+    ]
+    return (
+        f"{sub['filename']} is labelled {role} but its text is "
+        f"{language_name(verification.get('detected'))}; it does not count as {role}"
+    )
+
+
 def _external_variant(sub: dict[str, Any]) -> str:
     attributes = {a.lower() for a in sub.get("attributes") or []}
     if "forced" in attributes:
@@ -371,6 +423,7 @@ def evaluate_item(
     probes: dict[str, dict[str, Any]],
     cli_status: str,
     cli_reason: str,
+    raw_cli: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Effective PT-BR coverage of one media item.
 
@@ -378,11 +431,17 @@ def evaluate_item(
     ``subtitle_to_dict`` dicts. ``tracks``: embedded tracks as dicts (with
     ``video_file``). ``probes``: per video ``{"state": ok|error|not_probed,
     "error": str|None}``. ``cli_status``/``cli_reason``: the CLI translation
-    decision for the item (external subtitles only).
+    decision for the item (external subtitles only); ``raw_cli`` is the same
+    decision before verified-mismatch candidates were removed (reported as-is).
 
     Returns a JSON-serializable dict; ``blocker`` is set whenever automatic
     paid PT-BR translation must not be authorized.
     """
+    # Verified content language (engine.language): a confident mismatch removes
+    # the file from the language it claims. Everything else keeps the metadata rules.
+    raw_cli_status, raw_cli_reason = raw_cli or (cli_status, cli_reason)
+    mismatched = [s for s in external if _verification_status(s) == "mismatch" and _claimed_role(s)]
+    external = [s for s in external if s not in mismatched]
     ext_std_br = [
         s
         for s in external
@@ -397,6 +456,11 @@ def evaluate_item(
         if s.get("is_generic_portuguese") and _external_variant(s) in ("standard", "sdh")
     ]
     ext_en = [s for s in external if s.get("is_english") and not s.get("is_specialized_variant")]
+    unverified = [
+        {"file": s["filename"], "status": _verification_status(s)}
+        for s in ext_std_br + ext_br_access + ext_generic + ext_en
+        if _verification_status(s) != "match"
+    ]
 
     normalized = [(t, normalize_track(t)) for t in tracks]
     evidence: list[dict[str, Any]] = []
@@ -416,6 +480,7 @@ def evaluate_item(
             file=sub["filename"],
             language=label,
             variant=variant,
+            content=_verification_status(sub),
         )
 
     per_video: list[dict[str, Any]] = []
@@ -545,7 +610,17 @@ def evaluate_item(
             "Forced or commentary Brazilian Portuguese tracks are present; they do not count as "
             "full-dialogue coverage."
         )
-    # Recognized from metadata only: tags, titles and flags, never the text itself.
+    # The CLI picked its English source from the file name; when every English
+    # file's text is not English there is no source left, whatever the name says.
+    if (
+        cli_status == "TRANSLATE"
+        and not ext_en
+        and any(_claimed_role(s) == "en" for s in mismatched)
+    ):
+        cli_status = "SKIP"
+    mismatch_notes = [_mismatch_note(s) for s in mismatched]
+    notes += mismatch_notes
+    # Recognized from metadata (tags, titles, flags) plus verified file content.
     status: str
     blocker: dict[str, str] | None = None
     action = Action.NONE
@@ -638,6 +713,22 @@ def evaluate_item(
     else:
         status, reason = Effective.NO_SOURCE, cli_reason
 
+    pt_mismatch = any(_claimed_role(s) in ("pt-BR", "pt") for s in mismatched)
+    if (
+        mismatched
+        and blocker is None
+        and (
+            status == Effective.NO_SOURCE
+            or (pt_mismatch and status in (Effective.NEEDS_TRANSLATION, Effective.NEEDS_EXTRACTION))
+        )
+    ):
+        # No valid file or track replaces the mismatched one: review, never an
+        # automatic replacement. (An embedded English track is a valid alternative
+        # to a mismatched English file, so that case keeps NEEDS_EXTRACTION.)
+        status, action = Effective.LANGUAGE_MISMATCH, Action.REVIEW
+        reason = mismatch_notes[0] + "; review it before translating or replacing"
+        blocker = {"status": status, "reason": reason}
+
     return {
         "rules_version": RULES_VERSION,
         "status": status,
@@ -655,7 +746,9 @@ def evaluate_item(
         "evidence": evidence,
         "evidence_keys": keys,
         "notes": notes,
-        "cli_translate": {"status": cli_status, "reason": cli_reason},
+        "cli_translate": {"status": raw_cli_status, "reason": raw_cli_reason},
+        "language_mismatches": [_mismatch_view(s) for s in mismatched],
+        "content_unverified": unverified,
     }
 
 

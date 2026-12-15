@@ -313,6 +313,8 @@ function overviewPanel(item) {
     ${item.ambiguous.length ? callout("danger", html`<strong>Ambiguous association.</strong> ${item.ambiguous.join("; ")}`) : ""}
     ${item.probe_error ? callout("warning", html`<strong>Probe error:</strong> ${item.probe_error}`) : ""}
     <div class="detail-grid">${coveragePanel(item)}${recommendationPanel(item)}</div>
+    ${(item.coverage?.language_mismatches || []).map((m) => callout("danger", html`${icon("alert", { size: 14 })} <strong>Language mismatch:</strong>
+      <code>${m.file}</code> is labelled ${m.declared || m.role} but its text is ${m.detected || "another language"}; it is not counted as ${m.role}.`))}
     ${blocked && item.coverage.blocker ? callout("info", html`Translation is not offered: ${item.coverage.blocker.reason}.
       To retranslate anyway, use <strong>Translate…</strong> on an English subtitle in External subtitles and confirm the override explicitly.`) : ""}
     <section class="detail-panel"><h3>${icon("folder", { size: 16 })} Files</h3><dl class="kv">
@@ -333,24 +335,53 @@ function classification(s) {
   return badge("Other", "muted");
 }
 
+function languageVerification(s) {
+  const v = s.verification;
+  if (!s.language_tag) return html`<span class="muted">No declared language</span>`;
+  const declared = html`<div class="cell-sub">Declared: <code class="tag">${s.language_tag}</code></div>`;
+  if (!v || v.status === "not_checked") {
+    return html`${declared}<div class="cell-sub">Detected: Not determined</div>
+      <div>${badge("Unverified", "muted", v?.stale ? v.reason : "Language verification has not been run for this file")}</div>
+      ${v?.stale ? html`<div class="cell-sub">${v.reason}</div>` : ""}`;
+  }
+  const detected = v.detected_name || "Not determined";
+  if (v.status === "mismatch") {
+    return html`${declared}<div class="cell-sub">Detected: <strong>${detected}</strong></div>
+      <div>${badge(html`${icon("alert", { size: 12 })} Language mismatch`, "danger", v.reason)}</div>
+      <div class="cell-sub text-danger">Not counted as ${s.language_tag}. ${v.reason}</div>`;
+  }
+  if (v.status === "match") {
+    return html`${declared}<div class="cell-sub">Detected: ${detected}</div>
+      <div>${badge(html`${icon("check", { size: 12 })} Language consistent`, "success", v.reason)}</div>
+      ${s.is_brazilian_portuguese ? html`<div class="cell-sub">Brazilian variant is based on metadata.</div>` : ""}`;
+  }
+  return html`${declared}<div class="cell-sub">Detected: Not determined</div>
+    <div>${badge("Unverified", "warning", v.reason)}</div><div class="cell-sub">${v.reason}</div>`;
+}
+
 function externalPanel(item) {
   if (!item.external.length) {
     return emptyState("No external subtitles", "No subtitle files next to this video are associated with it.", "", "file");
   }
   return html`<div class="table-wrap"><table class="table compact table-cards">
-      <thead><tr><th>File</th><th>Language</th><th>Classification</th><th class="col-actions">Actions</th></tr></thead>
+      <thead><tr><th>File</th><th>Language</th><th>Classification</th><th>Content language</th><th class="col-actions">Actions</th></tr></thead>
       <tbody>${item.external.map((s) => html`<tr>
         <td class="top"><span class="file-name">${s.filename}</span></td>
         <td class="top" data-label="Language">${s.language_tag ? html`<code class="tag">${s.language_tag}</code>` : html`<span class="muted">unlabeled</span>`}</td>
         <td class="top" data-label="Classification">${classification(s)}
           ${s.attributes.length ? html`<div class="track-flags cell-sub">${s.attributes.map((a) => badge(a, "warning"))}</div>` : ""}
           ${s.is_specialized_variant ? html`<div class="cell-sub">Specialized variant: not full coverage</div>` : ""}</td>
+        <td class="top" data-label="Content language" data-language-check>${languageVerification(s)}</td>
         <td class="col-actions top"><div class="track-actions">
+          ${s.language_tag && s.filename.toLowerCase().endsWith(".srt") ? html`<button type="button" class="btn btn-xs" data-verify-file="${s.filename}"
+            title="Detect the language of this subtitle's text (read-only, offline, no cost)">${icon("search", { size: 14 })} Verify language</button>` : ""}
           <button type="button" class="btn btn-xs" data-translate-file="${s.filename}" title="Open in Translate with this file as the source">${icon("translate", { size: 14 })} Translate…</button>
           ${s.filename.toLowerCase().endsWith(".srt") ? html`${item.auto_sync ? html`<button type="button" class="btn btn-xs" data-sync-file="${s.filename}"
             title="Align automatically to the video's audio or a reference subtitle (local analysis, review before applying)">${icon("sparkles", { size: 14 })} Auto Sync…</button>` : ""}
           <button type="button" class="btn btn-xs" data-timing-file="${s.filename}"
-            title="Shift every timestamp by a constant offset (read-only preview first)">${icon("clock", { size: 14 })} Adjust timing…</button>` : ""}</div></td>
+            title="Shift every timestamp by a constant offset (read-only preview first)">${icon("clock", { size: 14 })} Adjust timing…</button>
+          <button type="button" class="btn btn-xs btn-danger" data-delete-file="${s.filename}"
+            title="Remove this subtitle file after a verified backup (no video is modified)">${icon("x", { size: 14 })} Delete subtitle…</button>` : ""}</div></td>
       </tr>`)}</tbody></table></div>
     ${item.backups ? html`<p class="small">${icon("archive", { size: 14 })} ${fmtInt(item.backups)} verified backup(s).
       <button type="button" class="link-button link-inline" data-goto-tab="history">Open subtitle history</button></p>` : ""}`;
@@ -413,6 +444,29 @@ export function batchTranslateDialog({ library, selection, settings, onStarted }
       toast(error.message, "danger");
     }
   });
+}
+
+export async function planLanguageVerification(library, body, onStarted) {
+  const page = pageToken();
+  try {
+    const plan = await api.post("/api/plans/language-verification", { library, ...body });
+    if (!page.stale()) confirmPlan(plan, { onStarted });
+  } catch (error) {
+    toast(error.message, "danger");
+  }
+}
+
+export async function planSubtitleDeletion(item, filename, onStarted, button) {
+  const page = pageToken();
+  if (button) button.disabled = true;
+  try {
+    // Read-only: creating the plan removes nothing; the dialog asks for confirmation.
+    const plan = await api.post("/api/plans/delete-subtitle", { item_id: item.id, filename });
+    if (!page.stale()) confirmPlan(plan, { onStarted });
+  } catch (error) {
+    toast(error.message, "danger");
+  }
+  if (button) button.disabled = false;
 }
 
 export async function planExtraction(library, body, onStarted) {
@@ -601,6 +655,7 @@ export async function libraryView(root, params, ctx) {
             { label: "Discover embedded", icon: "search", attrs: { "data-bulk-discover": "" }, title: "Inspect embedded subtitles of this scope only (read-only)" },
             { label: "Extract PT-BR…", icon: "extract", attrs: { "data-bulk-extract-ptbr": "" }, title: "Extract embedded Brazilian Portuguese tracks (no OpenAI calls)" },
             { label: "Extract English…", icon: "extract", attrs: { "data-bulk-extract": "" }, title: "Extract embedded English tracks (no OpenAI calls)" },
+            { label: "Verify subtitle languages…", icon: "search", attrs: { "data-bulk-verify-language": "" }, title: "Detect the language of the selected items' labelled subtitles (read-only, offline, no cost)" },
             { label: "Auto Sync…", icon: "sparkles", attrs: { "data-bulk-sync": "" }, title: "Analyze subtitle timing against the audio or a reference subtitle (local, no files changed)" },
           ],
         })}</div>` : html`<span class="muted xsmall bulk-hint">Select rows, or select all matching items, to run a batch action.</span>`}`);
@@ -808,10 +863,12 @@ export async function libraryView(root, params, ctx) {
     on(dialog, "click", "[data-plan-translate]", () => {
       batchTranslateDialog({ library: item.library, selection: { label: `1 item — ${detailTitle(item)}`, body: { item_ids: [item.id], item_keys: one } }, settings, onStarted: started });
     });
+    on(dialog, "click", "[data-verify-file]", (_ev, el) => planLanguageVerification(item.library, { item_ids: [item.id], item_keys: one, filename: el.dataset.verifyFile }, started));
     on(dialog, "click", "[data-find-subtitles]", () => showTab("find"));
     on(dialog, "click", "[data-goto-tab]", (_ev, el) => showTab(el.dataset.gotoTab));
     on(dialog, "click", "[data-timing-file]", (_ev, el) => timingDialog(item, el.dataset.timingFile, { onStarted: started }));
     on(dialog, "click", "[data-sync-file]", (_ev, el) => autoSyncDialog(item, el.dataset.syncFile, { onStarted: started }));
+    on(dialog, "click", "[data-delete-file]", (_ev, el) => planSubtitleDeletion(item, el.dataset.deleteFile, started, el));
   };
 
   const reload = debounce(() => {
@@ -978,6 +1035,9 @@ export async function libraryView(root, params, ctx) {
     }),
     on(root, "click", "[data-bulk-extract-ptbr]", () => {
       planExtraction(state.lib, { ...selectionPayload().body, language: "pt-BR" }, started);
+    }),
+    on(root, "click", "[data-bulk-verify-language]", () => {
+      planLanguageVerification(state.lib, selectionPayload().body, started);
     }),
     on(root, "click", "[data-bulk-sync]", () => {
       autoSyncBatchDialog({ library: state.lib, selection: selectionPayload(), onStarted: started });

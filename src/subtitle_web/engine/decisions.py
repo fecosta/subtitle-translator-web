@@ -31,7 +31,13 @@ from subtranslate.extract import (
 from subtranslate.naming import parse_subtitle_name
 from subtranslate.scanner import ScanStatus, _classify_group
 
-from .coverage import DISCOVERY_STATUSES, evaluate_item, is_brazilian_target, normalize_track
+from .coverage import (
+    DISCOVERY_STATUSES,
+    Effective,
+    evaluate_item,
+    is_brazilian_target,
+    normalize_track,
+)
 from .library import (
     DirectoryState,
     VideoProbes,
@@ -49,6 +55,7 @@ __all__ = [
     "ScanStatus",
     "TranslationDecision",
     "eligible_tracks",
+    "external_dicts",
     "extraction_decisions",
     "extraction_output_path",
     "policy_decision",
@@ -98,7 +105,17 @@ def translation_decision(
     *,
     target_lang: str,
     include_variants: bool = False,
+    verifications: Any | None = None,
 ) -> TranslationDecision:
+    """The CLI translation decision for one item.
+
+    Without ``verifications`` this is the raw CLI classification. With a
+    ``VerificationStore`` (web effective layer), English files whose stored
+    language verification is current and a confident ``mismatch`` are dropped
+    before the CLI ambiguity/selection rules run, so a valid alternative can be
+    chosen; if no English candidate remains the raw CLI result stands. Stale,
+    inconclusive and unchecked records never exclude a file.
+    """
     ambiguous = state.ambiguous.get(stem) or []
     if ambiguous:
         # Web addition: never translate when coverage cannot attribute the
@@ -111,7 +128,11 @@ def translation_decision(
         (parse_subtitle_name(inv.path) for inv in state.associated.get(stem, [])),
         key=lambda name: name.path.name,
     )
-    english, portuguese, _variants = _classify_group(names, include_variants)
+    usable = [name for name in names if not _english_mismatch(name, verifications)]
+    english, portuguese, _variants = _classify_group(usable, include_variants)
+    if not english and len(usable) != len(names):
+        # Nothing valid is left: keep the CLI decision (the mismatch is reported by coverage).
+        english, portuguese, _variants = _classify_group(names, include_variants)
 
     if portuguese:
         pt = portuguese[0]
@@ -143,6 +164,14 @@ def translation_decision(
     )
 
 
+def _english_mismatch(sub: Any, verifications: Any | None) -> bool:
+    """A file named as plain English whose current stored verification is a mismatch."""
+    if verifications is None or not sub.is_source_language or sub.has_specialized_variant:
+        return False
+    found = verifications.lookup_path(sub.path, sub.language_tag)
+    return bool(found) and not found.get("stale") and found["status"] == "mismatch"
+
+
 _CLI_PORTUGUESE_REASONS = frozenset(
     {
         "Portuguese already exists",
@@ -165,9 +194,18 @@ def policy_decision(
         ScanStatus.ERROR,
     ):
         return cli
-    if cli.status == ScanStatus.SKIP and cli.reason in _CLI_PORTUGUESE_REASONS:
+    mismatch = (coverage or {}).get("status") == Effective.LANGUAGE_MISMATCH
+    if cli.status == ScanStatus.SKIP and cli.reason in _CLI_PORTUGUESE_REASONS and not mismatch:
         return cli
     blocker = (coverage or {}).get("blocker")
+    if blocker is None and cli.status == ScanStatus.TRANSLATE and cli.source is not None:
+        for mismatch_file in (coverage or {}).get("language_mismatches") or []:
+            if mismatch_file["file"] == cli.source.name and mismatch_file["role"] == "en":
+                reason = (
+                    f"{cli.source.name} is labelled English but its text is not English; "
+                    "it is not used as a translation source"
+                )
+                return TranslationDecision(ScanStatus.SKIP, reason, cli.source, cli.output)
     if blocker is None:
         return cli
     if cli.status == ScanStatus.SKIP and blocker["status"] in DISCOVERY_STATUSES:
@@ -176,17 +214,38 @@ def policy_decision(
     return TranslationDecision(ScanStatus.SKIP, blocker["reason"], cli.source, cli.output)
 
 
-def item_coverage(state: DirectoryState, stem: str, probes: VideoProbes) -> dict[str, Any]:
+def external_dicts(
+    state: DirectoryState, stem: str, verifications: Any | None = None
+) -> list[dict[str, Any]]:
+    """Associated external subtitles as dicts, with their stored language verification.
+
+    ``verifications`` (``VerificationStore``) is consulted by size/mtime only:
+    no subtitle is read.
+    """
+    result = []
+    for sub in state.associated.get(stem, []):
+        data = subtitle_to_dict(sub)
+        if verifications is not None:
+            data["verification"] = verifications.lookup_path(sub.path, sub.language_tag)
+        result.append(data)
+    return result
+
+
+def item_coverage(
+    state: DirectoryState, stem: str, probes: VideoProbes, verifications: Any | None = None
+) -> dict[str, Any]:
     """Effective PT-BR coverage of one item from a fresh directory read and probes."""
     videos = sorted(state.videos.get(stem, []))
-    cli = translation_decision(state, stem, target_lang=PT_BR)
+    raw = translation_decision(state, stem, target_lang=PT_BR)
+    cli = translation_decision(state, stem, target_lang=PT_BR, verifications=verifications)
     return evaluate_item(
         videos=[video.name for video in videos],
-        external=[subtitle_to_dict(sub) for sub in state.associated.get(stem, [])],
+        external=external_dicts(state, stem, verifications),
         tracks=probes.tracks,
         probes=probes.states,
         cli_status=cli.status,
         cli_reason=cli.reason,
+        raw_cli=(raw.status, raw.reason),
     )
 
 

@@ -21,7 +21,8 @@ v1.1 guides: [season filter, scope and recommendations](docs/season-scope-and-re
 v1.2 interface: [design system](docs/design-system.md).
 v1.3: [Auto Sync — automatic subtitle synchronization](docs/auto-sync.md);
 v1.4: [localized sync verification](docs/auto-sync.md#localized-consistency-verification-v140);
-v1.4.1: [Advanced Speech Verification](docs/auto-sync.md#advanced-speech-verification-v141) (optional).
+v1.4.1: [Advanced Speech Verification](docs/auto-sync.md#advanced-speech-verification-v141) (optional);
+v1.5: [subtitle language verification and safe deletion](docs/effective-coverage.md#subtitle-content-language-verification).
 
 Current production release: **v1.4.1** (`c7d7bbc`), deployed on
 2026-12-06 with Advanced Speech Verification enabled, accepted on
@@ -60,6 +61,8 @@ The release record, with validation, backup and rollback references, is in
   row actions menu, a batch toolbar that always names its scope, and a tabbed
   media details dialog (Overview, External subtitles, Embedded tracks, Find
   subtitles, History).
+- **Language verification (v1.5)** — verify declared versus detected subtitle language offline, for one file, a selection or a season; conservative results are cached by whole-file identity and never trigger automatic scans.
+- **Safe subtitle deletion (v1.5)** — remove one external SRT through a confirmed, backup-first plan; History and Restore keep the verified backup. Do not delete while another tool may be writing to the same folder ([limit](docs/effective-coverage.md#language-verification-and-safeguards)).
 - **Timing adjustment (v1.1)** — shift an external SRT by a constant offset
   with a read-only preview and boundary rules. Confirmed replacements make a
   verified backup in application storage first, and earlier versions can be

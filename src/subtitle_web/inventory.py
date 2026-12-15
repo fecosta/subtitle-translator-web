@@ -38,6 +38,7 @@ from .engine.decisions import (
     TranslationDecision,
     default_ptbr_track,
     eligible_tracks,
+    external_dicts,
     extraction_decisions,
     item_coverage,
     policy_decision,
@@ -52,13 +53,13 @@ from .engine.library import (
     parse_episode,
     probe_item_videos,
     read_directory,
-    subtitle_to_dict,
 )
 from .engine.pricing import DEFAULT_TARGET_LANG
 from .engine.translation import JobStop
 from .paths import PathRejected, relative_to_root, safe_join
 from .sanitize import safe_message
 from .storage import StorageMonitor, StorageUnavailable
+from .verification import VerificationStore
 
 CATEGORIES = [
     CoverageStatus.HAS_PT_BR,
@@ -123,6 +124,8 @@ class Inventory:
         self.config = config
         self.storage = storage
         self.probe_cache = probe_cache
+        # Stored language verifications, looked up by size/mtime only (never reads subtitles).
+        self.verifications = VerificationStore(db, config)
 
     # ------------------------------------------------------------------ config
     def library_prefs(self, key: str) -> dict[str, Any]:
@@ -394,9 +397,11 @@ class Inventory:
         embedded = probes.embedded
 
         category = state.category(stem)
-        coverage = item_coverage(state, stem, probes)
+        coverage = item_coverage(state, stem, probes, self.verifications)
         tdecision = policy_decision(
-            translation_decision(state, stem, target_lang=DEFAULT_TARGET_LANG),
+            translation_decision(
+                state, stem, target_lang=DEFAULT_TARGET_LANG, verifications=self.verifications
+            ),
             coverage,
             target_lang=DEFAULT_TARGET_LANG,
         )
@@ -446,7 +451,7 @@ class Inventory:
             "video_files": [v.name for v in videos],
             "category": category,
             "ambiguous": list(state.ambiguous.get(stem, [])),
-            "external": [subtitle_to_dict(s) for s in state.associated.get(stem, [])],
+            "external": external_dicts(state, stem, self.verifications),
             "embedded": embedded_dicts,
             "probe_status": "not_probed"
             if embedded is None

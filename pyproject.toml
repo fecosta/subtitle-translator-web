@@ -1,6 +1,6 @@
 [project]
 name = "subtitle-translator-web"
-version = "1.4.1"
+version = "1.5.0"
 description = "Self-hosted web application for subtitle discovery, extraction and translation, built on the Subtitle Translator CLI."
 readme = "README.md"
 license = { text = "MIT" }
@@ -13,6 +13,7 @@ dependencies = [
     "uvicorn>=0.32,<1.0",
     "python-multipart>=0.0.18",
     "ffsubsync==0.5.1",
+    "py3langid==0.4.0",
 ]
 
 [project.optional-dependencies]

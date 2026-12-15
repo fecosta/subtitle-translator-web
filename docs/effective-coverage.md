@@ -254,10 +254,74 @@ Effective coverage is unchanged in v1.1; the new features read it:
 
 ## Limits
 
-- Decisions use metadata only: tags, titles, dispositions and codecs. Subtitle
-  text is never read to guess its language.
+- Decisions use metadata (tags, titles, dispositions, codecs). Subtitle text is
+  read only by the explicit **Verify subtitle languages** action and by the
+  guards described below; scans and listings never read subtitles.
 - Image-based PT-BR counts as coverage for playback but cannot be converted to
   SRT (no OCR).
 - Library batches still use the CLI pair (English → PT-BR). Coverage checks
   apply to every PT-BR target spelling (`pt-BR`, `pt_BR`, `pob`, `ptbr`,
   `por-BR`, `porbr`).
+
+## Subtitle content language verification
+
+An external subtitle can be labelled in one language and contain another.
+"Verify subtitle languages" (one subtitle, a selection, or a season) detects
+the language of the text, offline, with `py3langid` (BSD-3-Clause, bundled
+model, no network). It makes no library writes, no OpenAI or provider request.
+
+- **States**: `not_checked`, `match`, `mismatch`, `inconclusive`. An error is
+  never a mismatch. Portuguese is one family: pt-BR/pt-PT both detect as `pt`,
+  so a `match` never proves the Brazilian variant.
+- **Sampling** (`engine/language.py`): dialogue only (no timestamps, numbers,
+  markup, music, `[sounds]`, speaker labels; repeated cues once), at most 6
+  evenly spaced samples of 600 characters, files up to 10 MiB. A sample votes
+  only at probability >= 0.90 with a margin >= 0.50; one language must hold
+  >= 85 % of the sampled letters in >= 2 samples. Too little dialogue, mixed,
+  low-confidence or unsupported languages are `inconclusive`.
+- **Identity**: a result is keyed by library, relative path, the SHA-256 of the
+  whole file and the detector/policy version. Size and mtime are only the cheap
+  check used when listing or scanning (no file is read): if they differ the
+  result is shown as `not_checked` (stale). A sampled hash would not prove
+  identity, so before critical operations the whole file is hashed again.
+- **Coverage** (`RULES_VERSION` 3): a `mismatch` removes that file from the
+  language it claims. With no valid alternative the item becomes
+  `LANGUAGE_MISMATCH` (review; nothing is replaced automatically); with an
+  embedded or another external alternative coverage is kept and the mismatch is
+  still listed. `match`, `not_checked` and `inconclusive` keep the metadata
+  behavior (the last two are flagged "content unverified"). Embedded tracks are
+  never content-verified. Forced/SDH/commentary rules are unchanged.
+- **Guards**: a paid translation hashes and checks the bytes it will send, at
+  planning and again at execution (a changed source is refused). A mismatch
+  blocks; `inconclusive` needs an explicit language acknowledgement. Provider
+  downloads and embedded extraction reject a confident mismatch before
+  publishing (the destination is untouched); an inconclusive but structurally
+  valid download keeps the existing confirmed-download semantics.
+
+## Language verification and safeguards
+
+Declared language comes from filename and metadata; verification reads external subtitle text offline and reports `not_checked`, `match`, `mismatch`, or `inconclusive`. It is read-only and runs only when requested for one subtitle, a selection, or a season via `POST /api/plans/language-verification`, producing a language-verification job. No automatic scans. `py3langid==0.4.0` uses conservative windows, letter minimums, confidence, margin, and dominant-share thresholds. Short, mixed, unsupported, or confusable pt/gl/es/ca text is inconclusive; embedded tracks are never content-verified, and extraction validates text only during extraction. Detected `pt` cannot prove PT-BR rather than PT-PT.
+
+Results live in `subtitle_verifications`, keyed by library, relative path, whole-file SHA-256, and detector/policy version. A sampled hash would reduce I/O but cannot prove identity; size and mtime are cheap display checks only. Replaced, restored, renamed, or deleted files become `not_checked`; deletion forgets its row. Detector or policy changes invalidate old results. `RULES_VERSION` is 3: a mismatch with no valid external or embedded alternative yields `LANGUAGE_MISMATCH`; a valid alternative preserves coverage while retaining mismatch evidence. An English-source candidate is excluded when it is itself a mismatch; embedded alternatives are coverage evidence but not content-verified.
+
+Library and uploaded translation plans verify sources and require `language_review` acknowledgement for inconclusive results. Execution re-hashes and refuses changed sources; bulk plans cannot override mismatch. Provider results are checked before publication: a confident mismatch is rejected, the destination remains untouched, temporary files are cleaned, and no paid retry is made. An inconclusive but structurally valid download retains normal confirmed semantics. Extraction validates the extracted text.
+
+Deletion is limited to one external SRT. In External subtitles, **Delete subtitle…** creates `delete_subtitle` at `POST /api/plans/delete-subtitle` and a `subtitle_delete` job. It backs up, verifies the backup, and removes only the exact planned file; the 15-step operation is recorded. The only-PT-BR warning is shown when applicable. History and Restore recover the backup; restore never overwrites a different existing file, and verification is forgotten after restore or deletion. Backups are never pruned and count in Subtitle backups.
+
+Verification requests are ordered rather than blocked by another operation. Deletion conflicts with another operation on the same subtitle; the job resumes through pending, backup, verified-backup, removal, and completion states. Before backup it leaves the file; during backup it leaves the file unless a verified backup exists; after verified backup it can safely reconcile removal. During removal or after removal before bookkeeping, recovery compares identity and backup; after completion it never removes again.
+
+After a restart the worker, before its first job, records an interrupted removal as completed only when the expected NAS is verified, the file is absent from its own folder on that NAS, and the backup still matches the approved hash. A missing file alone proves nothing: with the NAS down, unresponsive, replaced by an ordinary directory or mounted from another share, the operation stays interrupted and **Resume** (refused until the storage is verified) repeats every check. Startup never waits for this. If the folder itself was renamed, the operation also stays open for a manual check.
+
+**Limit of the final check.** POSIX and CIFS offer no compare-and-unlink. The identity and hash are checked, then the name is removed by a separate call, relative to the verified directory handle:
+
+| An external writer… | before the final check | between the final check and the removal |
+| --- | --- | --- |
+| replaces or edits the subtitle | kept; the job fails | **the new version is removed**; only the approved version is in the backup |
+| renames the folder | kept; the job fails | the approved file is removed from the renamed folder (nothing else can be) |
+| recreates the subtitle after the removal | — | never touched; the operation ends as *recovery needed* |
+
+The window is normally a few system calls, but on CIFS a change made directly on the NAS or by another client can also stay hidden by attribute caching (`actimeo`, 1 s by default). Renaming the file aside first would close it only by leaving a quarantined file to recover after a crash, so it is not done. **Operational rule:** do not delete a subtitle while another tool (Bazarr, an *arr import, a person) may be writing to the same folder. Exact-mtime checks can conflict after a remount, case-insensitive filesystems remove only the exact listed name, and there is no distributed lock.
+
+The additive table leaves `SCHEMA_VERSION` at 1. Older releases ignore the extra table under existing database conventions; stale rows are harmless. Rollback is redeployment of the prior image; deletion backups remain in application storage. Rebuild the Docker image for deployment. Before a rollback, unfinished deletions must be settled ([deployment §14h](deployment.md#14h-update-to-v150-language-verification-and-deletion)). The language model (65 MiB unpacked) is loaded in memory, because the container's `/tmp` is 64 MiB.
+
+The original incident (one TV series) led to a reproduced metadata-trust defect, which justifies this implementation. It does not establish that Subtitle Translator misclassified that subtitle; the Jellyfin playback cause was not established.

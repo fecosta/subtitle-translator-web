@@ -193,10 +193,10 @@ function providerCard(p) {
 function changesCard(ops, errors) {
   return html`<section class="card"><header class="card-header"><h2>${icon("history", { size: 18 })} Changes &amp; errors</h2></header>
     <div class="card-body">
-      <h3 class="subhead">Subtitle changes (timing and restores)</h3>
+      <h3 class="subhead">Subtitle changes (timing, deletions and restores)</h3>
       ${ops?.length ? html`<ul class="plain-list">${ops.map((op) => html`<li>
           ${badge(humanize(op.status), OP_TONE[op.status] || "info")}
-          ${op.kind === "timing_adjust" ? `Timing ${fmtOffset(op.offset_ms)}` : "Restore"} · <code>${op.filename}</code>
+          ${op.kind === "timing_adjust" ? `Timing ${fmtOffset(op.offset_ms)}` : op.kind === "subtitle_delete" ? "Delete subtitle" : "Restore"} · <code>${op.filename}</code>
           <div class="cell-sub">${fmtRelative(op.created_at)}${op.job_id ? html` · <a href="#/jobs/${op.job_id}">job #${op.job_id}</a>` : ""}</div></li>`)}</ul>`
         : html`<p class="empty-inline">No subtitle files changed yet. Every change keeps a verified backup.</p>`}
       <h3 class="subhead">Recent errors</h3>

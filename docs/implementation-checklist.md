@@ -677,3 +677,33 @@ phone layout for the library table.
 - Tailscale <tailscale-ip>, MagicDNS `<host>.<tailnet>.ts.net`. No Tailscale Serve config.
 - NAS: CIFS `//<nas-ip>/<share>` on `/mnt/nas/data` (systemd automount, soft, uid/gid 1000).
 - Port 8095 free. firewalld zone FedoraWorkstation allows 1025-65535/tcp on LAN interfaces.
+
+## v1.5.0 subtitle language verification and safe deletion (2026-12-15, PR #13)
+
+Implementation commits: `e914827` (U1), `81ac892` (U2), and review remediation `d8fc3a9` (base `f7f89d0`). Validation: ruff clean; full pytest **622 passed + 1 known preexisting Auto Sync failure**, versus baseline **501 passed / 1 failed / 4 skipped** on `f7f89d0` (121 new tests and baseline marker configuration account for the difference); e2e **21 passed with Chromium**; Docker build OK and offline `py3langid` import in the x86_64 image; `docker compose config` OK with a copied `.env.example`. Real provider downloads and extraction from real media were not exercised. ARM64, CIFS and rollback were verified later (below).
+
+Independent review: U1+U2 received `CHANGES_REQUIRED` with findings R1-1..R1-3 from `gpt-5.6-sol-review` via review-openai; remediated in `d8fc3a9`, focused re-review passed.
+
+**Release remediation (2026-12-15).** Two defects found after that review were fixed:
+
+- Recovery: at startup, a missing file plus a verified backup was taken as a finished deletion without checking the storage (wrong share, stale bind or ordinary directory), and a hung NAS blocked the start. See [effective coverage](effective-coverage.md#language-verification-and-safeguards).
+- Language model: it was unpacked through a 65 MiB temporary file, larger than the container's 64 MiB `/tmp`. In the production container language verification failed and translation plans for library subtitles returned 500.
+
+Tests on `cfe1176` (x86_64): 646 passed, 1 failed (the same Auto Sync case fails on `f7f89d0`: 320 ms, tolerance 250 ms); 21 browser tests passed; ruff clean.
+
+**Native validation (Mac Mini, ARM64, 2026-12-15, commit `cfe1176`): PASSED.** Details and procedure: [deployment §14h](deployment.md#14h-update-to-v150-language-verification-and-deletion).
+
+- [x] ARM64 image built (`:rc-v1.5.0` = `18ef87ac808b`).
+- [x] Offline detector: 9 passed, 0 failed; first detection 320 ms with the model load, median 16 ms for 1,200 cues, container peak 208 MiB.
+- [x] Deletion workflow on the CIFS share: 24 passed, 0 failed; verified backup, byte-identical restore, recovery of an interrupted deletion, wrong NAS identity refused; container peak 433 MiB of the unchanged 1 GiB.
+- [x] The Auto Sync case that fails on x86_64: 3 of 3 on both revisions, same residuals (10 / 10 / 130 ms). The full test suite was not run natively.
+- [x] Rollback to v1.4.1 and roll-forward on a copy of the production data. Validation snapshot, not the current database: 168 jobs, 162 Auto Sync analyses, 4 speech verifications, 39 subtitle operations, 39 subtitle backups (records and files), 223 plans, none open; all unchanged, except the one *ambiguous* analysis that `prepare-rollback` discards as designed.
+- [x] Production was not restarted during the validation; no OOM.
+
+**Known limitations**
+
+- Detected Portuguese never proves PT-BR rather than PT-PT. Short, mixed, unsupported or confusable text (pt/gl/es/ca) can stay *inconclusive*. Embedded tracks are not content-verified.
+- Deletion is not an atomic compare-and-delete: a version written by another program between the final check and the removal is lost. Accepted conditionally for this release: **do not delete a subtitle while another tool is modifying subtitles in the same folder** ([details](effective-coverage.md#language-verification-and-safeguards)).
+- The rehearsal copy had no `sync-results/` (the application backup does not include it), so the physical removal of the discarded synchronized copy was not exercised.
+- Rolling back the application does not restore deleted subtitles; restore each one from History.
+- The cause of the original Jellyfin playback problem was not established.

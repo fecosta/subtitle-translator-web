@@ -120,10 +120,11 @@ works, because it never touches the library.
   the operation that created it and the time. Operations record the original
   hash, the result hash, the offset and the status. Auto Sync operations also
   record the scale, method and reference (shown in the history).
-- **Retention: backups are never deleted automatically.** Each adjustment or
-  restore adds one backup of the version being replaced, so the full history
-  stays recoverable. SRT files are small (typically 30–150 KiB). Settings →
-  *Subtitle backups* shows the count and total size.
+- **Retention: backups are never deleted automatically.** Each adjustment,
+  restore or deletion adds one backup of the version being replaced or removed,
+  so the full history (including deleted subtitles) stays recoverable. SRT
+  files are small (typically 30–150 KiB). Settings → *Subtitle backups* shows
+  the count and total size.
 - Backups are part of the application data backup (runbook §15). A
   data-volume backup taken before an upgrade therefore includes them.
 
@@ -154,3 +155,5 @@ provided by [Auto Sync](auto-sync.md).
 Not supported by either: speech recognition, piecewise (per-scene)
 alignment, non-standard drift, text editing, merging or splitting entries,
 other subtitle formats, and any change to the videos or embedded tracks.
+
+Deletion also uses the verified-backup transaction described here; backups are not limited to timing operations. See [effective coverage](effective-coverage.md) for language verification and deletion policy.
