@@ -1,8 +1,9 @@
 # Deployment runbook — Mac Mini homelab
 
 Status: **deployed, in operations and maintenance.** Production runs
-**v1.4.1** on port 8095 since 2026-12-06, with the optional `speech-worker`
-container enabled (§14g); the product owner accepted it on 2026-12-07.
+**v1.5.0** on port 8095 since 2026-12-15 (§14h), with the optional
+`speech-worker` container of v1.4.1 enabled (§14g); the product owner's
+acceptance of v1.5.0 is pending (v1.4.1 was accepted on 2026-12-07).
 Release record, image IDs and backups:
 [implementation-checklist.md](implementation-checklist.md#production-release-record).
 The first deployment was prepared and tested in isolation from step 1 on;
@@ -737,6 +738,11 @@ Results (2026-12-15, commit `cfe1176`, image `:rc-v1.5.0` = `18ef87ac808b`):
 
 Only these Auto Sync cases were run natively, not the full test suite.
 
+**Production (2026-12-15)**: deployed from merge commit `f508e50` as `:v1.5.0`
+(`7b851932eeee`); only the application container was recreated. Checks and backup:
+[release record](implementation-checklist.md#v150-release-2026-12-15). Keep `:v1.4.1`,
+the backups in `backups/` and `data/subtitle-backups/`.
+
 **Rollback to v1.4.1.** v1.4.1 cannot run or recover a deletion: it fails such a job with
 *Unknown job type* and changes nothing in the library. Settle them first, in this order:
 
@@ -849,10 +855,10 @@ cd ~/subtitle-translator-stack
 ST_IMAGE_TAG=previous docker compose up -d --no-build
 ```
 
-From the current release (v1.4.1), `:previous` = `:v1.4.0`; follow the
-procedure in [§14g](#14g-advanced-speech-verification-v141-optional)
-instead of the command above (stop the worker, `prepare-rollback`, then
-start `:v1.4.0`). The image of each release is listed in the
+From the current release (v1.5.0), `:previous` = `:v1.4.1`; follow the
+procedure in [§14h](#14h-update-to-v150-language-verification-and-deletion)
+instead of the command above (settle unfinished deletions, stop both
+services, `prepare-rollback` from v1.5.0, then start `:v1.4.1`). The image of each release is listed in the
 [release record](implementation-checklist.md#production-release-record).
 
 If the new version changed the database, also restore the backup taken before

@@ -24,9 +24,9 @@ v1.4: [localized sync verification](docs/auto-sync.md#localized-consistency-veri
 v1.4.1: [Advanced Speech Verification](docs/auto-sync.md#advanced-speech-verification-v141) (optional);
 v1.5: [subtitle language verification and safe deletion](docs/effective-coverage.md#subtitle-content-language-verification).
 
-Current production release: **v1.4.1** (`c7d7bbc`), deployed on
-2026-12-06 with Advanced Speech Verification enabled, accepted on
-2026-12-07. The project is in operations and maintenance: further
+Current production release: **v1.5.0** (`f508e50`), deployed on
+2026-12-15 with Advanced Speech Verification still enabled; the product
+owner's acceptance is pending. The project is in operations and maintenance: further
 development follows operational problems or product-owner requests.
 The release record, with validation, backup and rollback references, is in
 [docs/implementation-checklist.md](docs/implementation-checklist.md#production-release-record).

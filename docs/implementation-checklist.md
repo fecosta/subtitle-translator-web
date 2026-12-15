@@ -7,8 +7,10 @@ Status legend: `[x]` done · `[~]` in progress · `[ ]` pending
 
 ## Production release record
 
-**Running in production: v1.4.1** (`c7d7bbc`), deployed 2026-12-06, with
-Advanced Speech Verification **enabled** (the `speech-worker` container).
+**Running in production: v1.5.0** (`f508e50`), deployed 2026-12-15
+([record](#v150-release-2026-12-15)), with Advanced Speech Verification
+**enabled** (the unchanged v1.4.1 `speech-worker` container).
+**v1.5.0 operational acceptance: PENDING** (product owner).
 **v1.4.1 operational acceptance: PASSED — 12/12** (product owner, signed in,
 2026-12-07; [checklist](#v141-release-and-operational-acceptance-2026-12-0607)).
 The product owner decided to keep speech verification enabled.
@@ -21,8 +23,9 @@ Images are `subtitle-translator-web:<tag>` (and, for the worker,
 
 | Release | PR | Merge commit | Deployed | Image tag (ID) | Product-owner acceptance |
 |---|---|---|---|---|---|
-| **v1.4.1** — Advanced Speech Verification | [#11](https://github.com/fecosta/subtitle-translator-web/pull/11) | `c7d7bbc` | 2026-12-06 | `:local` = `:v1.4.1` = `:c7d7bbc` (`b5ceb12e9ef9`); worker `subtitle-translator-speech:local` = `:v1.4.1` = `:c7d7bbc` (`eed84eb1eea6`) | **Operational acceptance passed 2026-12-07 (12 / 12)** |
-| v1.4.0 — localized sync verification | [#9](https://github.com/fecosta/subtitle-translator-web/pull/9) | `91d8745` | 2026-12-06 | `:previous` = `:v1.4.0` = `:91d8745` (`066ecb0fa4b4`), the v1.4.1 rollback image | Operational acceptance passed 2026-12-06 (13 / 13) |
+| **v1.5.0** — language verification and safe deletion | [#13](https://github.com/fecosta/subtitle-translator-web/pull/13) | `f508e50` | 2026-12-15 | `:local` = `:v1.5.0` = `:f508e50` (`7b851932eeee`); worker unchanged (`eed84eb1eea6`) | Pending |
+| v1.4.1 — Advanced Speech Verification | [#11](https://github.com/fecosta/subtitle-translator-web/pull/11) | `c7d7bbc` | 2026-12-06 | `:previous` = `:v1.4.1` = `:c7d7bbc` (`b5ceb12e9ef9`), the v1.5.0 rollback image; worker `subtitle-translator-speech:local` = `:v1.4.1` = `:c7d7bbc` (`eed84eb1eea6`) | Operational acceptance passed 2026-12-07 (12 / 12) |
+| v1.4.0 — localized sync verification | [#9](https://github.com/fecosta/subtitle-translator-web/pull/9) | `91d8745` | 2026-12-06 | `:v1.4.0` = `:91d8745` (`066ecb0fa4b4`), the v1.4.1 rollback image | Operational acceptance passed 2026-12-06 (13 / 13) |
 | v1.3.1 — audio assessment correction | [#8](https://github.com/fecosta/subtitle-translator-web/pull/8) | `3a23cfd` | 2026-12-06 | `:v1.3.1` = `:3a23cfd` (`f82f6cbd0983`), the v1.4.0 rollback image | Playback quality accepted 2026-12-05 (12 / 12 checkpoints) |
 | v1.3.0 — Auto Sync | [#7](https://github.com/fecosta/subtitle-translator-web/pull/7) | `0f9891b` | 2026-12-02 | `:v1.3.0` = `:0f9891b` (`8ff5da2e8988`), the v1.3.1 rollback image | not recorded here |
 | **v1.2.0** — interface redesign | [#5](https://github.com/fecosta/subtitle-translator-web/pull/5) | `51e6801` | 2026-11-30 | `:v1.2.0` = `:51e6801` (`d32e93f2fd71`) | **Accepted 2026-11-30** |
@@ -38,7 +41,9 @@ Release sections below: [v1.3 Auto Sync](#v13-auto-sync-2026-12-0102),
 [v1.3.1 and v1.4.0 release](#v131-and-v140-release-2026-12-06),
 [v1.4.0](#v140-localized-sync-verification-2026-12-0506),
 [v1.4.1](#v141-advanced-speech-verification-2026-12-06-pr-11) and its
-[release and acceptance](#v141-release-and-operational-acceptance-2026-12-0607).
+[release and acceptance](#v141-release-and-operational-acceptance-2026-12-0607),
+[v1.5.0](#v150-subtitle-language-verification-and-safe-deletion-2026-12-15-pr-13) and its
+[release](#v150-release-2026-12-15).
 
 ## Operations and maintenance
 
@@ -707,3 +712,45 @@ Tests on `cfe1176` (x86_64): 646 passed, 1 failed (the same Auto Sync case fails
 - The rehearsal copy had no `sync-results/` (the application backup does not include it), so the physical removal of the discarded synchronized copy was not exercised.
 - Rolling back the application does not restore deleted subtitles; restore each one from History.
 - The cause of the original Jellyfin playback problem was not established.
+
+## v1.5.0 release (2026-12-15)
+
+No library subtitle or video was changed by the release, and no OpenAI or
+OpenSubtitles request was made.
+
+- [x] **Final tests**: after the native validation of `cfe1176` only the version
+      number and documentation changed. On the Mac Mini, the 163 language
+      verification, deletion and migration tests passed; ruff clean.
+      [#13](https://github.com/fecosta/subtitle-translator-web/pull/13) merged
+      as `f508e50`.
+- [x] **Final image** `7b851932eeee` (ARM64), built from `f508e50`: detector 9
+      passed, 0 failed (first detection 320 ms, container peak 214 MiB); deletion
+      workflow 24 passed, 0 failed on disposable fixtures in an empty folder of
+      the CIFS share (container peak 456 MiB of 1 GiB).
+- [x] **Backup** `backups/subtitle-translator-data-20261215-055922.tar.gz`:
+      extracted and checked (database integrity, every row count and record the
+      same as the live data, 39 subtitle backup files matching their recorded
+      hashes). `sync-results/`, `.env`, the compose file and the secrets were
+      copied separately.
+- [x] **Deployment**: no unfinished job or open plan. Only the application
+      container was recreated; healthy in about 6 s. The speech worker and all
+      other services kept running.
+- [x] **After**: version 1.5.0; only `subtitle_verifications` (empty) added;
+      168 jobs, 162 analyses, 4 speech verifications, 39 subtitle operations and
+      39 subtitle backups unchanged, record by record; configuration,
+      environment, mounts and limits identical; NAS identity verified; FFsubsync,
+      whisper.cpp and the offline detector available; unauthenticated API
+      requests refused; reachable on the LAN and Tailscale addresses (from the
+      host itself). Every media file kept its size and modification time, and
+      every library subtitle its hash. No restart, OOM or error.
+
+**Operational acceptance: PENDING.** Nothing above was done signed in.
+
+- [ ] 1. Settings → System shows 1.5.0; Auto Sync and speech verification available.
+- [ ] 2. Dashboard, Library, Jobs, History and backups look as before.
+- [ ] 3. *Verify language* on one correct subtitle: *match*, nothing changed.
+- [ ] 4. *Verify subtitle languages…* on a small selection or one season: results and progress are clear.
+- [ ] 5. *Delete subtitle…* on a disposable copy: warnings and confirmation are
+      clear, the file is gone, the backup is in History.
+- [ ] 6. **Restore** brings it back.
+- [ ] 7. An existing Auto Sync result still opens.
